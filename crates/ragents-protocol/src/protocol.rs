@@ -298,6 +298,21 @@ pub enum DaemonToServerMessage {
         request_id: String,
         response: Box<NodeExtensionCallResponse>,
     },
+    /// Daemon notifies `api-server` when a session background process finishes after its original activation ended or across compaction
+    ReportSessionProcessExited {
+        session_id: SessionId,
+        process: ManagedProcessInfo,
+    },
+    /// Daemon replies to `ListSessionProcesses`
+    ListSessionProcessesReply {
+        request_id: String,
+        response: Box<ListSessionProcessesResponse>,
+    },
+    /// Daemon replies to `StopSessionProcess`
+    StopSessionProcessReply {
+        request_id: String,
+        response: Box<StopSessionProcessResponse>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -379,6 +394,7 @@ pub enum ActivationTerminalOutcome {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[allow(clippy::large_enum_variant)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ServerToDaemonMessage {
     Registered {
@@ -484,6 +500,17 @@ pub enum ServerToDaemonMessage {
     NodeExtensionCall {
         request_id: String,
         request: NodeExtensionCallRequest,
+    },
+    /// Server requests current managed background processes for a session
+    ListSessionProcesses {
+        request_id: String,
+        session_id: SessionId,
+    },
+    /// Server requests stopping a managed background process for a session
+    StopSessionProcess {
+        request_id: String,
+        session_id: SessionId,
+        process_id: String,
     },
 }
 

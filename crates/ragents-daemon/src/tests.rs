@@ -3746,4 +3746,181 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
     server_cancel.cancel();
 }
 
+#[tokio::test]
+async fn test_session_background_process_api_list_and_manual_stop_across_idle_activation() {
+    let shell_wasm_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../extensions/shell/target/wasm32-wasip2/release/ragent_shell_extension.wasm");
+    if !shell_wasm_path.exists() {
+        return;
+    }
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let state = ApiServerState::new(store, 5000);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let server_cancel = CancellationToken::new();
+    let addr = serve_tcp(listener, state, server_cancel.clone())
+        .await
+        .unwrap();
+    let server_url = format!("http://{addr}");
+    let client = RagentsClient::new(&server_url);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_root = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws_root).unwrap();
+
+    let mut cfg = make_daemon_cfg(
+        "node_bg_api",
+        &server_url,
+        vec!["gpt-4.1"],
+        tmp.path().join("node_bg_api"),
+    );
+    cfg.executor_mode = ExecutorMode::Subprocess;
+    cfg.allowed_workspace_dirs.push(ws_root.clone());
+    cfg.extensions.push(ExtensionSpec {
+        name: "shell".to_string(),
+        path: shell_wasm_path.to_string_lossy().to_string(),
+        enabled: true,
+        config: serde_json::json!({}),
+        allowed_dirs: vec![],
+        filter_env: vec![],
+    });
+
+    struct StartOneBgBackend {
+        step: std::sync::atomic::AtomicUsize,
+    }
+    #[async_trait]
+    impl ModelBackend for StartOneBgBackend {
+        async fn create_response(
+            &self,
+            _endpoint: &ModelEndpointConfig,
+            _request: CreateResponseBody,
+        ) -> Result<ResponseResource, CoreError> {
+            let n = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                Ok(make_openresponses_resource(
+                    "resp_bg_start",
+                    "gpt-4.1",
+                    vec![Item::FunctionCall {
+                        id: Some("fc_bg_s".into()),
+                        call_id: "call_bg_s".into(),
+                        name: "shell".into(),
+                        arguments: serde_json::json!({
+                            "command": "sleep 30",
+                            "wait": false,
+                            "lifecycle": "session"
+                        })
+                        .to_string(),
+                        status: None,
+                    }],
+                    None,
+                ))
+            } else {
+                Ok(make_openresponses_resource(
+                    "resp_bg_done",
+                    "gpt-4.1",
+                    vec![Item::assistant_message("started")],
+                    None,
+                ))
+            }
+        }
+    }
+
+    let daemon_cancel = CancellationToken::new();
+    let daemon = AgentDaemon::new(cfg).with_model_backend(Arc::new(StartOneBgBackend {
+        step: std::sync::atomic::AtomicUsize::new(0),
+    }));
+    daemon.start(daemon_cancel.clone()).await.unwrap();
+
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_bg_api_1")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Pinned {
+                    node_id: NodeId::new("node_bg_api"),
+                    workspace_path: ws_root.clone(),
+                },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: Some("System".to_string()),
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![],
+                permissions: PermissionPolicyLayer::default(),
+                extra_tmp_dirs: vec![],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("launch bg")),
+        })
+        .await
+        .unwrap();
+    let sess_id = SessionId::new(created.session.metadata.id);
+    let act_id = created.spawned_activation_id.unwrap();
+
+    let mut watch = client.watch_events(Some(&sess_id), 0).await.unwrap();
+    while let Some(Ok(env)) = watch.next().await {
+        if env.activation_id.as_ref() == Some(&act_id)
+            && matches!(env.event, SessionEvent::ActivationCompleted { .. })
+        {
+            break;
+        }
+    }
+
+    // Activation is now idle, yet `lifecycle = session` process must still be listed as running
+    tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+    let listed = client.list_session_processes(&sess_id).await.unwrap();
+    assert!(listed.node_online);
+    assert_eq!(listed.processes.len(), 1);
+    let proc_info = &listed.processes[0];
+    assert_eq!(proc_info.phase, ManagedProcessPhase::Running);
+    assert_eq!(proc_info.command, "sleep 30");
+    assert_eq!(proc_info.lifecycle, ProcessLifecycle::Session);
+    assert!(proc_info.duration_ms >= 50);
+    let os_pid = proc_info.pid;
+
+    // Manually stop via HTTP API -> apiserver -> daemon tunnel -> ProcessManager::stop_process
+    let stopped = client
+        .stop_session_process(&sess_id, proc_info.process_id.as_str())
+        .await
+        .unwrap();
+    assert!(stopped.ok, "stop failed: {:?}", stopped.error);
+    assert_eq!(
+        stopped.process.as_ref().map(|p| p.phase),
+        Some(ManagedProcessPhase::Killed)
+    );
+
+    // `BackgroundProcessExited` event must be streamed via SSE immediately
+    let mut saw_exit_event = false;
+    while let Ok(Some(Ok(env))) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), watch.next()).await
+    {
+        if let SessionEvent::BackgroundProcessExited { process } = env.event {
+            if process.process_id == proc_info.process_id {
+                assert_eq!(process.phase, ManagedProcessPhase::Killed);
+                saw_exit_event = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_exit_event, "expected BackgroundProcessExited SSE event");
+
+    // Process list now reflects `Killed`
+    let listed_after = client.list_session_processes(&sess_id).await.unwrap();
+    assert_eq!(listed_after.processes.len(), 1);
+    assert_eq!(listed_after.processes[0].phase, ManagedProcessPhase::Killed);
+
+    // OS process must no longer be alive
+    if let Some(pid) = os_pid {
+        let alive = std::process::Command::new("kill")
+            .arg("-0")
+            .arg(pid.to_string())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        assert!(!alive, "stopped OS process pid {pid} should be dead");
+    }
+
+    daemon_cancel.cancel();
+    server_cancel.cancel();
+}
+
 

@@ -603,3 +603,232 @@ async fn test_stale_superseded_tunnel_heartbeat_cannot_interrupt_new_activation(
 
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn list_and_stop_session_background_processes_roundtrip() {
+    let store = SqliteStore::open_in_memory().expect("store");
+    let state = ApiServerState::new(store, 30_000);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let cancel = CancellationToken::new();
+    let addr = serve_tcp(listener, state.clone(), cancel.clone())
+        .await
+        .expect("serve");
+
+    let base_url = format!("http://{addr}");
+    let ws_url = format!("ws://{addr}/api/v1/daemon/tunnel");
+    let client = RagentsClient::new(&base_url);
+
+    let (tunnel, mut push_rx) = connect_daemon_tunnel(&ws_url).await.expect("connect");
+    tunnel
+        .register_node_with_running_activations(
+            NodeId::new("node_proc_1"),
+            "proc-host".to_string(),
+            "linux".to_string(),
+            "x86_64".to_string(),
+            BTreeMap::new(),
+            vec!["gpt-4.1".to_string()],
+            Some("gpt-4.1".to_string()),
+            None,
+            PermissionPolicyLayer::default(),
+            vec![],
+            vec!["/tmp".to_string()],
+            2,
+            Some(Vec::new()),
+        )
+        .await
+        .expect("register");
+
+    client
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_proc_1")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Pinned {
+                    node_id: NodeId::new("node_proc_1"),
+                    workspace_path: std::path::PathBuf::from("/tmp"),
+                },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: Some("System".to_string()),
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![],
+                permissions: PermissionPolicyLayer::default(),
+                extra_tmp_dirs: vec![],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("run proc")),
+        })
+        .await
+        .expect("create session");
+
+    let (sess_id, act_id, epoch) = match push_rx.recv().await.expect("dispatch") {
+        DaemonPushEvent::DispatchActivation {
+            session,
+            activation,
+            lease_epoch,
+            ..
+        } => (
+            SessionId::new(session.metadata.id),
+            ActivationId::new(activation.metadata.id),
+            lease_epoch,
+        ),
+        other => panic!("expected DispatchActivation, got {other:?}"),
+    };
+    let cfg = ConfigRevision::new_merged(
+        "System".to_string(),
+        ModelRequestSpec::new("gpt-4.1"),
+        vec![],
+    );
+    let perm = PermissionSnapshot::from_effective_policy(PermissionPolicyLayer::default());
+    tunnel
+        .accept_activation(sess_id.clone(), act_id.clone(), epoch, cfg, perm)
+        .await
+        .expect("accept");
+    tunnel
+        .complete_activation(
+            sess_id.clone(),
+            act_id.clone(),
+            epoch,
+            None,
+            ActivationTerminalOutcome::Succeeded { usage: None },
+        )
+        .await
+        .expect("complete activation");
+
+    // Simulate a `lifecycle = session` process continuing after activation completion
+    let started_at = chrono::Utc::now() - chrono::Duration::seconds(12);
+    let running_proc = ManagedProcessInfo {
+        process_id: ProcessId::new("proc_live_1"),
+        pid: Some(42424),
+        session_id: sess_id.clone(),
+        activation_id: act_id.clone(),
+        command: "python train.py --epochs 10".to_string(),
+        lifecycle: ProcessLifecycle::Session,
+        phase: ManagedProcessPhase::Running,
+        exit_code: None,
+        started_at,
+        finished_at: None,
+        duration_ms: 12_000,
+    };
+    let stopped_proc = ManagedProcessInfo {
+        phase: ManagedProcessPhase::Killed,
+        exit_code: Some(-1),
+        finished_at: Some(chrono::Utc::now()),
+        duration_ms: 12_500,
+        ..running_proc.clone()
+    };
+
+    // Daemon push handler task replying to ListSessionProcesses / StopSessionProcess
+    let tunnel_responder = tunnel.clone();
+    let running_clone = running_proc.clone();
+    let stopped_clone = stopped_proc.clone();
+    let responder_handle = tokio::spawn(async move {
+        let mut is_killed = false;
+        while let Some(ev) = push_rx.recv().await {
+            match ev {
+                DaemonPushEvent::ListSessionProcesses {
+                    request_id,
+                    session_id,
+                } => {
+                    let proc_item = if is_killed {
+                        stopped_clone.clone()
+                    } else {
+                        running_clone.clone()
+                    };
+                    tunnel_responder.send_list_session_processes_reply(
+                        request_id,
+                        ListSessionProcessesResponse {
+                            session_id,
+                            node_id: Some(NodeId::new("node_proc_1")),
+                            node_online: true,
+                            processes: vec![proc_item],
+                            error: None,
+                        },
+                    );
+                }
+                DaemonPushEvent::StopSessionProcess {
+                    request_id,
+                    process_id,
+                    ..
+                } => {
+                    is_killed = true;
+                    assert_eq!(process_id, "proc_live_1");
+                    tunnel_responder.send_stop_session_process_reply(
+                        request_id,
+                        StopSessionProcessResponse {
+                            ok: true,
+                            process: Some(stopped_clone.clone()),
+                            error: None,
+                        },
+                    );
+                }
+                _ => {}
+            }
+        }
+    });
+
+    let listed = client
+        .list_session_processes(&sess_id)
+        .await
+        .expect("list processes");
+    assert!(listed.node_online);
+    assert_eq!(listed.processes.len(), 1);
+    assert_eq!(listed.processes[0].phase, ManagedProcessPhase::Running);
+    assert_eq!(listed.processes[0].duration_ms, 12_000);
+
+    let stop_resp = client
+        .stop_session_process(&sess_id, "proc_live_1")
+        .await
+        .expect("stop process");
+    assert!(stop_resp.ok);
+    assert_eq!(
+        stop_resp.process.as_ref().map(|p| p.phase),
+        Some(ManagedProcessPhase::Killed)
+    );
+
+    // Calling stop again is idempotent and must not duplicate BackgroundProcessExited events
+    let stop_again = client
+        .stop_session_process(&sess_id, "proc_live_1")
+        .await
+        .expect("stop process again");
+    assert!(stop_again.ok);
+
+    let events = client
+        .read_events(Some(&sess_id), 0)
+        .await
+        .expect("read events");
+    let exit_events: Vec<_> = events
+        .iter()
+        .filter(|e| matches!(e.event, SessionEvent::BackgroundProcessExited { .. }))
+        .collect();
+    assert_eq!(exit_events.len(), 1);
+
+    // Also test natural exit fallback via ReportSessionProcessExited for another process
+    let natural_proc = ManagedProcessInfo {
+        process_id: ProcessId::new("proc_natural_2"),
+        pid: Some(43434),
+        session_id: sess_id.clone(),
+        activation_id: act_id,
+        command: "sleep 1".to_string(),
+        lifecycle: ProcessLifecycle::Session,
+        phase: ManagedProcessPhase::Exited,
+        exit_code: Some(0),
+        started_at,
+        finished_at: Some(chrono::Utc::now()),
+        duration_ms: 1_000,
+    };
+    tunnel.report_session_process_exited(sess_id.clone(), natural_proc);
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    let events2 = client
+        .read_events(Some(&sess_id), 0)
+        .await
+        .expect("read events after natural exit");
+    let exit_events2: Vec<_> = events2
+        .iter()
+        .filter(|e| matches!(e.event, SessionEvent::BackgroundProcessExited { .. }))
+        .collect();
+    assert_eq!(exit_events2.len(), 2);
+
+    responder_handle.abort();
+    cancel.cancel();
+}

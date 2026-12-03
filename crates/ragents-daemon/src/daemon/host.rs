@@ -66,17 +66,25 @@ impl ProcessNotificationSink for DaemonProcessSink {
             .expect("lease_epochs poisoned")
             .get(&process.activation_id)
             .copied();
-        if let Some(epoch) = maybe_epoch {
-            let _ = self
-                .tunnel
+        let emitted = if let Some(epoch) = maybe_epoch {
+            self.tunnel
                 .emit_event(
                     process.session_id.clone(),
                     process.activation_id.clone(),
                     epoch,
                     None,
-                    SessionEvent::BackgroundProcessExited { process },
+                    SessionEvent::BackgroundProcessExited {
+                        process: process.clone(),
+                    },
                 )
-                .await;
+                .await
+                .is_ok()
+        } else {
+            false
+        };
+        if !emitted {
+            self.tunnel
+                .report_session_process_exited(process.session_id.clone(), process);
         }
     }
 }

@@ -99,6 +99,10 @@ pub struct ApiServerState {
     pub(crate) next_tunnel_conn_id: Arc<AtomicU64>,
     pub(crate) pending_node_ext:
         Arc<Mutex<HashMap<String, oneshot::Sender<NodeExtensionCallResponse>>>>,
+    pub(crate) pending_list_processes:
+        Arc<Mutex<HashMap<String, oneshot::Sender<ListSessionProcessesResponse>>>>,
+    pub(crate) pending_stop_process:
+        Arc<Mutex<HashMap<String, oneshot::Sender<StopSessionProcessResponse>>>>,
     pub(crate) tunnel_reply_cache: Arc<Mutex<TunnelReplyCache>>,
     pub(crate) shutdown: CancellationToken,
 }
@@ -122,6 +126,8 @@ impl ApiServerState {
             daemon_peers: Arc::new(Mutex::new(HashMap::new())),
             next_tunnel_conn_id: Arc::new(AtomicU64::new(0)),
             pending_node_ext: Arc::new(Mutex::new(HashMap::new())),
+            pending_list_processes: Arc::new(Mutex::new(HashMap::new())),
+            pending_stop_process: Arc::new(Mutex::new(HashMap::new())),
             tunnel_reply_cache: Arc::new(Mutex::new(TunnelReplyCache::default())),
             shutdown: CancellationToken::new(),
         };
@@ -298,6 +304,14 @@ pub fn build_router(state: ApiServerState) -> Router {
         .route(
             "/api/v1/sessions/{session_id}/resume",
             post(http::handle_resume_session),
+        )
+        .route(
+            "/api/v1/sessions/{session_id}/processes",
+            get(http::handle_list_session_processes),
+        )
+        .route(
+            "/api/v1/sessions/{session_id}/processes/{process_id}/stop",
+            post(http::handle_stop_session_process),
         )
         .route(
             "/api/v1/activations/{activation_id}",

@@ -966,6 +966,81 @@ impl SqliteStore {
             }
         }
     }
+
+    pub fn record_session_process_exited(
+        &self,
+        session_id: &SessionId,
+        expected_node_id: Option<&NodeId>,
+        process: ManagedProcessInfo,
+    ) -> Result<Option<SessionEventEnvelope>, StoreError> {
+        let mut events_to_publish = Vec::new();
+        let envelope = {
+            let mut conn = self.conn.lock().expect("store mutex poisoned");
+            let tx = conn.transaction()?;
+
+            let mut session = Self::load_session_in_tx(&tx, session_id)?
+                .ok_or_else(|| StoreError::NotFound(format!("session {session_id}")))?;
+
+            if let Some(node_id) = expected_node_id {
+                let owner_matches = session
+                    .status
+                    .bound_node_id
+                    .as_ref()
+                    .is_some_and(|bound| bound == node_id);
+                if !owner_matches {
+                    return Err(StoreError::Conflict(format!(
+                        "node '{node_id}' does not own session {session_id}"
+                    )));
+                }
+            }
+
+            // Idempotency guard: never emit duplicate BackgroundProcessExited for the same process_id
+            let already_recorded = {
+                let mut stmt = tx.prepare(
+                    "SELECT payload_json FROM events
+                     WHERE session_id = ?1 AND kind = 'background_process_exited'",
+                )?;
+                let rows = stmt.query_map(params![session_id.as_str()], |r| r.get::<_, String>(0))?;
+                let mut found = false;
+                for row in rows {
+                    if let Ok(env) = serde_json::from_str::<SessionEventEnvelope>(&row?) {
+                        if let SessionEvent::BackgroundProcessExited { process: existing } =
+                            env.event
+                        {
+                            if existing.process_id == process.process_id {
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                found
+            };
+            if already_recorded {
+                return Ok(None);
+            }
+
+            let activation_id = Some(process.activation_id.clone());
+            let ev = Self::append_event_in_tx(
+                &tx,
+                session_id,
+                activation_id,
+                None,
+                None,
+                SessionEvent::BackgroundProcessExited { process },
+            )?;
+            session.status.event_count = ev.event_seq.value() + 1;
+            Self::save_session_in_tx(&tx, &mut session)?;
+            events_to_publish.push(ev.clone());
+            tx.commit()?;
+            Some(ev)
+        };
+
+        if !events_to_publish.is_empty() {
+            self.publish_events(events_to_publish);
+        }
+        Ok(envelope)
+    }
 }
 
 fn normalize_path_key(path: &std::path::Path) -> String {

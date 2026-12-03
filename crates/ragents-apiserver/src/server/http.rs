@@ -212,6 +212,225 @@ pub(crate) async fn handle_node_extension_call(
     }
 }
 
+fn resolve_session_target_node(session: &Session) -> Option<NodeId> {
+    if let Some(ref bound) = session.status.bound_node_id {
+        return Some(bound.clone());
+    }
+    match &session.spec.scheduling {
+        SchedulingMode::Pinned { node_id, .. } => Some(node_id.clone()),
+        SchedulingMode::Floating { .. } => None,
+    }
+}
+
+pub(crate) async fn handle_list_session_processes(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+) -> Result<Json<ListSessionProcessesResponse>, ApiError> {
+    state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "GET",
+            &format!("/api/v1/sessions/{session_id}/processes"),
+            &headers,
+        )
+        .await?;
+
+    let sid = SessionId::new(session_id);
+    let session = state
+        .store
+        .get_session(&sid)?
+        .ok_or_else(|| StoreError::NotFound(format!("session {sid}")))?;
+    let target_node = resolve_session_target_node(&session);
+    let Some(node_id) = target_node else {
+        return Ok(Json(ListSessionProcessesResponse {
+            session_id: sid,
+            node_id: None,
+            node_online: false,
+            processes: Vec::new(),
+            error: None,
+        }));
+    };
+
+    let daemon_tx = state
+        .daemon_peers
+        .lock()
+        .expect("peers mutex poisoned")
+        .get(&node_id)
+        .map(|p| p.out_tx.clone());
+    let Some(daemon_tx) = daemon_tx else {
+        return Ok(Json(ListSessionProcessesResponse {
+            session_id: sid,
+            node_id: Some(node_id),
+            node_online: false,
+            processes: Vec::new(),
+            error: None,
+        }));
+    };
+
+    let request_id = format!("proclist_{}", uuid::Uuid::now_v7());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    state
+        .pending_list_processes
+        .lock()
+        .expect("pending_list_processes mutex poisoned")
+        .insert(request_id.clone(), tx);
+
+    if daemon_tx
+        .send(ServerToDaemonMessage::ListSessionProcesses {
+            request_id: request_id.clone(),
+            session_id: sid.clone(),
+        })
+        .is_err()
+    {
+        state
+            .pending_list_processes
+            .lock()
+            .expect("pending_list_processes mutex poisoned")
+            .remove(&request_id);
+        return Ok(Json(ListSessionProcessesResponse {
+            session_id: sid,
+            node_id: Some(node_id),
+            node_online: false,
+            processes: Vec::new(),
+            error: Some("Failed to send list_processes request to node tunnel".to_string()),
+        }));
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(15), rx).await {
+        Ok(Ok(resp)) => Ok(Json(resp)),
+        Ok(Err(_)) => Ok(Json(ListSessionProcessesResponse {
+            session_id: sid,
+            node_id: Some(node_id),
+            node_online: false,
+            processes: Vec::new(),
+            error: Some("Node tunnel closed while listing session processes".to_string()),
+        })),
+        Err(_) => {
+            state
+                .pending_list_processes
+                .lock()
+                .expect("pending_list_processes mutex poisoned")
+                .remove(&request_id);
+            Ok(Json(ListSessionProcessesResponse {
+                session_id: sid,
+                node_id: Some(node_id),
+                node_online: false,
+                processes: Vec::new(),
+                error: Some("Timed out waiting for node process list".to_string()),
+            }))
+        }
+    }
+}
+
+pub(crate) async fn handle_stop_session_process(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Path((session_id, process_id)): Path<(String, String)>,
+) -> Result<Json<StopSessionProcessResponse>, ApiError> {
+    state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "POST",
+            &format!("/api/v1/sessions/{session_id}/processes/{process_id}/stop"),
+            &headers,
+        )
+        .await?;
+
+    let sid = SessionId::new(session_id);
+    let session = state
+        .store
+        .get_session(&sid)?
+        .ok_or_else(|| StoreError::NotFound(format!("session {sid}")))?;
+    let Some(node_id) = resolve_session_target_node(&session) else {
+        return Ok(Json(StopSessionProcessResponse {
+            ok: false,
+            process: None,
+            error: Some(format!("Session {sid} is not bound to any node")),
+        }));
+    };
+
+    let daemon_tx = state
+        .daemon_peers
+        .lock()
+        .expect("peers mutex poisoned")
+        .get(&node_id)
+        .map(|p| p.out_tx.clone());
+    let Some(daemon_tx) = daemon_tx else {
+        return Ok(Json(StopSessionProcessResponse {
+            ok: false,
+            process: None,
+            error: Some(format!(
+                "Node '{node_id}' is currently offline / not connected"
+            )),
+        }));
+    };
+
+    let request_id = format!("procstop_{}", uuid::Uuid::now_v7());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    state
+        .pending_stop_process
+        .lock()
+        .expect("pending_stop_process mutex poisoned")
+        .insert(request_id.clone(), tx);
+
+    if daemon_tx
+        .send(ServerToDaemonMessage::StopSessionProcess {
+            request_id: request_id.clone(),
+            session_id: sid.clone(),
+            process_id,
+        })
+        .is_err()
+    {
+        state
+            .pending_stop_process
+            .lock()
+            .expect("pending_stop_process mutex poisoned")
+            .remove(&request_id);
+        return Ok(Json(StopSessionProcessResponse {
+            ok: false,
+            process: None,
+            error: Some(format!("Failed to send stop_process request to node '{node_id}'")),
+        }));
+    }
+
+    match tokio::time::timeout(std::time::Duration::from_secs(30), rx).await {
+        Ok(Ok(resp)) => {
+            if resp.ok {
+                if let Some(ref proc_info) = resp.process {
+                    if proc_info.phase != ManagedProcessPhase::Running {
+                        let _ = state.store.record_session_process_exited(
+                            &sid,
+                            Some(&node_id),
+                            proc_info.clone(),
+                        );
+                    }
+                }
+            }
+            Ok(Json(resp))
+        }
+        Ok(Err(_)) => Ok(Json(StopSessionProcessResponse {
+            ok: false,
+            process: None,
+            error: Some("Node tunnel closed while stopping process".to_string()),
+        })),
+        Err(_) => {
+            state
+                .pending_stop_process
+                .lock()
+                .expect("pending_stop_process mutex poisoned")
+                .remove(&request_id);
+            Ok(Json(StopSessionProcessResponse {
+                ok: false,
+                process: None,
+                error: Some("Timed out waiting for node to stop process".to_string()),
+            }))
+        }
+    }
+}
+
 pub(crate) async fn handle_create_session(
     State(state): State<ApiServerState>,
     headers: HeaderMap,

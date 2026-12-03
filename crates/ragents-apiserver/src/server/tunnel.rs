@@ -659,6 +659,43 @@ fn handle_daemon_message(
                 let _ = tx.send(*response);
             }
         }
+        DaemonToServerMessage::ReportSessionProcessExited {
+            session_id,
+            process,
+        } => {
+            let Some(ref node_id) = *registered_node_id else {
+                return;
+            };
+            let _ = state
+                .store
+                .record_session_process_exited(&session_id, Some(node_id), process);
+        }
+        DaemonToServerMessage::ListSessionProcessesReply {
+            request_id,
+            response,
+        } => {
+            if let Some(tx) = state
+                .pending_list_processes
+                .lock()
+                .expect("pending_list_processes mutex poisoned")
+                .remove(&request_id)
+            {
+                let _ = tx.send(*response);
+            }
+        }
+        DaemonToServerMessage::StopSessionProcessReply {
+            request_id,
+            response,
+        } => {
+            if let Some(tx) = state
+                .pending_stop_process
+                .lock()
+                .expect("pending_stop_process mutex poisoned")
+                .remove(&request_id)
+            {
+                let _ = tx.send(*response);
+            }
+        }
     }
 }
 

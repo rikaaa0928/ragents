@@ -351,6 +351,49 @@ impl AgentDaemon {
                                 });
                                 false
                             }
+                            Some(DaemonPushEvent::ListSessionProcesses {
+                                request_id,
+                                session_id,
+                            }) => {
+                                let processes = process_manager.list_session_processes(&session_id);
+                                tunnel.send_list_session_processes_reply(
+                                    request_id,
+                                    ListSessionProcessesResponse {
+                                        session_id,
+                                        node_id: Some(daemon.config.node_id.clone()),
+                                        node_online: true,
+                                        processes,
+                                        error: None,
+                                    },
+                                );
+                                false
+                            }
+                            Some(DaemonPushEvent::StopSessionProcess {
+                                request_id,
+                                session_id,
+                                process_id,
+                            }) => {
+                                let pm = process_manager.clone();
+                                let tunnel_for_stop = tunnel.clone();
+                                tokio::spawn(async move {
+                                    let resp = match pm.stop_process(&session_id, &process_id).await
+                                    {
+                                        Ok(action_resp) => StopSessionProcessResponse {
+                                            ok: action_resp.ok,
+                                            process: action_resp.process,
+                                            error: action_resp.error,
+                                        },
+                                        Err(e) => StopSessionProcessResponse {
+                                            ok: false,
+                                            process: None,
+                                            error: Some(e.to_string()),
+                                        },
+                                    };
+                                    tunnel_for_stop
+                                        .send_stop_session_process_reply(request_id, resp);
+                                });
+                                false
+                            }
                             Some(DaemonPushEvent::Disconnected) | None => true,
                         }
                     }

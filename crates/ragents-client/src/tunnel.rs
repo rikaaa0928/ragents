@@ -35,6 +35,15 @@ pub enum DaemonPushEvent {
         request_id: String,
         request: NodeExtensionCallRequest,
     },
+    ListSessionProcesses {
+        request_id: String,
+        session_id: SessionId,
+    },
+    StopSessionProcess {
+        request_id: String,
+        session_id: SessionId,
+        process_id: String,
+    },
     Disconnected,
 }
 
@@ -953,6 +962,51 @@ impl DaemonTunnelHandle {
         });
     }
 
+    pub fn report_session_process_exited(
+        &self,
+        session_id: SessionId,
+        process: ManagedProcessInfo,
+    ) {
+        let out_tx = {
+            let guard = self.inner.lock().expect("tunnel mutex poisoned");
+            guard.out_tx.clone()
+        };
+        let _ = out_tx.send(DaemonToServerMessage::ReportSessionProcessExited {
+            session_id,
+            process,
+        });
+    }
+
+    pub fn send_list_session_processes_reply(
+        &self,
+        request_id: String,
+        response: ListSessionProcessesResponse,
+    ) {
+        let out_tx = {
+            let guard = self.inner.lock().expect("tunnel mutex poisoned");
+            guard.out_tx.clone()
+        };
+        let _ = out_tx.send(DaemonToServerMessage::ListSessionProcessesReply {
+            request_id,
+            response: Box::new(response),
+        });
+    }
+
+    pub fn send_stop_session_process_reply(
+        &self,
+        request_id: String,
+        response: StopSessionProcessResponse,
+    ) {
+        let out_tx = {
+            let guard = self.inner.lock().expect("tunnel mutex poisoned");
+            guard.out_tx.clone()
+        };
+        let _ = out_tx.send(DaemonToServerMessage::StopSessionProcessReply {
+            request_id,
+            response: Box::new(response),
+        });
+    }
+
     fn expect_ack(msg: ServerToDaemonMessage) -> Result<AckPayload, ClientError> {
         match msg {
             ServerToDaemonMessage::Ack {
@@ -996,7 +1050,10 @@ impl DaemonTunnelHandle {
             | DaemonToServerMessage::CompleteActivation { request_id, .. }
             | DaemonToServerMessage::RolloverCompactedSession { request_id, .. }
             | DaemonToServerMessage::QuerySessionHistory { request_id, .. }
-            | DaemonToServerMessage::NodeExtensionReply { request_id, .. } => request_id,
+            | DaemonToServerMessage::NodeExtensionReply { request_id, .. }
+            | DaemonToServerMessage::ListSessionProcessesReply { request_id, .. }
+            | DaemonToServerMessage::StopSessionProcessReply { request_id, .. } => request_id,
+            DaemonToServerMessage::ReportSessionProcessExited { .. } => "",
         }
     }
 }
@@ -1185,6 +1242,26 @@ pub async fn connect_daemon_tunnel_with_token(
                     let _ = push_tx.send(DaemonPushEvent::NodeExtensionCall {
                         request_id,
                         request,
+                    });
+                }
+                ServerToDaemonMessage::ListSessionProcesses {
+                    request_id,
+                    session_id,
+                } => {
+                    let _ = push_tx.send(DaemonPushEvent::ListSessionProcesses {
+                        request_id,
+                        session_id,
+                    });
+                }
+                ServerToDaemonMessage::StopSessionProcess {
+                    request_id,
+                    session_id,
+                    process_id,
+                } => {
+                    let _ = push_tx.send(DaemonPushEvent::StopSessionProcess {
+                        request_id,
+                        session_id,
+                        process_id,
                     });
                 }
                 ServerToDaemonMessage::EventNotification { .. } => {}

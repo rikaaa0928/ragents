@@ -99,3 +99,24 @@ pub struct ProcessActionResponse {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub processes: Option<Vec<ManagedProcessInfo>>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListSessionProcessesResponse {
+    pub session_id: SessionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<NodeId>,
+    pub node_online: bool,
+    #[serde(default)]
+    pub processes: Vec<ManagedProcessInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopSessionProcessResponse {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process: Option<ManagedProcessInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}

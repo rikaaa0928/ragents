@@ -430,4 +430,38 @@ impl RagentsClient {
             .await?;
         Self::parse_response(resp).await
     }
+
+    pub async fn list_session_processes(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<ListSessionProcessesResponse, ClientError> {
+        let resp = self
+            .http
+            .get(format!(
+                "{}/api/v1/sessions/{}/processes",
+                self.base_url,
+                session_id.as_str()
+            ))
+            .send()
+            .await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn stop_session_process(
+        &self,
+        session_id: &SessionId,
+        process_id: &str,
+    ) -> Result<StopSessionProcessResponse, ClientError> {
+        let resp = self
+            .http
+            .post(format!(
+                "{}/api/v1/sessions/{}/processes/{}/stop",
+                self.base_url,
+                session_id.as_str(),
+                process_id
+            ))
+            .send()
+            .await?;
+        Self::parse_response(resp).await
+    }
 }

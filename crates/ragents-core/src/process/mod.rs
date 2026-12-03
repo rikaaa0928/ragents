@@ -627,24 +627,29 @@ impl ProcessManager {
                 ..Default::default()
             })
         } else {
-            let guard = self.entries.lock().expect("entries poisoned");
-            let mut list = Vec::new();
-            for entry in guard.values() {
-                let mut info = entry.lock().expect("process entry poisoned").info.clone();
-                if &info.session_id == session_id {
-                    if info.phase == ManagedProcessPhase::Running {
-                        info.duration_ms = (now - info.started_at).num_milliseconds().max(0) as u64;
-                    }
-                    list.push(info);
-                }
-            }
-            list.sort_by_key(|i| i.started_at);
             Ok(ProcessActionResponse {
                 ok: true,
-                processes: Some(list),
+                processes: Some(self.list_session_processes(session_id)),
                 ..Default::default()
             })
         }
+    }
+
+    pub fn list_session_processes(&self, session_id: &SessionId) -> Vec<ManagedProcessInfo> {
+        let now = Utc::now();
+        let guard = self.entries.lock().expect("entries poisoned");
+        let mut list = Vec::new();
+        for entry in guard.values() {
+            let mut info = entry.lock().expect("process entry poisoned").info.clone();
+            if &info.session_id == session_id {
+                if info.phase == ManagedProcessPhase::Running {
+                    info.duration_ms = (now - info.started_at).num_milliseconds().max(0) as u64;
+                }
+                list.push(info);
+            }
+        }
+        list.sort_by_key(|i| i.started_at);
+        list
     }
 
     fn query_logs(
@@ -722,12 +727,11 @@ impl ProcessManager {
 
         let (notify, pid, is_running) = {
             let mut guard = entry.lock().expect("process entry poisoned");
-            guard.suppressed_notification = true;
-            (
-                guard.stop_notify.clone(),
-                guard.info.pid,
-                guard.info.phase == ManagedProcessPhase::Running,
-            )
+            let running = guard.info.phase == ManagedProcessPhase::Running;
+            if running {
+                guard.suppressed_notification = true;
+            }
+            (guard.stop_notify.clone(), guard.info.pid, running)
         };
 
         if is_running {
@@ -735,7 +739,7 @@ impl ProcessManager {
                 kill_process_group(p).await;
             }
             notify.notify_waiters();
-            for _ in 0..20 {
+            for _ in 0..40 {
                 if entry.lock().expect("process entry poisoned").info.phase
                     != ManagedProcessPhase::Running
                 {
