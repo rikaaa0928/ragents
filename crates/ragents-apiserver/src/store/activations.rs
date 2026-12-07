@@ -1028,7 +1028,7 @@ impl SqliteStore {
 
             let mut should_notify_daemon = false;
 
-            for (req_id, res_spec) in patch.interaction_responses {
+            for (req_id, mut res_spec) in patch.interaction_responses {
                 if let Some(pending_req) = act
                     .status
                     .pending_interactions
@@ -1045,6 +1045,12 @@ impl SqliteStore {
                             ),
                         ));
                     }
+                    res_spec.message = res_spec
+                        .message
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string);
                     act.status.pending_interactions.retain(|p| p.id != req_id);
                     act.spec
                         .interaction_responses
@@ -1161,6 +1167,7 @@ impl SqliteStore {
                             request_id: req_id,
                             decision: res_spec.decision,
                             override_path: res_spec.override_path.clone(),
+                            message: res_spec.message.clone(),
                             resulting_snapshot_ref: snap.permission_snapshot_ref,
                         },
                     )?;

@@ -217,6 +217,7 @@ impl ProcessManager {
             }
 
             let mut all_approved = true;
+            let mut denied_err: Option<String> = None;
             for v in new_violations {
                 if let Err(denied_msg) = request_sandbox_violation_approval(
                     host,
@@ -230,6 +231,7 @@ impl ProcessManager {
                 .await
                 {
                     output.stderr.push_str(&format!("\n{denied_msg}"));
+                    denied_err = Some(denied_msg);
                     all_approved = false;
                     break;
                 }
@@ -237,12 +239,12 @@ impl ProcessManager {
 
             if !all_approved {
                 final_resp = ProcessActionResponse {
-                    ok: output.error.is_none(),
+                    ok: false,
                     exit_code: Some(output.exit_code),
                     duration_ms: Some(elapsed_ms),
                     stdout: Some(output.stdout),
                     stderr: Some(output.stderr),
-                    error: output.error,
+                    error: output.error.or(denied_err),
                     ..Default::default()
                 };
                 break;
@@ -369,6 +371,7 @@ impl ProcessManager {
                 let _ = out_reader.await;
                 let _ = err_reader.await;
                 let exit_code = status.code().unwrap_or(-1);
+                let mut denial_error: Option<String> = None;
 
                 if exit_code != 0 && sandbox_state.mode() != SandboxMode::Disabled {
                     let combined = entry
@@ -411,7 +414,7 @@ impl ProcessManager {
                         if let Some(host) = core_host {
                             let mut all_approved = true;
                             for v in new_violations {
-                                if request_sandbox_violation_approval(
+                                if let Err(denied_msg) = request_sandbox_violation_approval(
                                     host,
                                     plugin_name,
                                     &command,
@@ -421,8 +424,12 @@ impl ProcessManager {
                                     &mut temporary_once_paths,
                                 )
                                 .await
-                                .is_err()
                                 {
+                                    entry
+                                        .lock()
+                                        .expect("process entry poisoned")
+                                        .append_stderr(&denied_msg);
+                                    denial_error = Some(denied_msg);
                                     all_approved = false;
                                     break;
                                 }
@@ -448,6 +455,20 @@ impl ProcessManager {
                     .lock()
                     .expect("entries poisoned")
                     .insert(proc_id.to_string(), entry);
+
+                if let Some(denied_msg) = denial_error {
+                    for tmp_path in temporary_once_paths {
+                        sandbox_state.revoke_temporary_path(&tmp_path);
+                    }
+                    return Ok(ProcessActionResponse {
+                        ok: false,
+                        exit_code: Some(exit_code),
+                        duration_ms: Some(duration_ms),
+                        error: Some(denied_msg),
+                        process: Some(final_info),
+                        ..Default::default()
+                    });
+                }
 
                 if let Some(ref sink) = self.sink {
                     let notif = format_exit_notification(&final_info);

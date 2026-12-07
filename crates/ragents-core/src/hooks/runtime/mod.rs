@@ -104,6 +104,7 @@ pub(crate) struct HostState {
     pub(crate) root_fd_rep: Option<u32>,
     pub(crate) invoke_approved_writes: Vec<PathBuf>,
     pub(crate) invoke_approved_reads: Vec<PathBuf>,
+    pub(crate) wasi_denial_reasons: Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl WasiView for HostState {
@@ -590,11 +591,14 @@ impl WasmPlugin {
         }
 
         wasi_builder.allow_ip_name_lookup(true);
+        let wasi_denial_reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
         let core_host_for_sock = self.core_host.clone();
         let plugin_for_sock = self.name.clone();
+        let denial_reasons_for_sock = Arc::clone(&wasi_denial_reasons);
         wasi_builder.socket_addr_check(move |addr, addr_use| {
             let core_host = core_host_for_sock.clone();
             let plugin_name = plugin_for_sock.clone();
+            let denial_reasons = denial_reasons_for_sock.clone();
             Box::pin(async move {
                 let Some(host_cb) = core_host else {
                     return true;
@@ -642,7 +646,14 @@ impl WasmPlugin {
                                 true
                             }
                         }
-                        _ => false,
+                        Ok(PermissionOutcome::Denied { reason }) => {
+                            wasi_permissions::push_wasi_denial(&denial_reasons, reason);
+                            false
+                        }
+                        Err(err) => {
+                            wasi_permissions::push_wasi_denial(&denial_reasons, err.to_string());
+                            false
+                        }
                     }
                 })
                 .await
@@ -656,6 +667,7 @@ impl WasmPlugin {
             http_hooks: wasi_permissions::HostHttpHooks {
                 core_host: self.core_host.clone(),
                 plugin_name: self.name.clone(),
+                wasi_denial_reasons: Arc::clone(&wasi_denial_reasons),
             },
             table: ResourceTable::new(),
             plugin_name: self.name.clone(),
@@ -669,6 +681,7 @@ impl WasmPlugin {
             root_fd_rep: None,
             invoke_approved_writes: Vec::new(),
             invoke_approved_reads: Vec::new(),
+            wasi_denial_reasons,
         }
     }
 
@@ -702,6 +715,9 @@ impl WasmPlugin {
     async fn release_runtime(&self, mut rt: PluginRuntime) {
         rt.store.data_mut().invoke_approved_writes.clear();
         rt.store.data_mut().invoke_approved_reads.clear();
+        if let Ok(mut guard) = rt.store.data().wasi_denial_reasons.lock() {
+            guard.clear();
+        }
         let mut pool = self.pool.lock().await;
         if pool.len() < MAX_POOLED_RUNTIMES {
             pool.push(rt);
@@ -752,23 +768,47 @@ impl WasmPlugin {
     }
 
     pub async fn invoke(&self, request: &HookRequest) -> Result<serde_json::Value, CoreError> {
+        let is_tools_call = request.hook == "tools.call";
         let request = serde_json::to_string(request)?;
         let mut runtime = self.acquire_runtime().await?;
         runtime.store.data_mut().invoke_approved_writes.clear();
         runtime.store.data_mut().invoke_approved_reads.clear();
+        if let Ok(mut guard) = runtime.store.data().wasi_denial_reasons.lock() {
+            guard.clear();
+        }
         let call_res = runtime
             .bindings
             .ragent_extension_lifecycle()
             .call_invoke(&mut runtime.store, &request)
             .await;
+        let denials: Vec<String> = runtime
+            .store
+            .data()
+            .wasi_denial_reasons
+            .lock()
+            .map(|mut guard| std::mem::take(&mut *guard))
+            .unwrap_or_default();
         match call_res {
             Ok(Ok(response)) => {
                 self.release_runtime(runtime).await;
-                serde_json::from_str(&response).map_err(CoreError::Json)
+                let mut val: serde_json::Value =
+                    serde_json::from_str(&response).map_err(CoreError::Json)?;
+                if is_tools_call && !denials.is_empty() {
+                    enrich_tool_result_with_wasi_denials(&mut val, &denials);
+                }
+                Ok(val)
             }
             Ok(Err(error)) => {
                 self.release_runtime(runtime).await;
-                Err(CoreError::ToolError(format!("{}: {error}", self.name)))
+                if !denials.is_empty() {
+                    let denial_text = denials.join(" | ");
+                    Err(CoreError::ToolError(format!(
+                        "{}: {error} ([PERMISSION_DENIED] {denial_text})",
+                        self.name
+                    )))
+                } else {
+                    Err(CoreError::ToolError(format!("{}: {error}", self.name)))
+                }
             }
             Err(trap) => Err(tool_error(trap)),
         }
@@ -842,6 +882,39 @@ impl WasmPlugin {
         self.release_runtime(runtime).await;
         Ok((status, body_str))
     }
+}
+
+fn enrich_tool_result_with_wasi_denials(val: &mut serde_json::Value, denials: &[String]) {
+    let Some(obj) = val.get_mut("payload").and_then(|p| p.as_object_mut()) else {
+        return;
+    };
+    if obj.get("success").and_then(|v| v.as_bool()) == Some(true) {
+        return;
+    }
+    let denial_text = denials.join(" | ");
+    let note = format!(
+        "[PERMISSION_DENIED] {denial_text}\nDo NOT retry this same restricted target unless the user instructs otherwise; follow any user suggestion/question above, switch to an alternative approach within authorized directories, or reply to the user."
+    );
+    match obj.get_mut("output") {
+        Some(serde_json::Value::String(s)) => {
+            if !s.contains(&denial_text) {
+                if !s.is_empty() {
+                    s.push('\n');
+                }
+                s.push_str(&note);
+            }
+        }
+        Some(serde_json::Value::Array(arr)) => {
+            arr.push(serde_json::json!({
+                "type": "input_text",
+                "text": note,
+            }));
+        }
+        _ => {
+            obj.insert("output".to_string(), serde_json::Value::String(note));
+        }
+    }
+    obj.insert("error".to_string(), serde_json::Value::String(denial_text));
 }
 
 fn tool_error(error: impl std::fmt::Display) -> CoreError {

@@ -586,6 +586,9 @@ pub struct PermissionResolutionSpec {
     /// Optional user-adjusted directory/file path overriding the suggested path in `PermissionRequest.capability`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_path: Option<PathBuf>,
+    /// Optional user message (suggestion, alternative approach, or question) attached when responding (typically on Deny)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
     pub responded_at: DateTime<Utc>,
 }
 

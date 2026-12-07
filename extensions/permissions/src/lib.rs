@@ -241,7 +241,7 @@ External paths and external HTTP hosts default to interactive approval (`ask`):\
                     .reason
                     .unwrap_or_else(|| "Denied by user or permission policy".into());
                 let denied_msg = format!(
-                    "[PERMISSION_DENIED] Permission DENIED for `{}` on `{}`: {deny_reason}\nDo NOT retry this same restricted target unless the user instructs otherwise; switch to an alternative approach within authorized directories or inform the user.",
+                    "[PERMISSION_DENIED] Permission DENIED for `{}` on `{}`: {deny_reason}\nDo NOT retry this same restricted target unless the user instructs otherwise; follow any user suggestion/question above, switch to an alternative approach within authorized directories, or reply to the user.",
                     args.capability, args.target
                 );
                 Ok(serde_json::json!({

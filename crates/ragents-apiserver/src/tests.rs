@@ -1019,6 +1019,7 @@ fn test_automatic_permission_pruning_across_scopes() {
         PermissionResolutionSpec {
             decision: PermissionDecision::AllowWorkspace,
             override_path: None,
+            message: None,
             responded_at: Utc::now(),
         },
     );

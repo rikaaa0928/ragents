@@ -302,12 +302,35 @@ impl RagentsClient {
         decision: PermissionDecision,
         override_path: Option<std::path::PathBuf>,
     ) -> Result<Activation, ClientError> {
+        self.respond_permission_with_options(
+            activation_id,
+            request_id,
+            decision,
+            override_path,
+            None,
+        )
+        .await
+    }
+
+    pub async fn respond_permission_with_options(
+        &self,
+        activation_id: &ActivationId,
+        request_id: PermissionRequestId,
+        decision: PermissionDecision,
+        override_path: Option<std::path::PathBuf>,
+        message: Option<String>,
+    ) -> Result<Activation, ClientError> {
         let mut interaction_responses = BTreeMap::new();
         interaction_responses.insert(
             request_id,
             PermissionResolutionSpec {
                 decision,
                 override_path,
+                message: message
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 responded_at: Utc::now(),
             },
         );

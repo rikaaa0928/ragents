@@ -255,11 +255,12 @@ pub async fn watch_activation_to_completion(
                     request_id,
                     decision,
                     override_path,
+                    message,
                     ..
                 } => {
                     println!(
-                        "[event] permission resolved: request_id={} decision={:?} override_path={:?}",
-                        request_id, decision, override_path
+                        "[event] permission resolved: request_id={} decision={:?} override_path={:?} message={:?}",
+                        request_id, decision, override_path, message
                     );
                 }
                 SessionEvent::BackgroundProcessStarted { process } => {

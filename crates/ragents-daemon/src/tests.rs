@@ -2772,6 +2772,7 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
                     PermissionResolutionSpec {
                         decision: PermissionDecision::AllowOnce,
                         override_path: None,
+                        message: None,
                         responded_at: Utc::now(),
                     },
                 );
@@ -2796,6 +2797,7 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
                     PermissionResolutionSpec {
                         decision: PermissionDecision::AllowActivation,
                         override_path: None,
+                        message: None,
                         responded_at: Utc::now(),
                     },
                 );
@@ -2850,6 +2852,7 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
                     PermissionResolutionSpec {
                         decision: PermissionDecision::AllowOnce,
                         override_path: None,
+                        message: None,
                         responded_at: Utc::now(),
                     },
                 );
@@ -2900,6 +2903,7 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
                     PermissionResolutionSpec {
                         decision: PermissionDecision::AllowSession,
                         override_path: None,
+                        message: None,
                         responded_at: Utc::now(),
                     },
                 );
@@ -3099,6 +3103,7 @@ async fn test_concurrent_reads_same_external_dir_deduplicates_permission_ask() {
                     PermissionResolutionSpec {
                         decision: PermissionDecision::AllowSession,
                         override_path: None,
+                        message: None,
                         responded_at: Utc::now(),
                     },
                 );
@@ -3420,6 +3425,7 @@ async fn test_allow_session_write_covers_subsequent_read_without_extra_prompt() 
                     PermissionResolutionSpec {
                         decision: PermissionDecision::AllowSession,
                         override_path: None,
+                        message: None,
                         responded_at: Utc::now(),
                     },
                 );
@@ -3918,6 +3924,250 @@ async fn test_session_background_process_api_list_and_manual_stop_across_idle_ac
             .unwrap_or(false);
         assert!(!alive, "stopped OS process pid {pid} should be dead");
     }
+
+    daemon_cancel.cancel();
+    server_cancel.cancel();
+}
+
+#[tokio::test]
+async fn permission_deny_with_optional_message_reaches_events_and_tools() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let perms_wasm = manifest_dir.join(
+        "../../extensions/permissions/target/wasm32-wasip2/release/ragent_permissions_extension.wasm",
+    );
+    let file_editor_wasm = manifest_dir.join(
+        "../../extensions/file_editor/target/wasm32-wasip2/release/ragent_file_editor_extension.wasm",
+    );
+    if !perms_wasm.exists() || !file_editor_wasm.exists() {
+        return;
+    }
+
+    struct InspectingBackend {
+        script: Arc<Mutex<Vec<ResponseResource>>>,
+        captured_outputs: Arc<Mutex<Vec<(String, String)>>>,
+    }
+    #[async_trait]
+    impl ModelBackend for InspectingBackend {
+        async fn create_response(
+            &self,
+            _endpoint: &ModelEndpointConfig,
+            request: CreateResponseBody,
+        ) -> Result<ResponseResource, CoreError> {
+            if let Some(openresponses_rust::Input::Items(items)) = &request.input {
+                let mut out = self.captured_outputs.lock().unwrap();
+                for item in items {
+                    if let Item::FunctionCallOutput {
+                        call_id, output, ..
+                    } = item
+                    {
+                        let text = serde_json::to_value(output)
+                            .ok()
+                            .and_then(|v| v.as_str().map(String::from))
+                            .unwrap_or_default();
+                        out.push((call_id.clone(), text));
+                    }
+                }
+            }
+            let mut guard = self.script.lock().unwrap();
+            if guard.is_empty() {
+                return Err(CoreError::ResponseFailed("no more scripted responses".into()));
+            }
+            Ok(guard.remove(0))
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    let external_dir = tmp.path().join("other_session");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    std::fs::create_dir_all(&external_dir).unwrap();
+    let secret_file = external_dir.join("secret.txt");
+    std::fs::write(&secret_file, "top-secret").unwrap();
+
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let state = ApiServerState::new(store, 5_000);
+    let server_cancel = CancellationToken::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = serve_tcp(listener, state, server_cancel.clone())
+        .await
+        .unwrap();
+    let server_url = format!("http://{addr}");
+
+    let script = Arc::new(Mutex::new(vec![
+        // Turn 1: passive WASI FS permission trigger via read_file
+        make_openresponses_resource(
+            "resp_deny_1",
+            "gpt-4.1",
+            vec![Item::FunctionCall {
+                id: Some("fc_read".into()),
+                call_id: "call_read_denied".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({
+                    "path": secret_file.to_string_lossy(),
+                })
+                .to_string(),
+                status: None,
+            }],
+            None,
+        ),
+        // Turn 2: explicit request_permission tool trigger
+        make_openresponses_resource(
+            "resp_deny_2",
+            "gpt-4.1",
+            vec![Item::FunctionCall {
+                id: Some("fc_reqperm".into()),
+                call_id: "call_reqperm_denied".into(),
+                name: "request_permission".into(),
+                arguments: serde_json::json!({
+                    "capability": "file_read",
+                    "target": external_dir.to_string_lossy(),
+                    "reason": "Want to browse other session dir"
+                })
+                .to_string(),
+                status: None,
+            }],
+            None,
+        ),
+        // Turn 3: final assistant response
+        make_openresponses_resource(
+            "resp_deny_3",
+            "gpt-4.1",
+            vec![Item::assistant_message("understood")],
+            None,
+        ),
+    ]));
+    let captured_outputs = Arc::new(Mutex::new(Vec::new()));
+
+    let mut cfg = make_daemon_cfg(
+        "node_deny_msg",
+        &server_url,
+        vec!["gpt-4.1"],
+        tmp.path().join("daemon-tmp"),
+    );
+    cfg.allowed_workspace_dirs = vec![ws_root.clone()];
+
+    let daemon_cancel = CancellationToken::new();
+    let daemon = AgentDaemon::new(cfg).with_model_backend(Arc::new(InspectingBackend {
+        script,
+        captured_outputs: captured_outputs.clone(),
+    }));
+    daemon.start(daemon_cancel.clone()).await.unwrap();
+
+    let client = RagentsClient::new(server_url);
+    let mut watch = client.watch_events(None, 0).await.unwrap();
+
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_deny_msg")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Pinned {
+                    node_id: NodeId::new("node_deny_msg"),
+                    workspace_path: ws_root.clone(),
+                },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: Some("System".into()),
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![
+                    ExtensionSpec {
+                        name: "permissions".into(),
+                        path: perms_wasm.to_string_lossy().into(),
+                        enabled: true,
+                        config: serde_json::json!({}),
+                        allowed_dirs: vec![],
+                        filter_env: vec![],
+                    },
+                    ExtensionSpec {
+                        name: "file_editor".into(),
+                        path: file_editor_wasm.to_string_lossy().into(),
+                        enabled: true,
+                        config: serde_json::json!({}),
+                        allowed_dirs: vec![],
+                        filter_env: vec![],
+                    },
+                ],
+                permissions: PermissionPolicyLayer::default(),
+                extra_tmp_dirs: vec![],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("test deny msg")),
+        })
+        .await
+        .unwrap();
+    let sess_id = SessionId::new(created.session.metadata.id);
+    let act_id = created.spawned_activation_id.unwrap();
+
+    let mut step_idx = 0usize;
+    let mut resolved_messages: Vec<Option<String>> = Vec::new();
+    while let Some(Ok(env)) = watch.next().await {
+        if env.session_id != sess_id {
+            continue;
+        }
+        match env.event {
+            SessionEvent::PermissionRequested { request } => {
+                let msg = if step_idx == 0 {
+                    Some("  请到房间共享目录读取素材，不要访问别人的私有目录  ".to_string())
+                } else {
+                    Some("   ".to_string())
+                };
+                step_idx += 1;
+                client
+                    .respond_permission_with_options(
+                        &act_id,
+                        request.id,
+                        PermissionDecision::Deny,
+                        None,
+                        msg,
+                    )
+                    .await
+                    .unwrap();
+            }
+            SessionEvent::PermissionResolved { message, .. } => {
+                resolved_messages.push(message);
+            }
+            SessionEvent::ActivationCompleted { .. } => break,
+            SessionEvent::ActivationFailed { error, .. } => panic!("activation failed: {error}"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        resolved_messages,
+        vec![
+            Some("请到房间共享目录读取素材，不要访问别人的私有目录".to_string()),
+            None
+        ]
+    );
+
+    let outputs = captured_outputs.lock().unwrap().clone();
+    let read_out = outputs
+        .iter()
+        .find(|(id, _)| id == "call_read_denied")
+        .map(|(_, text)| text.clone())
+        .expect("read_file output captured");
+    assert!(
+        read_out.contains("请到房间共享目录读取素材，不要访问别人的私有目录"),
+        "expected WASI read_file denial output to include user message, got: {read_out}"
+    );
+    assert!(
+        read_out.contains("[PERMISSION_DENIED]"),
+        "expected WASI read_file denial output to include [PERMISSION_DENIED], got: {read_out}"
+    );
+
+    let reqperm_out = outputs
+        .iter()
+        .find(|(id, _)| id == "call_reqperm_denied")
+        .map(|(_, text)| text.clone())
+        .expect("request_permission output captured");
+    assert!(
+        reqperm_out.contains("Denied by user interaction"),
+        "expected request_permission denial output, got: {reqperm_out}"
+    );
+    assert!(
+        reqperm_out.contains("follow any user suggestion/question above"),
+        "expected updated guidance text, got: {reqperm_out}"
+    );
 
     daemon_cancel.cancel();
     server_cancel.cancel();

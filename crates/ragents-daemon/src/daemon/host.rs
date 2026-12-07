@@ -556,9 +556,20 @@ impl CoreHost for DaemonCoreHost {
                     capability.with_override_path(res_spec.override_path.as_deref());
 
                 match res_spec.decision {
-                    PermissionDecision::Deny => Ok(PermissionOutcome::Denied {
-                        reason: "Denied by user interaction".to_string(),
-                    }),
+                    PermissionDecision::Deny => {
+                        let note = res_spec
+                            .message
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let reason = match note {
+                            Some(msg) => format!(
+                                "Denied by user interaction. User message (suggestion/question): {msg}"
+                            ),
+                            None => "Denied by user interaction".to_string(),
+                        };
+                        Ok(PermissionOutcome::Denied { reason })
+                    }
                     PermissionDecision::AllowOnce => {
                         if extension_id == Some("permissions") {
                             Ok(PermissionOutcome::Denied {

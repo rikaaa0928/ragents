@@ -16,6 +16,15 @@ use wasmtime_wasi_http::{
 pub(crate) struct HostHttpHooks {
     pub(crate) core_host: Option<Arc<dyn CoreHost>>,
     pub(crate) plugin_name: String,
+    pub(crate) wasi_denial_reasons: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+pub(crate) fn push_wasi_denial(slot: &std::sync::Mutex<Vec<String>>, reason: String) {
+    if let Ok(mut guard) = slot.lock() {
+        if !guard.iter().any(|existing| existing == &reason) {
+            guard.push(reason);
+        }
+    }
 }
 
 impl WasiHttpView for HostState {
@@ -62,6 +71,7 @@ impl WasiHttpHooks for HostHttpHooks {
         );
         let core_host = self.core_host.clone();
         let plugin_name = self.plugin_name.clone();
+        let denial_reasons = self.wasi_denial_reasons.clone();
         let scheme = request
             .uri()
             .scheme_str()
@@ -117,7 +127,12 @@ impl WasiHttpHooks for HostHttpHooks {
                                 }
                             }
                         }
-                        Ok(PermissionOutcome::Denied { .. }) | Err(_) => {
+                        Ok(PermissionOutcome::Denied { reason }) => {
+                            push_wasi_denial(&denial_reasons, reason);
+                            return Err(wasmtime_wasi_http::Error::HttpRequestDenied);
+                        }
+                        Err(err) => {
+                            push_wasi_denial(&denial_reasons, err.to_string());
                             return Err(wasmtime_wasi_http::Error::HttpRequestDenied);
                         }
                     }
@@ -282,7 +297,12 @@ impl HostState {
                 }
                 Ok(())
             }
-            Ok(PermissionOutcome::Denied { .. }) | Err(_) => {
+            Ok(PermissionOutcome::Denied { reason }) => {
+                push_wasi_denial(&self.wasi_denial_reasons, reason);
+                Err(wasi_fs_types::ErrorCode::NotPermitted.into())
+            }
+            Err(err) => {
+                push_wasi_denial(&self.wasi_denial_reasons, err.to_string());
                 Err(wasi_fs_types::ErrorCode::NotPermitted.into())
             }
         }

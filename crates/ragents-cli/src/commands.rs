@@ -512,18 +512,20 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             request_id,
             decision,
             path,
+            message,
         } => {
             let act = client
-                .respond_permission_with_path(
+                .respond_permission_with_options(
                     &ActivationId::new(&activation_id),
                     PermissionRequestId::new(&request_id),
                     decision.into(),
                     path.clone(),
+                    message.clone(),
                 )
                 .await?;
             println!(
-                "Activation {} permission {} resolved (decision={:?}, override_path={:?}), status.phase={:?}",
-                act.metadata.id, request_id, decision, path, act.status.phase
+                "Activation {} permission {} resolved (decision={:?}, override_path={:?}, message={:?}), status.phase={:?}",
+                act.metadata.id, request_id, decision, path, message, act.status.phase
             );
             Ok(())
         }

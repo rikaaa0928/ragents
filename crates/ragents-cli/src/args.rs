@@ -136,6 +136,9 @@ pub enum Commands {
         /// Optional custom directory/file path to approve instead of the suggested directory
         #[arg(long)]
         path: Option<PathBuf>,
+        /// Optional suggestion or question attached when responding (typically when denying)
+        #[arg(long, short = 'm')]
+        message: Option<String>,
     },
     /// Watch real-time cluster or session events via SSE
     Watch {

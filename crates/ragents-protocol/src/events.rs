@@ -216,6 +216,8 @@ pub enum SessionEvent {
         decision: PermissionDecision,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         override_path: Option<std::path::PathBuf>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
         resulting_snapshot_ref: PermissionSnapshotRef,
     },
 
