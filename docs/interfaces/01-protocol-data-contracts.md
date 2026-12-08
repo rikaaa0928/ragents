@@ -1,0 +1,114 @@
+# 01 · `ragents-protocol` 共享原语、资源模型与事件契约
+
+- **对应源码**：`crates/ragents-protocol/src/{ids.rs,resources/*.rs,events.rs,protocol.rs}`
+- **职责定位**：作为 `ragents-apiserver`、`ragents-client`、`ragents-daemon`、`ragents-core` 以及上层应用（如 `ragents-chat`）之间的**唯一共享类型契约层**。所有结构体严禁出现历史兼容别名（`#[serde(alias = ...)]`）或上层业务概念硬编码。
+
+---
+
+## 1. 核心强类型标识与通用元数据
+
+- **强类型 ID（`ids.rs`）**：`NodeId`、`SessionId`、`ActivationId`、`TurnId`、`EventId`、`CommandId`、`ProcessId`、`PermissionRequestId`、`ResourceVersion(u64)`、`Generation(u64)`、`LeaseEpoch(u64)`、`BatchSeq(u64)`、`LocalItemSeq(u64)`、`ContextPos(u64)`、`ConfigRef`、`PermissionSnapshotRef`。
+- **标识符校验**：所有用户可控 ID 通过 `is_safe_identifier()` 校验（拒绝空值、路径分隔符及非法字符）。
+- **`ObjectMeta`**：
+  ```rust
+  pub struct ObjectMeta {
+      pub id: String,
+      pub generation: Generation,
+      pub resource_version: ResourceVersion,
+      pub created_at: DateTime<Utc>,
+      pub updated_at: DateTime<Utc>,
+      pub labels: BTreeMap<String, String>,
+  }
+  ```
+
+---
+
+## 2. 闭合资源原语模型
+
+`ragents` 控制面收敛为 6 个闭合核心原语，不引入 CRD：
+
+### 2.1 `Node`（计算节点）
+- **`NodeSpec`（静态基础与控制面增量分层）**：
+  - Daemon 注册上报（每次 `RegisterNode` 刷新）：`node_prompt`、`base_permissions: PermissionPolicyLayer`
+  - 控制面持久增量（跨 Daemon 重启保留）：`unschedulable`、`node_prompt_override`、`granted_permissions`（`AllowNode` 写入）、`workspace_permissions: BTreeMap<String, PermissionPolicyLayer>`（`AllowWorkspace` 写入）
+  - 计算方法：`effective_node_prompt()`（override 优先）与 `effective_permissions()`（`base_permissions` 合并 `granted_permissions` 并去重）
+- **`NodeStatus`**：
+  - `phase: NodePhase`（`ready` | `not_ready`）
+  - `local_models`、`local_default_model`、`use_cluster_models`、`supported_models`、`default_model`
+  - `installed_extensions`、`allowed_workspace_dirs`
+  - `effective_node_prompt`、`effective_permissions`
+  - `max_concurrent_runners`、`active_runners`、`last_heartbeat_at`、`lease_expires_at`
+- **工作区路径校验**：`is_workspace_path_allowed(workspace_path, allowed_dirs)` 结合 `normalize_and_resolve_workspace_path` 解决软链接（含 macOS `/private/tmp` $\leftrightarrow$ `/tmp` 等价性）及未创建子目录校验。
+
+### 2.2 `Session`（持久对话与执行上下文）
+- **`SchedulingMode`**（tagged `"mode"`）：
+  - `Pinned { node_id: NodeId, workspace_path: PathBuf }`：严格绑定机器与绝对工作目录，永不漂移。
+  - `Floating { node_selector: BTreeMap<String, String> }`：由 `api-server` 调度到健康节点；首轮以 `extra_tmp_dirs[0]`（若空则 `session_tmp_dir`）为 `workspace_root`，支持故障漂移。
+- **`SessionSpec`**：`scheduling`、`sources: Vec<SessionSource>`（`forked_from` / `derived_from` / `summary_of` / `continued_from`）、`producer: Option<ProducerRef>`、`desired_phase: DesiredSessionPhase`（`open` | `closed` | `archived`）、`system_prompt`、`model: Option<ModelRequestSpec>`、`extensions: Vec<ExtensionSpec>`、`permissions: PermissionPolicyLayer`、`extra_tmp_dirs: Vec<PathBuf>`。
+- **`ModelRequestSpec`**：`name`、`temperature`、`max_output_tokens`、`reasoning: Option<ReasoningConfig>`、`built_in_tools: Vec<String>`（仅透传字符串数组给 OpenResponses 端点，核心不做特定工具名语义耦合）。
+- **`SessionCompactionInfo`**：记录 3-Session Rollover 链（`role: Working | CompactionWorker`、`generation`、`compacted_from_session_id`、`compaction_session_id`、`continued_in_session_id`）。
+
+### 2.3 `SessionQueue`（Session 级双消息队列）
+- **`QueueKind`**：
+  - `realtime`（实时队列）：运行中 `Activation` 在 Turn 间隙（`BeginTurn`）或模型准备退出前（`CommitBatch { drain_realtime: true }`）批量原子消费；若当前空闲则批量合并消费并创建新 `Activation`。
+  - `pending`（等待队列）：仅当无运行中 `Activation` 且 `realtime` 为空时，严格按 FIFO **逐条出队**（1 条消息 = 1 个独立 `Activation`）。
+- **`QueueToolPolicy`**（消息级纯工具开关）：
+  ```rust
+  pub struct QueueToolPolicy {
+      pub enabled_tools: Vec<String>,
+      pub disabled_tools: Vec<String>,
+  }
+  ```
+  - 按消息 FIFO 顺序叠加：`disabled_tools` 加入禁用集合，随后 `enabled_tools` 从禁用集合移除（显式启用覆盖先前的禁用）。
+  - **严格限定在单次 `Activation` 生命周期内**，绝不跨 `Activation` 继承。
+- **`SessionQueueMessage`**：`id: i64`、`session_id`、`queue_kind`、`content: Vec<MessageContent>`、`tool_policy`、`metadata`、`created_at`。
+- **`DrainedRealtimeBatch`**：`items: Vec<Item>`、`tool_policies: Vec<QueueToolPolicy>`。
+
+### 2.4 `Activation`（单轮调度与执行实例）
+- **`ActivationPhase`**：
+  - 活跃态：`scheduled` | `running` | `waiting_for_interaction` | `cancelling`（队列未执行态为 `queued`）
+  - 终态：`succeeded` | `failed` | `cancelled` | `interrupted`
+- **`ActivationSpec`**：`session_id`、`submission_kind`（`normal` | `continuation`）、`input: Vec<Item>`、`model_override`、`tool_policy: QueueToolPolicy`、`desired_phase: DesiredActivationPhase`（`running` | `cancelled`）、`interaction_responses: BTreeMap<PermissionRequestId, PermissionResolutionSpec>`。
+- **`ActivationStatus`**：`phase`、`assigned_node`、`lease_epoch`、`effective_config_ref`、`effective_permission_ref`、`pending_interactions: Vec<PermissionRequest>`、`usage`、`error`、`started_at`、`finished_at`。
+
+### 2.5 `ItemBatch` 与 `SessionEvent`
+- **`ItemBatch`**：不可变上下文追加单元（`kind`: `input` | `model_output` | `tool_output`、`batch_seq`、`first_local_item_seq`、`items: Vec<Item>`、`view_mode_placeholder: Option<String>`）。
+- **`SessionEventEnvelope`**：携带全局单调 `resource_version`、`event_seq`、`event_id`、`session_id`、`activation_id`、`turn_id`、`created_at` 与 `event: SessionEvent`。
+- **`SessionEvent`（`#[serde(tag = "type", rename_all = "snake_case")]`）**：
+  - 会话：`SessionCreated`、`SessionSpecUpdated`、`SessionClosed`、`SessionArchived`、`SessionSpawned`、`SessionCompacted`
+  - 激活：`ActivationSubmitted`、`ActivationScheduled`、`ActivationRescheduled`、`ActivationStarted`、`ActivationCancellationRequested`、`ActivationCompleted`、`ActivationFailed`、`ActivationCancelled`、`ActivationInterrupted`
+  - Turn 与流：`TurnStarted`、`ModelTextDelta`（瞬态，不落盘）、`ModelReasoningDelta`（瞬态，不落盘）、`TurnCompleted`
+  - 工具与权限：`ToolCallStarted`、`ToolCallFinished`、`PermissionRequested`、`PermissionResolved`
+  - 队列与后台进程：`RealtimeMessagesDrained`、`SessionQueueUpdated`、`BackgroundProcessStarted`、`BackgroundProcessExited`
+
+---
+
+## 3. 配置、提示词与权限快照契约
+
+### 3.1 四段式 `PromptParts` 与内容寻址 `ConfigRevision`
+```rust
+pub struct PromptParts {
+    pub system_prompt: String,                       // 1. 集群级
+    pub node_prompt: String,                         // 2. 节点级
+    pub client_prompt: String,                       // 3. 会话级
+    pub extension_prompts: BTreeMap<String, String>, // 4. WASM agent.prepare 追加（agents_md 居首）
+}
+```
+`ConfigRevision` 基于规范化 JSON 计算 `cfg_sha256:{digest}`，包含 `system_prompt`、`prompt_parts`、`model`、`extensions`、`effective_tools`，**严格排除节点模型 `base_url` 与 `api_key` 等敏感凭证**。
+
+### 3.2 `PermissionPolicyLayer` 与 `PermissionSnapshot`
+- **四维能力域（`RuleSet<String>` = `{ deny, allow, default }`）**：
+  - `file_read`（路径通配/前缀匹配）
+  - `file_write`（允许规则同步覆盖同路径及非 `file_read.deny` / `file_write.deny` 子树的读权限）
+  - `http_hosts`（域名通配匹配）
+  - `command_work_dir`（路径前缀匹配）
+- **交互审批粒度（`PermissionDecision`）**：`deny` | `allow_once` | `allow_activation` | `allow_session` | `allow_workspace` | `allow_node`。
+- **审批附加语义（`PermissionResolutionSpec`）**：支持 `override_path: Option<PathBuf>`（调整授权目录）与 `message: Option<String>`（通常在 `deny` 时向 Agent 传递指导意见）。
+
+---
+
+## 4. 后台进程契约（`ManagedProcessInfo`）
+- **`ProcessLifecycle`**：`activation`（随 Activation 终态自动终止） | `session`（跨 Activation 及 Compaction 持久存活，随 Session 关闭或手动停止终止）。
+- **`ManagedProcessPhase`**：`running` | `exited` | `killed` | `timed_out`。
+- **`ProcessActionRequest`**：`Start { command, wait, lifecycle, timeout_ms }` | `Status { process_id? }` | `Logs { process_id, stream, tail_lines?, offset? }` | `Stop { process_id }`。
+- **运维查询响应**：`ListSessionProcessesResponse` 与 `StopSessionProcessResponse`。
