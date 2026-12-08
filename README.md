@@ -97,4 +97,4 @@ ragents approve <activation-id> <request-id> --decision deny -m "请改用项目
 - **[配置指南 (docs/CONFIGURATION_GUIDE.zh-CN.md)](./docs/CONFIGURATION_GUIDE.zh-CN.md)**：环境变量、`apiserver.toml` / `daemon.toml` 全字段参考、权限策略与多级优先级。
 - **[架构与存储设计 (docs/ARCHITECTURE.zh-CN.md)](./docs/ARCHITECTURE.zh-CN.md)**：核心不变量、双模调度与防脑裂机制、SQLite 表结构及后台进程托管/内核沙箱原理。
 - **[模块与接口文档 (docs/interfaces/README.md)](./docs/interfaces/README.md)**：`ragents-protocol`、三层扩展接口及跨模块 HTTP / SSE / WebSocket / IPC 接口契约。
-- **开发守则与联调流程**：见工作区根目录 `../AGENTS.md`。
+- **[开发守则与联调流程 (docs/AGENTS.md)](./docs/AGENTS.md)**：三方贡献者可复制为本仓根目录 `AGENTS.md` 供自己的 Coding Agent 参考（根目录 `/AGENTS.md` 已加入 `.gitignore`，不会误提交）。
