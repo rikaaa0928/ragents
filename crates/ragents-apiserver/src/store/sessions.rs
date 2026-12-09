@@ -256,7 +256,14 @@ impl SqliteStore {
             let labels: BTreeMap<String, String> =
                 serde_json::from_str(&labels_json).unwrap_or_default();
             let spec: SessionSpec = serde_json::from_str(&spec_json)?;
-            let status: SessionStatus = serde_json::from_str(&status_json)?;
+            let mut status: SessionStatus = serde_json::from_str(&status_json)?;
+            let sid = SessionId::new(id.clone());
+            status.ancestor_session_ids = Self::resolve_recent_ancestor_session_ids(
+                conn,
+                &sid,
+                &status,
+                super::MAX_ANCESTOR_TMP_SESSIONS,
+            )?;
             sessions.push(Session {
                 metadata: ObjectMeta {
                     id,

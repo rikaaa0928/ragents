@@ -613,6 +613,20 @@ impl AgentDaemon {
                 .join("sessions")
                 .join(sess_id.as_str());
             let extra_tmp_dirs = session.spec.extra_tmp_dirs.clone();
+            let ancestor_tmp_dirs: Vec<PathBuf> = session
+                .status
+                .ancestor_session_ids
+                .iter()
+                .take(3)
+                .map(|anc_sid| {
+                    daemon
+                        .config
+                        .temp_root_dir
+                        .join("sessions")
+                        .join(anc_sid.as_str())
+                })
+                .filter(|p| p != &session_tmp_dir && !extra_tmp_dirs.contains(p) && p.is_dir())
+                .collect();
             let workspace_root = match &session.spec.scheduling {
                 SchedulingMode::Pinned { workspace_path, .. } => workspace_path.clone(),
                 SchedulingMode::Floating { .. } => extra_tmp_dirs
@@ -756,13 +770,17 @@ impl AgentDaemon {
             }
             runtime_permissions.prune_redundant();
 
-            let sandbox_state = Arc::new(SandboxState::from_policy_with_extra_tmp(
+            let sandbox_state = Arc::new(SandboxState::from_policy_with_tmp_dirs(
                 SandboxMode::Auto,
                 &workspace_root,
                 &session_tmp_dir,
                 &extra_tmp_dirs,
+                &ancestor_tmp_dirs,
                 &runtime_permissions,
             ));
+
+            let mut policy_tmp_dirs = extra_tmp_dirs.clone();
+            policy_tmp_dirs.extend(ancestor_tmp_dirs.iter().cloned());
 
             let host = Arc::new(DaemonCoreHost {
                 node_id: daemon.config.node_id.clone(),
@@ -772,7 +790,7 @@ impl AgentDaemon {
                 workspace_root: workspace_root.clone(),
                 norm_workspace_key: norm_ws_key,
                 session_tmp_dir: session_tmp_dir.clone(),
-                extra_tmp_dirs: extra_tmp_dirs.clone(),
+                extra_tmp_dirs: policy_tmp_dirs,
                 effective_config: effective_config.clone(),
                 effective_permission: effective_permission.clone(),
                 effective_policy: runtime_permissions.clone(),
@@ -795,6 +813,7 @@ impl AgentDaemon {
                 workspace_root,
                 session_tmp_dir,
                 extra_tmp_dirs,
+                ancestor_tmp_dirs,
                 effective_config,
                 effective_permissions: runtime_permissions,
                 tool_policy: activation.spec.tool_policy.clone(),

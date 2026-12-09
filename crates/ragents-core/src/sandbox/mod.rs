@@ -62,11 +62,12 @@ pub struct SandboxState {
 
 impl SandboxState {
     pub fn from_run_spec(run_spec: &CoreRunSpec) -> Self {
-        let state = Self::from_policy_with_extra_tmp(
+        let state = Self::from_policy_with_tmp_dirs(
             SandboxMode::Auto,
             &run_spec.workspace_root,
             &run_spec.session_tmp_dir,
             &run_spec.extra_tmp_dirs,
+            &run_spec.ancestor_tmp_dirs,
             &run_spec.effective_permissions,
         );
         for ext in &run_spec.effective_config.extensions {
@@ -81,7 +82,7 @@ impl SandboxState {
         session_tmp_dir: &Path,
         policy: &PermissionPolicyLayer,
     ) -> Self {
-        Self::from_policy_with_extra_tmp(mode, workspace_root, session_tmp_dir, &[], policy)
+        Self::from_policy_with_tmp_dirs(mode, workspace_root, session_tmp_dir, &[], &[], policy)
     }
 
     pub fn from_policy_with_extra_tmp(
@@ -89,6 +90,24 @@ impl SandboxState {
         workspace_root: &Path,
         session_tmp_dir: &Path,
         extra_tmp_dirs: &[PathBuf],
+        policy: &PermissionPolicyLayer,
+    ) -> Self {
+        Self::from_policy_with_tmp_dirs(
+            mode,
+            workspace_root,
+            session_tmp_dir,
+            extra_tmp_dirs,
+            &[],
+            policy,
+        )
+    }
+
+    pub fn from_policy_with_tmp_dirs(
+        mode: SandboxMode,
+        workspace_root: &Path,
+        session_tmp_dir: &Path,
+        extra_tmp_dirs: &[PathBuf],
+        ancestor_tmp_dirs: &[PathBuf],
         policy: &PermissionPolicyLayer,
     ) -> Self {
         let _ = std::fs::create_dir_all(session_tmp_dir);
@@ -104,6 +123,16 @@ impl SandboxState {
             }
             if !allowed_read_paths.contains(extra) {
                 allowed_read_paths.push(extra.clone());
+            }
+        }
+        for anc in ancestor_tmp_dirs {
+            if anc.is_dir() {
+                if !writable_paths.contains(anc) {
+                    writable_paths.push(anc.clone());
+                }
+                if !allowed_read_paths.contains(anc) {
+                    allowed_read_paths.push(anc.clone());
+                }
             }
         }
 

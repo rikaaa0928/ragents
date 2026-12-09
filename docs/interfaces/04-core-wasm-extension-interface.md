@@ -79,7 +79,7 @@ world plugin {
 
 当 WASM 插件在内部直接访问 WASI 标准能力（未显式调用 `host.request-permission`）时，宿主自动进行透明拦截与合并裁决：
 1. **WASI Filesystem（`wasi:filesystem`）**：
-   - Preopen 仅映射 `workspace_root`（`.` 及绝对路径）、`extra_tmp_dirs`、`session_tmp_dir`（及运行在有 `CoreHost` 时的受控根视图）。
+   - Preopen 仅映射 `workspace_root`（`.` 及绝对路径）、`extra_tmp_dirs`、`session_tmp_dir`、以及本地真实存在的最近 3 个祖先工作会话临时目录 `ancestor_tmp_dirs`（及运行在有 `CoreHost` 时的受控根视图）。
    - `HostDescriptor` 操作（打开/创建/重命名/读取目录等）实时判定所需 `CapabilityRequest::FileRead` 或 `FileWrite`；单次 `invoke` 内经由 `request-permission` 获批的路径缓存于 `invoke_approved_reads` / `invoke_approved_writes`。
    - **安全不变量**：`file_read.deny` 在策略层、WASI 文件描述符拦截层与 OS 沙箱层均无条件优先级最高。
 2. **WASI HTTP & Sockets（`wasi:http` / `wasi:sockets`）**：

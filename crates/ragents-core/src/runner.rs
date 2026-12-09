@@ -263,6 +263,11 @@ impl CoreExecutor for InProcessExecutor {
                 base_preopen_dirs.push(extra_dir.clone());
             }
         }
+        for anc_dir in &run_spec.ancestor_tmp_dirs {
+            if anc_dir.is_dir() && !base_preopen_dirs.contains(anc_dir) {
+                base_preopen_dirs.push(anc_dir.clone());
+            }
+        }
         let (w_dirs, r_dirs) = sandbox_state.wasi_preopen_dirs();
         for dir in w_dirs.into_iter().chain(r_dirs.into_iter()) {
             if !base_preopen_dirs.contains(&dir) {

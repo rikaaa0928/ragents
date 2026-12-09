@@ -137,6 +137,7 @@ async fn test_in_process_executor_single_turn_without_tools() {
         workspace_root: tmp.path().join("ws"),
         session_tmp_dir: tmp.path().join("tmp"),
         extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
         tool_policy: QueueToolPolicy::default(),
@@ -227,6 +228,7 @@ async fn test_in_process_executor_with_wasm_file_editor_extension() {
         workspace_root: ws_root.clone(),
         session_tmp_dir: tmp.path().join("tmp"),
         extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
         tool_policy: QueueToolPolicy::default(),
@@ -319,6 +321,7 @@ async fn test_subprocess_executor_with_wasm_file_editor_extension() {
         workspace_root: ws_root.clone(),
         session_tmp_dir: tmp.path().join("tmp_subproc"),
         extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
         tool_policy: QueueToolPolicy::default(),
@@ -561,6 +564,7 @@ async fn test_multi_directory_auto_permission_escalation_loop_in_single_shell_ca
         workspace_root: ws_root,
         session_tmp_dir: sess_tmp,
         extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
         tool_policy: QueueToolPolicy::default(),
@@ -735,6 +739,7 @@ async fn test_wasm_external_file_dynamic_mount_and_http_fetch_permission_unifica
         workspace_root: ws_root.clone(),
         session_tmp_dir: sess_tmp.clone(),
         extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
         tool_policy: QueueToolPolicy::default(),
@@ -988,6 +993,7 @@ async fn test_blocking_shell_timeout_preserves_partial_output_and_kills_process_
         workspace_root: ws_root,
         session_tmp_dir: sess_tmp,
         extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
         tool_policy: QueueToolPolicy::default(),
@@ -1176,6 +1182,7 @@ async fn test_file_editor_pagination_non_overlapping_edits_and_shell_output_trun
         workspace_root: ws_root.clone(),
         session_tmp_dir: sess_tmp.clone(),
         extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
         tool_policy: QueueToolPolicy::default(),
@@ -1308,6 +1315,7 @@ async fn test_openresponses_sse_streaming_deltas_and_transient_retry() {
         workspace_root: ws_root,
         session_tmp_dir: sess_tmp,
         extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
         tool_policy: QueueToolPolicy::default(),
@@ -1462,6 +1470,7 @@ async fn test_wasm_skills_extension_discovers_agents_skills_and_loads_skill() {
         workspace_root: ws_root,
         session_tmp_dir: sess_tmp,
         extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
         tool_policy: QueueToolPolicy::default(),
@@ -1643,6 +1652,7 @@ async fn test_extension_filter_env_strips_secrets_from_session_execution() {
         workspace_root: tmp.path().to_path_buf(),
         session_tmp_dir: tmp.path().join("tmp"),
         extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
         tool_policy: QueueToolPolicy::default(),
@@ -1954,6 +1964,7 @@ async fn test_permissions_extension_prompt_and_end_to_end_allow_and_deny() {
         workspace_root: ws_root,
         session_tmp_dir: tmp.path().join("tmp"),
         extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
         tool_policy: QueueToolPolicy::default(),
@@ -2331,6 +2342,7 @@ async fn test_in_process_executor_batches_read_read_write_read_in_order() {
         workspace_root: ws_root,
         session_tmp_dir: tmp.path().join("tmp"),
         extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
         tool_policy: QueueToolPolicy::default(),
@@ -2799,6 +2811,7 @@ async fn test_dynamic_tool_policy_reenable_mid_activation_on_realtime_drain() {
         workspace_root: ws.clone(),
         session_tmp_dir: tmp.path().join("tmp"),
         extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
         tool_policy: QueueToolPolicy::with_disabled(["write_file".to_string()]),
@@ -2839,6 +2852,44 @@ async fn test_dynamic_tool_policy_reenable_mid_activation_on_realtime_drain() {
     assert!(!reported[0].contains(&"write_file".to_string()));
     assert!(reported[1].contains(&"write_file".to_string()));
     assert!(!reported[2].contains(&"write_file".to_string()));
+}
+
+#[test]
+fn test_sandbox_ancestor_tmp_dirs_allow_existing_only_without_widening() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let sessions_parent = tmp.path().join("daemon-tmp/sessions");
+    let curr_tmp = sessions_parent.join("sess_curr");
+    let existing_anc = sessions_parent.join("sess_prev");
+    let missing_anc = sessions_parent.join("sess_missing_other_node");
+    let unrelated_sess = sessions_parent.join("sess_unrelated");
+
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(existing_anc.join("tmp")).unwrap();
+    std::fs::create_dir_all(unrelated_sess.join("tmp")).unwrap();
+
+    let sandbox = SandboxState::from_policy_with_tmp_dirs(
+        SandboxMode::Auto,
+        &ws,
+        &curr_tmp,
+        &[],
+        &[existing_anc.clone(), missing_anc.clone()],
+        &PermissionPolicyLayer::default(),
+    );
+
+    // Existing ancestor tmp dir is readable & writable, without creating missing_anc on disk
+    assert!(sandbox.is_path_readable(&existing_anc.join("tmp/image.png")));
+    assert!(sandbox.is_path_writable(&existing_anc.join("tmp/image.png")));
+    assert!(!missing_anc.exists());
+    assert!(!sandbox.is_path_readable(&unrelated_sess.join("tmp/secret.png")));
+
+    // WASI preopen list must include existing_anc, and MUST NOT widen missing_anc to `sessions_parent`!
+    let (w_dirs, r_dirs) = sandbox.wasi_preopen_dirs();
+    let norm_sessions_parent = crate::sandbox::canonicalize_or_normalize(&sessions_parent);
+    let norm_existing = crate::sandbox::canonicalize_or_normalize(&existing_anc);
+    assert!(w_dirs.contains(&existing_anc) || w_dirs.contains(&norm_existing));
+    assert!(!w_dirs.contains(&sessions_parent) && !w_dirs.contains(&norm_sessions_parent));
+    assert!(!r_dirs.contains(&sessions_parent) && !r_dirs.contains(&norm_sessions_parent));
 }
 
 

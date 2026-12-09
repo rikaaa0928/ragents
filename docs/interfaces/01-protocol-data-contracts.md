@@ -47,6 +47,7 @@
 - **`SessionSpec`**：`scheduling`、`sources: Vec<SessionSource>`（`forked_from` / `derived_from` / `summary_of` / `continued_from`）、`producer: Option<ProducerRef>`、`desired_phase: DesiredSessionPhase`（`open` | `closed` | `archived`）、`system_prompt`、`model: Option<ModelRequestSpec>`、`extensions: Vec<ExtensionSpec>`、`permissions: PermissionPolicyLayer`、`extra_tmp_dirs: Vec<PathBuf>`。
 - **`ModelRequestSpec`**：`name`、`temperature`、`max_output_tokens`、`reasoning: Option<ReasoningConfig>`、`built_in_tools: Vec<String>`（仅透传字符串数组给 OpenResponses 端点，核心不做特定工具名语义耦合）。
 - **`SessionCompactionInfo`**：记录 3-Session Rollover 链（`role: Working | CompactionWorker`、`generation`、`compacted_from_session_id`、`compaction_session_id`、`continued_in_session_id`）。
+- **`SessionStatus.ancestor_session_ids`**：由 `ragents-apiserver` 在读取与派发 `Working` 会话时自动沿 `compacted_from_session_id` 与 `continued_from` 回溯解析最近至多 **3 个**历史祖先工作会话 ID（跳过 `CompactionWorker`）；`ragents-daemon` 仅对其在本地实际存在的 `$TMPDIR` 目录自动继承沙箱读写/工作目录与 WASI preopen 权限（不触发父目录放宽，亦不改变 `Floating` 的 `workspace_root` 判定）。
 
 ### 2.3 `SessionQueue`（Session 级双消息队列）
 - **`QueueKind`**：

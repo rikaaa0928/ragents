@@ -29,7 +29,7 @@ pub trait CoreExecutor: Send + Sync {
 
 ### 1.2 执行参数与凭证：`CoreRunSpec`
 - `session_id`、`activation_id`
-- **三层沙箱路径**：`workspace_root`、会话私有 `session_tmp_dir`（注入子进程 `$TMPDIR`）、共享 `extra_tmp_dirs`
+- **三层沙箱路径**：`workspace_root`、会话私有 `session_tmp_dir`（注入子进程 `$TMPDIR`）、共享 `extra_tmp_dirs`，以及本地真实存在的最近 3 个祖先工作会话临时目录 `ancestor_tmp_dirs`（按需放行读/写/工作目录但不自动创建不存在目录）
 - **配置与权限快照**：`effective_config: ConfigRevision`、`effective_permissions: PermissionPolicyLayer`、`tool_policy: QueueToolPolicy`、`max_turns`
 - **模型端点凭证（`ModelEndpointConfig`）**：`{ base_url, api_key, extra_headers }` —— 仅在节点内存/一次性通道传给本次执行内核，**绝不落盘进 `ConfigRevision` 或回传 `api-server`**。
 

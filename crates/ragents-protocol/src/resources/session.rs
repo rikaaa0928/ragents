@@ -286,6 +286,8 @@ pub struct SessionStatus {
     pub event_count: u64,
     #[serde(default)]
     pub compaction: SessionCompactionInfo,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ancestor_session_ids: Vec<SessionId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_prompt_parts: Option<PromptParts>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -308,6 +310,7 @@ impl SessionStatus {
             batch_count: 0,
             event_count: 0,
             compaction: SessionCompactionInfo::default(),
+            ancestor_session_ids: Vec::new(),
             latest_prompt_parts: None,
             effective_tools: Vec::new(),
             last_error: None,

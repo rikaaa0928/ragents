@@ -1222,4 +1222,115 @@ fn test_write_grant_prunes_lower_read_respecting_write_deny() {
     assert!(sess_after.spec.permissions.is_empty());
 }
 
+#[test]
+fn test_session_loads_recent_three_ancestor_session_ids() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let node_id = NodeId::new("node_anc_test");
+    register_test_node(&store, "node_anc_test", vec!["gpt-4.1"], 30_000);
+
+    let mk_spec = |sources: Vec<SessionSource>| SessionSpec {
+        scheduling: SchedulingMode::Pinned {
+            node_id: node_id.clone(),
+            workspace_path: PathBuf::from("/tmp/u/ws"),
+        },
+        sources,
+        producer: None,
+        desired_phase: DesiredSessionPhase::Open,
+        system_prompt: None,
+        model: Some(ModelRequestSpec::new("gpt-4.1")),
+        extensions: vec![],
+        permissions: PermissionPolicyLayer::default(),
+        extra_tmp_dirs: vec![],
+    };
+
+    // s0 (root) -> s1 (ContinuedFrom s0)
+    store
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_anc_0")),
+            labels: BTreeMap::new(),
+            spec: mk_spec(vec![]),
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("seed s0")),
+        })
+        .unwrap();
+    let (s1_resp, s1_dispatches) = store
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_anc_1")),
+            labels: BTreeMap::new(),
+            spec: mk_spec(vec![SessionSource {
+                kind: SessionSourceKind::ContinuedFrom,
+                session_id: SessionId::new("sess_anc_0"),
+                from_context_pos: ContextPos::new(0),
+                through_context_pos: ContextPos::new(0),
+            }]),
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("seed s1")),
+        })
+        .unwrap();
+    let act1_id = s1_resp.spawned_activation_id.unwrap();
+    let act1_epoch = s1_dispatches[0].lease_epoch;
+
+    // Compact s1 -> s2 with kept_from_pos = None (no ContinuedFrom source row, only compacted_from_session_id!)
+    let (roll_s2, _) = store
+        .rollover_compacted_session(RolloverCompactedSessionRequest {
+            from_session_id: SessionId::new("sess_anc_1"),
+            from_activation_id: act1_id,
+            turn_id: None,
+            lease_epoch: act1_epoch,
+            summarized_through_pos: ContextPos::new(0),
+            kept_from_pos: None,
+            kept_through_pos: None,
+            tokens_before: 400_000,
+            compaction_prompt: "compact s1".to_string(),
+            summary_text: "summary of s1".to_string(),
+            compaction_usage: None,
+        })
+        .unwrap();
+    let s2_id = SessionId::new(roll_s2.continued_session.metadata.id);
+    assert_eq!(
+        roll_s2.continued_session.status.ancestor_session_ids,
+        vec![SessionId::new("sess_anc_1"), SessionId::new("sess_anc_0")]
+    );
+
+    // s2 -> s3 (ContinuedFrom s2, e.g. room switch) -> s4 (compacted from s3)
+    let (s3_resp, s3_dispatches) = store
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_anc_3")),
+            labels: BTreeMap::new(),
+            spec: mk_spec(vec![SessionSource {
+                kind: SessionSourceKind::ContinuedFrom,
+                session_id: s2_id.clone(),
+                from_context_pos: ContextPos::new(0),
+                through_context_pos: ContextPos::new(0),
+            }]),
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("seed s3")),
+        })
+        .unwrap();
+    let act3_id = s3_resp.spawned_activation_id.unwrap();
+    let act3_epoch = s3_dispatches[0].lease_epoch;
+    let (roll_s4, _) = store
+        .rollover_compacted_session(RolloverCompactedSessionRequest {
+            from_session_id: SessionId::new("sess_anc_3"),
+            from_activation_id: act3_id,
+            turn_id: None,
+            lease_epoch: act3_epoch,
+            summarized_through_pos: ContextPos::new(0),
+            kept_from_pos: None,
+            kept_through_pos: None,
+            tokens_before: 400_000,
+            compaction_prompt: "compact s3".to_string(),
+            summary_text: "summary of s3".to_string(),
+            compaction_usage: None,
+        })
+        .unwrap();
+    let s4_id = SessionId::new(roll_s4.continued_session.metadata.id);
+
+    // s4 must carry ONLY the most recent 3 working ancestors [s3, s2, s1], omitting s0 & compaction workers!
+    let expected = vec![SessionId::new("sess_anc_3"), s2_id, SessionId::new("sess_anc_1")];
+    assert_eq!(roll_s4.continued_session.status.ancestor_session_ids, expected);
+    let reloaded = store.get_session(&s4_id).unwrap().unwrap();
+    assert_eq!(reloaded.status.ancestor_session_ids, expected);
+    let listed = store.list_sessions().unwrap();
+    let s4_listed = listed.into_iter().find(|s| s.metadata.id == s4_id.as_str()).unwrap();
+    assert_eq!(s4_listed.status.ancestor_session_ids, expected);
+}
+
 

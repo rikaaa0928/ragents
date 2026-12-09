@@ -8,11 +8,13 @@ mod sessions;
 use chrono::{DateTime, Utc};
 use ragents_protocol::*;
 use rusqlite::{params, Connection, OptionalExtension};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::Path;
 use std::sync::{Arc, Mutex, RwLock};
 use thiserror::Error;
 use tokio::sync::broadcast;
+
+pub const MAX_ANCESTOR_TMP_SESSIONS: usize = 3;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -596,6 +598,13 @@ impl SqliteStore {
             Some((gen, rv, created_str, updated_str, labels_json, spec_json, status_json)) => {
                 let labels: BTreeMap<String, String> =
                     serde_json::from_str(&labels_json).unwrap_or_default();
+                let mut status: SessionStatus = serde_json::from_str(&status_json)?;
+                status.ancestor_session_ids = Self::resolve_recent_ancestor_session_ids(
+                    conn,
+                    session_id,
+                    &status,
+                    MAX_ANCESTOR_TMP_SESSIONS,
+                )?;
                 Ok(Some(Session {
                     metadata: ObjectMeta {
                         id: session_id.to_string(),
@@ -610,11 +619,80 @@ impl SqliteStore {
                         labels,
                     },
                     spec: serde_json::from_str(&spec_json)?,
-                    status: serde_json::from_str(&status_json)?,
+                    status,
                 }))
             }
             None => Ok(None),
         }
+    }
+
+    pub(crate) fn resolve_recent_ancestor_session_ids(
+        conn: &Connection,
+        session_id: &SessionId,
+        status: &SessionStatus,
+        limit: usize,
+    ) -> Result<Vec<SessionId>, StoreError> {
+        if limit == 0 || status.compaction.role != SessionRole::Working {
+            return Ok(Vec::new());
+        }
+
+        let mut visited = HashSet::new();
+        visited.insert(session_id.as_str().to_string());
+        let mut queue = VecDeque::new();
+
+        let enqueue_parents = |sid: &str,
+                               st: Option<&SessionStatus>,
+                               visited: &mut HashSet<String>,
+                               queue: &mut VecDeque<String>|
+         -> Result<(), StoreError> {
+            if let Some(comp_from) = st.and_then(|s| s.compaction.compacted_from_session_id.as_ref())
+            {
+                let pid = comp_from.as_str().to_string();
+                if visited.insert(pid.clone()) {
+                    queue.push_back(pid);
+                }
+            }
+            let mut stmt = conn.prepare(
+                "SELECT source_session_id FROM session_sources
+                 WHERE child_session_id = ?1 AND source_kind = 'continued_from'
+                 ORDER BY source_order ASC",
+            )?;
+            let rows = stmt.query_map(params![sid], |r| r.get::<_, String>(0))?;
+            for row in rows {
+                let pid = row?;
+                if visited.insert(pid.clone()) {
+                    queue.push_back(pid);
+                }
+            }
+            Ok(())
+        };
+
+        enqueue_parents(session_id.as_str(), Some(status), &mut visited, &mut queue)?;
+
+        let mut out = Vec::new();
+        while let Some(anc_id) = queue.pop_front() {
+            let anc_status_json: Option<String> = conn
+                .query_row(
+                    "SELECT status_json FROM sessions WHERE session_id = ?1",
+                    params![&anc_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(raw_status) = anc_status_json else {
+                continue;
+            };
+            let anc_status: SessionStatus = serde_json::from_str(&raw_status)?;
+            if anc_status.compaction.role != SessionRole::Working {
+                continue;
+            }
+            out.push(SessionId::new(anc_id.clone()));
+            if out.len() >= limit {
+                break;
+            }
+            enqueue_parents(&anc_id, Some(&anc_status), &mut visited, &mut queue)?;
+        }
+
+        Ok(out)
     }
 
     pub(crate) fn save_session_in_tx(
