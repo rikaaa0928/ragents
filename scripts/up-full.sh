@@ -15,6 +15,7 @@ DEFAULT_CONTAINER_NAME="ragents-full"
 DEFAULT_COMPACTION_TRIGGER=400000
 DEFAULT_COMPACTION_KEEP=64000
 DEFAULT_SHELL_TIMEOUT=0
+DEFAULT_PERMISSION_MODE="allow"
 
 RUNTIME_EXTENSIONS=(
   "shell"
@@ -106,6 +107,22 @@ Server, Node & Extension Options:
   --apiserver-config <path>       Use an existing apiserver.toml instead of auto-generating
   --daemon-config <path>          Use an existing daemon.toml instead of auto-generating
 
+Permission Options (default: unrestricted / allow):
+  --permission-mode <mode>        Preset: allow (unrestricted, default) | ask | strict
+                                  (aliases: unrestricted, permissive -> allow; env: RAGENTS_PERMISSION_MODE)
+  --file-read-default <dec>       Default for file_read: allow | ask | deny
+  --file-write-default <dec>      Default for file_write: allow | ask | deny
+  --command-work-dir-default <d>  Default for command_work_dir: allow | ask | deny
+  --http-hosts-default <dec>      Default for http_hosts: allow | ask | deny
+  --allow-read <path[,path2]>     Add file_read.allow path(s) (repeatable)
+  --deny-read <path[,path2]>      Add file_read.deny path(s) (repeatable)
+  --allow-write <path[,path2]>    Add file_write.allow path(s) (repeatable)
+  --deny-write <path[,path2]>     Add file_write.deny path(s) (repeatable)
+  --allow-work-dir <path[,path2]> Add command_work_dir.allow path(s) (repeatable)
+  --deny-work-dir <path[,path2]>  Add command_work_dir.deny path(s) (repeatable)
+  --allow-http <host[,host2]>     Add http_hosts.allow host rule(s) (repeatable; e.g. *.example.com)
+  --deny-http <host[,host2]>      Add http_hosts.deny host rule(s) (repeatable)
+
 Container Mode Options:
   --container                     Run inside a Docker/Podman container
   --container-runtime <mode>      auto|docker|podman (default: auto)
@@ -158,6 +175,86 @@ normalize_bool() {
     false|0|no|off) printf 'false' ;;
     *) die "Invalid boolean value '$1' (expected true or false)" ;;
   esac
+}
+
+normalize_permission_mode() {
+  local raw
+  raw=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$raw" in
+    allow|unrestricted|permissive|none) printf 'allow' ;;
+    ask) printf 'ask' ;;
+    strict) printf 'strict' ;;
+    *) die "Invalid --permission-mode '$1' (expected allow, unrestricted, ask, or strict)" ;;
+  esac
+}
+
+normalize_permission_decision() {
+  local raw
+  raw=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')
+  case "$raw" in
+    allow|ask|deny) printf '%s' "$raw" ;;
+    *) die "Invalid permission decision '$1' (expected allow, ask, or deny)" ;;
+  esac
+}
+
+append_csv_items() {
+  local current="$1"
+  local addition="$2"
+  if [ -z "$addition" ]; then
+    printf '%s' "$current"
+  elif [ -z "$current" ]; then
+    printf '%s' "$addition"
+  else
+    printf '%s,%s' "$current" "$addition"
+  fi
+}
+
+print_toml_rule_section() {
+  local section="$1"
+  local eff_default="$2"
+  local allow_csv="$3"
+  local deny_csv="$4"
+
+  local deny_arr=()
+  if [ -n "$deny_csv" ]; then
+    local old_ifs="$IFS"
+    IFS=','
+    for part in $deny_csv; do
+      part=$(printf '%s' "$part" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      if [ -n "$part" ]; then
+        deny_arr+=("$part")
+      fi
+    done
+    IFS="$old_ifs"
+  fi
+
+  local allow_arr=()
+  if [ -n "$allow_csv" ]; then
+    local old_ifs="$IFS"
+    IFS=','
+    for part in $allow_csv; do
+      part=$(printf '%s' "$part" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+      if [ -n "$part" ]; then
+        allow_arr+=("$part")
+      fi
+    done
+    IFS="$old_ifs"
+  elif [ "$eff_default" = "allow" ]; then
+    allow_arr=("*")
+  fi
+
+  printf '\n[default_permissions.%s]\n' "$section"
+  if [ ${#deny_arr[@]} -gt 0 ]; then
+    printf 'deny = %s\n' "$(format_toml_string_array "${deny_arr[@]}")"
+  else
+    printf 'deny = []\n'
+  fi
+  if [ ${#allow_arr[@]} -gt 0 ]; then
+    printf 'allow = %s\n' "$(format_toml_string_array "${allow_arr[@]}")"
+  else
+    printf 'allow = []\n'
+  fi
+  printf 'default = "%s"\n' "$eff_default"
 }
 
 toml_escape() {
@@ -620,6 +717,19 @@ write_daemon_toml() {
   local is_container="${14}"
   local allowed_ws_csv="${15}"
   local skills_dirs_csv="${16}"
+  local perm_mode="${17}"
+  local fr_default="${18}"
+  local fr_allow_csv="${19}"
+  local fr_deny_csv="${20}"
+  local fw_default="${21}"
+  local fw_allow_csv="${22}"
+  local fw_deny_csv="${23}"
+  local cwd_default="${24}"
+  local cwd_allow_csv="${25}"
+  local cwd_deny_csv="${26}"
+  local http_default="${27}"
+  local http_allow_csv="${28}"
+  local http_deny_csv="${29}"
 
   local allowed_ws_arr=()
   if [ -n "$allowed_ws_csv" ]; then
@@ -665,11 +775,24 @@ write_daemon_toml() {
     done
   fi
 
-  local deny_read_arr=()
-  if [ "$is_container" = "true" ]; then
-    deny_read_arr=("/root/.ssh" "/root/.aws" "/root/.gnupg")
-  elif [ -n "${HOME:-}" ]; then
-    deny_read_arr=("${HOME}/.ssh" "${HOME}/.aws" "${HOME}/.gnupg")
+  local base_decision="ask"
+  if [ "$perm_mode" = "allow" ]; then
+    base_decision="allow"
+  fi
+  local eff_fr_default="${fr_default:-$base_decision}"
+  local eff_fw_default="${fw_default:-$base_decision}"
+  local eff_cwd_default="${cwd_default:-$base_decision}"
+  local eff_http_default="${http_default:-$base_decision}"
+
+  local eff_fr_deny="$fr_deny_csv"
+  local eff_fw_deny="$fw_deny_csv"
+  if [ "$perm_mode" = "strict" ]; then
+    if [ "$is_container" = "true" ]; then
+      eff_fr_deny=$(append_csv_items "/root/.ssh,/root/.aws,/root/.gnupg" "$eff_fr_deny")
+    elif [ -n "${HOME:-}" ]; then
+      eff_fr_deny=$(append_csv_items "${HOME}/.ssh,${HOME}/.aws,${HOME}/.gnupg" "$eff_fr_deny")
+    fi
+    eff_fw_deny=$(append_csv_items "/etc,/usr" "$eff_fw_deny")
   fi
 
   {
@@ -748,27 +871,10 @@ write_daemon_toml() {
     printf 'path = "%s"\n' "$(toml_escape "${extensions_dir}/ragent_permissions_extension.wasm")"
     printf 'enabled = true\n'
 
-    printf '\n[default_permissions.file_read]\n'
-    if [ ${#deny_read_arr[@]} -gt 0 ]; then
-      printf 'deny = %s\n' "$(format_toml_string_array "${deny_read_arr[@]}")"
-    else
-      printf 'deny = []\n'
-    fi
-    printf 'allow = []\n'
-    printf 'default = "ask"\n'
-
-    printf '\n[default_permissions.file_write]\n'
-    printf 'deny = ["/etc", "/usr"]\n'
-    printf 'allow = []\n'
-    printf 'default = "ask"\n'
-
-    printf '\n[default_permissions.command_work_dir]\n'
-    printf 'allow = []\n'
-    printf 'default = "ask"\n'
-
-    printf '\n[default_permissions.http_hosts]\n'
-    printf 'allow = []\n'
-    printf 'default = "ask"\n'
+    print_toml_rule_section "file_read" "$eff_fr_default" "$fr_allow_csv" "$eff_fr_deny"
+    print_toml_rule_section "file_write" "$eff_fw_default" "$fw_allow_csv" "$eff_fw_deny"
+    print_toml_rule_section "command_work_dir" "$eff_cwd_default" "$cwd_allow_csv" "$cwd_deny_csv"
+    print_toml_rule_section "http_hosts" "$eff_http_default" "$http_allow_csv" "$http_deny_csv"
   } > "$out_path"
   chmod 0600 "$out_path"
 }
@@ -812,6 +918,20 @@ main() {
   local shell_timeout="$DEFAULT_SHELL_TIMEOUT"
   local custom_apiserver_config=""
   local custom_daemon_config=""
+
+  local permission_mode="${RAGENTS_PERMISSION_MODE:-$DEFAULT_PERMISSION_MODE}"
+  local file_read_default=""
+  local file_write_default=""
+  local command_work_dir_default=""
+  local http_hosts_default=""
+  local allow_read_csv=""
+  local deny_read_csv=""
+  local allow_write_csv=""
+  local deny_write_csv=""
+  local allow_work_dir_csv=""
+  local deny_work_dir_csv=""
+  local allow_http_csv=""
+  local deny_http_csv=""
 
   local use_container="false"
   local container_runtime="auto"
@@ -930,6 +1050,45 @@ main() {
       --daemon-config)
         [ "$#" -ge 2 ] || die "Missing value for $1"
         custom_daemon_config="$2"; shift 2 ;;
+      --permission-mode)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        permission_mode="$2"; shift 2 ;;
+      --file-read-default)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        file_read_default=$(normalize_permission_decision "$2"); shift 2 ;;
+      --file-write-default)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        file_write_default=$(normalize_permission_decision "$2"); shift 2 ;;
+      --command-work-dir-default)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        command_work_dir_default=$(normalize_permission_decision "$2"); shift 2 ;;
+      --http-hosts-default)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        http_hosts_default=$(normalize_permission_decision "$2"); shift 2 ;;
+      --allow-read)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        allow_read_csv=$(append_csv_items "$allow_read_csv" "$2"); shift 2 ;;
+      --deny-read)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        deny_read_csv=$(append_csv_items "$deny_read_csv" "$2"); shift 2 ;;
+      --allow-write)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        allow_write_csv=$(append_csv_items "$allow_write_csv" "$2"); shift 2 ;;
+      --deny-write)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        deny_write_csv=$(append_csv_items "$deny_write_csv" "$2"); shift 2 ;;
+      --allow-work-dir)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        allow_work_dir_csv=$(append_csv_items "$allow_work_dir_csv" "$2"); shift 2 ;;
+      --deny-work-dir)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        deny_work_dir_csv=$(append_csv_items "$deny_work_dir_csv" "$2"); shift 2 ;;
+      --allow-http)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        allow_http_csv=$(append_csv_items "$allow_http_csv" "$2"); shift 2 ;;
+      --deny-http)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        deny_http_csv=$(append_csv_items "$deny_http_csv" "$2"); shift 2 ;;
       --container)
         use_container="true"; shift ;;
       --container-runtime)
@@ -971,6 +1130,7 @@ main() {
 
   auto_discover_models=$(normalize_bool "$auto_discover_models")
   container_sandbox_caps=$(normalize_bool "$container_sandbox_caps")
+  permission_mode=$(normalize_permission_mode "$permission_mode")
 
   if [ -z "$node_id" ]; then
     if [ "$use_container" = "true" ]; then
@@ -1108,27 +1268,34 @@ main() {
     mkdir -p "$abs_workdir"
   fi
 
-  local ws_list=("/tmp")
-  if [ "$use_container" = "true" ]; then
-    if [ -n "$abs_workdir" ]; then
-      ws_list+=("/workspace")
-      container_mounts+=("${abs_workdir}:/workspace")
-    fi
+  local ws_list=()
+  if [ -z "$allowed_workspace_dirs" ] && [ "$permission_mode" = "allow" ] && [ "${command_work_dir_default:-allow}" = "allow" ]; then
+    ws_list=("/")
   else
-    if [ -n "$abs_workdir" ]; then
-      ws_list+=("$abs_workdir")
+    ws_list=("/tmp")
+    if [ "$use_container" = "true" ]; then
+      if [ -n "$abs_workdir" ]; then
+        ws_list+=("/workspace")
+      fi
+    else
+      if [ -n "$abs_workdir" ]; then
+        ws_list+=("$abs_workdir")
+      fi
+    fi
+    if [ -n "$allowed_workspace_dirs" ]; then
+      local old_ifs="$IFS"
+      IFS=','
+      for part in $allowed_workspace_dirs; do
+        part=$(printf '%s' "$part" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+        if [ -n "$part" ]; then
+          ws_list+=("$part")
+        fi
+      done
+      IFS="$old_ifs"
     fi
   fi
-  if [ -n "$allowed_workspace_dirs" ]; then
-    local old_ifs="$IFS"
-    IFS=','
-    for part in $allowed_workspace_dirs; do
-      part=$(printf '%s' "$part" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
-      if [ -n "$part" ]; then
-        ws_list+=("$part")
-      fi
-    done
-    IFS="$old_ifs"
+  if [ "$use_container" = "true" ] && [ -n "$abs_workdir" ]; then
+    container_mounts+=("${abs_workdir}:/workspace")
   fi
   runtime_allowed_ws_csv=$(IFS=','; printf '%s' "${ws_list[*]}")
 
@@ -1186,7 +1353,20 @@ main() {
       "$shell_timeout" \
       "$use_container" \
       "$runtime_allowed_ws_csv" \
-      "$runtime_skills_csv"
+      "$runtime_skills_csv" \
+      "$permission_mode" \
+      "$file_read_default" \
+      "$allow_read_csv" \
+      "$deny_read_csv" \
+      "$file_write_default" \
+      "$allow_write_csv" \
+      "$deny_write_csv" \
+      "$command_work_dir_default" \
+      "$allow_work_dir_csv" \
+      "$deny_work_dir_csv" \
+      "$http_hosts_default" \
+      "$allow_http_csv" \
+      "$deny_http_csv"
   fi
 
   if [ "$print_config" = "true" ] || [ "$download_only" = "true" ]; then

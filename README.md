@@ -16,7 +16,7 @@
 
 1. 自动解析目标 GitHub Release（默认 `latest`，可通过 `--version` 指定版本）。
 2. 按宿主机或容器目标架构下载预编译二进制（`ragents` + `ragents-core-worker`）与全部内置 WASM 扩展包（`ragents-wasm-extensions.tar.gz`），并校验 `.sha256` 校验和。
-3. 自动生成全扩展 `daemon.toml`（默认启用 `shell`、`file_editor`、`image_viewer`、`agents_md`、`skills`、`compaction`、`session_history`、`permissions` 共 8 个运行时扩展及默认 `"ask"` 权限基线）与 `apiserver.toml`（API Key 与集群 Token 仅通过环境变量注入，不落盘写入明文）。
+3. 自动生成全扩展 `daemon.toml`（默认启用 `shell`、`file_editor`、`image_viewer`、`agents_md`、`skills`、`compaction`、`session_history`、`permissions` 共 8 个运行时扩展；权限默认采用无限制放行模式 `--permission-mode allow`，同时支持按需通过参数收敛为 `ask` / `strict` 及细粒度 `allow`/`deny` 规则）与 `apiserver.toml`（API Key 与集群 Token 仅通过环境变量注入，不落盘写入明文）。
 4. 支持在宿主机直接启动（macOS arm64 / Linux x86_64 / Linux aarch64），或通过 `--container` 在 Docker / Podman 容器中自动运行 Linux 静态 `musl` 版本。
 
 ### 1.1 宿主机直接启动（Native 模式）
@@ -78,7 +78,28 @@ curl -fsSL https://raw.githubusercontent.com/rikaaa0928/ragents/main/scripts/up-
 - **自定义镜像 / 离线或受限环境**：可通过 `--container-image ubuntu:24.04 --no-container-prep` 直接复用已有镜像；若宿主机内核/安全策略限制 `SYS_ADMIN`，可传入 `--container-sandbox-caps false`（`ragents-core` 会自动回退为会话私有 `$TMPDIR` 隔离）。
 - **宿主机 Skills 挂载**：容器模式下默认不隐式挂载宿主 `$HOME/.agents/skills`；如需使用，可显式传入 `--mount-global-skills` 或使用 `--skills-dir /path/to/skills`（支持重复传参，均以只读方式挂载进容器）。
 
-### 1.3 `up-full.sh` 常用参数说明
+### 1.3 权限配置说明
+
+`scripts/up-full.sh` **默认无权限限制**（`--permission-mode allow`，等价于对 `file_read`、`file_write`、`command_work_dir`、`http_hosts` 全部设置 `allow = ["*"]`、`default = "allow"`，且 `allowed_workspace_dirs = ["/"]`）。如需收紧权限，可通过命令行参数按预设或分项控制：
+
+```bash
+# 使用 ask 策略（仅默认放行工作目录与会话临时目录，越界访问需审批）
+./scripts/up-full.sh --permission-mode ask \
+  --base-url "https://api.openai.com/v1" --api-key "$OPENAI_API_KEY" --model "gpt-4.1"
+
+# 使用 strict 策略（ask + 自动拒绝 ~/.ssh、~/.aws、~/.gnupg 读取及 /etc、/usr 写入）并额外放行指定域名
+./scripts/up-full.sh --permission-mode strict \
+  --allow-http "api.github.com,*.example.com" \
+  --base-url "https://api.openai.com/v1" --api-key "$OPENAI_API_KEY" --model "gpt-4.1"
+
+# 保持默认无限制，仅单独封禁部分敏感路径或限制写权限
+./scripts/up-full.sh \
+  --deny-read "$HOME/.ssh,$HOME/.aws" \
+  --file-write-default ask --allow-write "$PWD" \
+  --base-url "https://api.openai.com/v1" --api-key "$OPENAI_API_KEY" --model "gpt-4.1"
+```
+
+### 1.4 `up-full.sh` 常用参数说明
 
 | 分类 | 参数 | 默认值 / 环境变量 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -100,6 +121,13 @@ curl -fsSL https://raw.githubusercontent.com/rikaaa0928/ragents/main/scripts/up-
 | | `--skills-dir <dir>` / `--include-global-skills <bool>` | — | 额外 Skills 目录（可重复）与是否扫描 `~/.agents/skills` |
 | | `--compaction-trigger` / `--compaction-keep` | `400000` / `64000` | `compaction` 扩展触发阈值与保留最近 Token 数 |
 | | `--apiserver-config` / `--daemon-config` | 自动生成 | 指定自定义 TOML 覆盖脚本自动生成的配置 |
+| **权限** | `--permission-mode <mode>` | `allow` (`RAGENTS_PERMISSION_MODE`) | 预设：`allow`/`unrestricted`（默认无限制）、`ask`（越界审批）、`strict`（`ask` + 敏感目录 `deny`） |
+| | `--file-read-default` / `--file-write-default` | 随 `--permission-mode` | 单独覆盖文件读/写默认决策（`allow\|ask\|deny`） |
+| | `--command-work-dir-default` / `--http-hosts-default` | 随 `--permission-mode` | 单独覆盖命令工作目录 / `wasi:http` 默认决策（`allow\|ask\|deny`） |
+| | `--allow-read` / `--deny-read` | 无（strict 含 `~/.ssh` 等） | 追加 `file_read` 放行/拒绝路径（可重复或逗号分隔） |
+| | `--allow-write` / `--deny-write` | 无（strict 含 `/etc,/usr`） | 追加 `file_write` 放行/拒绝路径（可重复或逗号分隔） |
+| | `--allow-work-dir` / `--deny-work-dir` | 无 | 追加 `command_work_dir` 放行/拒绝路径 |
+| | `--allow-http` / `--deny-http` | 无 | 追加 `http_hosts` 放行/拒绝域名（支持 `*.domain`） |
 | **容器** | `--container` / `-d, --detach` | `false` | 启用容器运行模式 / 后台运行 |
 | | `--container-runtime <auto\|docker\|podman>` | `auto` | 指定容器引擎 |
 | | `--container-platform <linux/amd64\|linux/arm64>` | 自动探测 | 指定目标容器平台与对应的静态 `musl` 发行包 |
