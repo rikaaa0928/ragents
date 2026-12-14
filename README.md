@@ -10,7 +10,106 @@
 
 ---
 
-## 1. 构建与准备
+## 1. 快速开始：一键拉取 Release 全扩展启动
+
+无需本地安装 Rust 工具链，通过 [`scripts/up-full.sh`](./scripts/up-full.sh) 即可自动完成以下流程并启动全插件版 `ragents up`：
+
+1. 自动解析目标 GitHub Release（默认 `latest`，可通过 `--version` 指定版本）。
+2. 按宿主机或容器目标架构下载预编译二进制（`ragents` + `ragents-core-worker`）与全部内置 WASM 扩展包（`ragents-wasm-extensions.tar.gz`），并校验 `.sha256` 校验和。
+3. 自动生成全扩展 `daemon.toml`（默认启用 `shell`、`file_editor`、`image_viewer`、`agents_md`、`skills`、`compaction`、`session_history`、`permissions` 共 8 个运行时扩展及默认 `"ask"` 权限基线）与 `apiserver.toml`（API Key 与集群 Token 仅通过环境变量注入，不落盘写入明文）。
+4. 支持在宿主机直接启动（macOS arm64 / Linux x86_64 / Linux aarch64），或通过 `--container` 在 Docker / Podman 容器中自动运行 Linux 静态 `musl` 版本。
+
+### 1.1 宿主机直接启动（Native 模式）
+
+```bash
+# 常驻启动（配置 OpenResponses LLM 提供商与默认模型）
+./scripts/up-full.sh \
+  --base-url "https://api.openai.com/v1" \
+  --api-key "$OPENAI_API_KEY" \
+  --model "gpt-4.1" \
+  --auth-token "your-cluster-bearer-token" \
+  --bind 127.0.0.1:8080
+
+# 或直接单次执行一个工作目录任务后退出
+./scripts/up-full.sh \
+  --base-url "https://api.openai.com/v1" \
+  --api-key "$OPENAI_API_KEY" \
+  --model "gpt-4.1" \
+  --workdir "$PWD" \
+  --prompt "检查当前仓库结构并总结核心模块"
+```
+
+也可不克隆仓库、直接拉取脚本单文件运行（或先加 `--download-only --print-config` 仅下载校验并预览生成的配置）：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/rikaaa0928/ragents/main/scripts/up-full.sh \
+  | bash -s -- \
+      --base-url "https://api.openai.com/v1" \
+      --api-key "$OPENAI_API_KEY" \
+      --model "gpt-4.1"
+```
+
+### 1.2 容器环境启动（Docker / Podman 模式）
+
+传入 `--container` 后，脚本会自动探测本地 `docker` / `podman` 及目标架构（如 `linux/amd64` 或 `linux/arm64`），拉取对应的静态 `musl` Release 产物，并在首次运行时缓存构建包含 `ca-certificates`、`bubblewrap`（`bwrap` 内核沙箱）、`git`、`curl`、`ripgrep`、`jq`、`procps` 的轻量运行镜像：
+
+```bash
+# 挂载当前项目目录到容器内 /workspace，以全扩展模式启动
+./scripts/up-full.sh --container \
+  --base-url "https://api.openai.com/v1" \
+  --api-key "$OPENAI_API_KEY" \
+  --model "gpt-4.1" \
+  --workdir "$PWD" \
+  --bind 127.0.0.1:8080
+
+# 后台常驻运行，并注入自定义请求头与认证 Token
+./scripts/up-full.sh --container -d \
+  --container-name ragents-full \
+  --base-url "https://your-openresponses-endpoint.example.com/v1" \
+  --api-key-env OPENAI_API_KEY \
+  --model "gpt-4.1" \
+  --extra-header "X-Org=engineering" \
+  --auth-token "your-cluster-bearer-token" \
+  --workdir "$PWD"
+```
+
+容器模式补充说明：
+- **访问宿主机本地模型服务**：容器内默认的 `127.0.0.1` 指向容器自身。在 Docker Desktop / Linux Docker 中可通过 `--base-url http://host.docker.internal:8000/v1` 访问宿主机端口；在 Linux 上也可直接传入 `--container-network host`。
+- **自定义镜像 / 离线或受限环境**：可通过 `--container-image ubuntu:24.04 --no-container-prep` 直接复用已有镜像；若宿主机内核/安全策略限制 `SYS_ADMIN`，可传入 `--container-sandbox-caps false`（`ragents-core` 会自动回退为会话私有 `$TMPDIR` 隔离）。
+- **宿主机 Skills 挂载**：容器模式下默认不隐式挂载宿主 `$HOME/.agents/skills`；如需使用，可显式传入 `--mount-global-skills` 或使用 `--skills-dir /path/to/skills`（支持重复传参，均以只读方式挂载进容器）。
+
+### 1.3 `up-full.sh` 常用参数说明
+
+| 分类 | 参数 | 默认值 / 环境变量 | 说明 |
+| :--- | :--- | :--- | :--- |
+| **Release** | `--version <tag>` | `latest` (`RAGENTS_VERSION`) | 指定 Release Tag（如 `v0.1.11`）或 `latest` |
+| | `--repo <owner/repo>` | `rikaaa0928/ragents` (`RAGENTS_GITHUB_REPO`) | GitHub 仓库 |
+| | `--data-dir <dir>` | `${XDG_DATA_HOME:-~/.local/share}/ragents-full` | 缓存下载包、配置与 SQLite 数据目录 |
+| | `--force-download` / `--download-only` / `--print-config` | `false` | 强制重新下载校验 / 仅下载生成配置不启动 / 打印生成配置 |
+| **LLM** | `--base-url <url[,url2]>` | `RAGENTS_BASE_URL` | OpenResponses `/v1` 端点（支持逗号分隔多提供商） |
+| | `--api-key <key>` / `--api-key-env <ENV>` | `RAGENTS_API_KEY` | 模型 API Key（仅通过环境变量传递，不写入 TOML 文件） |
+| | `--model <name>` | `RAGENTS_MODEL` | 默认模型名 |
+| | `--extra-header <K=V>` | 无 | 附加 HTTP 请求头（可重复传入） |
+| | `--temperature` / `--max-output-tokens` | 无 | 默认采样温度与最大输出 Token |
+| | `--auto-discover-models <bool>` | `true` (`RAGENTS_AUTO_DISCOVER_MODELS`) | 是否启动时请求 `/v1/models` 自动发现模型 |
+| **服务/扩展** | `--bind <host:port\|port>` | `127.0.0.1:8080` | 控制面监听与端口映射地址 |
+| | `--auth-token <token>` | `RAGENTS_AUTH_TOKEN` | 控制面与节点隧道静态 Bearer Token |
+| | `--system-prompt <text>` | `RAGENTS_SYSTEM_PROMPT` | 集群全局系统提示词（`PromptParts` 第 1 段） |
+| | `--node-id <id>` / `--max-runners <n>` | `node-local` (`node-container`) / `4` | 节点标识与最大并发 Runner 数 |
+| | `--workdir <dir>` / `--prompt <text>` | 无 | 指定工作目录（容器中挂载为 `/workspace`）与单次执行 Prompt |
+| | `--skills-dir <dir>` / `--include-global-skills <bool>` | — | 额外 Skills 目录（可重复）与是否扫描 `~/.agents/skills` |
+| | `--compaction-trigger` / `--compaction-keep` | `400000` / `64000` | `compaction` 扩展触发阈值与保留最近 Token 数 |
+| | `--apiserver-config` / `--daemon-config` | 自动生成 | 指定自定义 TOML 覆盖脚本自动生成的配置 |
+| **容器** | `--container` / `-d, --detach` | `false` | 启用容器运行模式 / 后台运行 |
+| | `--container-runtime <auto\|docker\|podman>` | `auto` | 指定容器引擎 |
+| | `--container-platform <linux/amd64\|linux/arm64>` | 自动探测 | 指定目标容器平台与对应的静态 `musl` 发行包 |
+| | `--container-image` / `--no-container-prep` | `debian:bookworm-slim` | 指定运行镜像 / 跳过运行工具安装直接启动 |
+| | `--container-name` / `--container-port` / `--container-network` | `ragents-full` / 同 `--bind` | 容器名、内部端口与 `--network` 模式 |
+| | `--mount <host:ctr[:opts]>` / `--mount-global-skills` | 无 | 额外绑定挂载目录 / 只读挂载宿主机 `~/.agents/skills` |
+
+---
+
+## 2. 从源码构建与手动准备
 
 前置要求：Rust 工具链与 `wasm32-wasip2` 目标（`rustup target add wasm32-wasip2`）；Linux 节点沙箱需安装 `bubblewrap`（`bwrap`）。
 
@@ -33,9 +132,9 @@ export RAGENTS_AUTH_TOKEN="your-cluster-bearer-token"
 
 ---
 
-## 2. 快速使用
+## 3. 手动快速使用
 
-### 2.1 单机 All-in-One 模式（`ragents up`）
+### 3.1 单机 All-in-One 模式（`ragents up`）
 
 在单进程内同时拉起 `apiserver` 与本地 `daemon`，适合本地体验或单机任务：
 
@@ -46,7 +145,7 @@ export RAGENTS_AUTH_TOKEN="your-cluster-bearer-token"
   --daemon-config /path/to/daemon.toml
 ```
 
-### 2.2 分布式集群部署
+### 3.2 分布式集群部署
 
 ```bash
 # 1. 启动控制面 ragents-apiserver
@@ -61,7 +160,7 @@ RAGENTS_AUTH_TOKEN="your-cluster-bearer-token" \
 ./target/release/ragents daemon --config /etc/ragents/daemon.toml
 ```
 
-### 2.3 常用 CLI 操作
+### 3.3 常用 CLI 操作
 
 ```bash
 # 查看集群节点与模型目录
@@ -92,7 +191,7 @@ ragents approve <activation-id> <request-id> --decision deny -m "请改用项目
 
 ---
 
-## 3. 文档导航
+## 4. 文档导航
 
 - **[配置指南 (docs/CONFIGURATION_GUIDE.zh-CN.md)](./docs/CONFIGURATION_GUIDE.zh-CN.md)**：环境变量、`apiserver.toml` / `daemon.toml` 全字段参考、权限策略与多级优先级。
 - **[架构与存储设计 (docs/ARCHITECTURE.zh-CN.md)](./docs/ARCHITECTURE.zh-CN.md)**：核心不变量、双模调度与防脑裂机制、SQLite 表结构及后台进程托管/内核沙箱原理。
