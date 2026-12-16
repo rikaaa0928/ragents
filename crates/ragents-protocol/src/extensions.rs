@@ -70,7 +70,7 @@ pub struct DaemonInterceptorSpec {
     pub id: String,
     #[serde(flatten)]
     pub driver: ExtensionDriverConfig,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hooks: Vec<DaemonHookKind>,
     #[serde(default = "default_priority")]
     pub priority: i32,
@@ -78,7 +78,10 @@ pub struct DaemonInterceptorSpec {
     pub timeout_ms: u64,
     #[serde(default)]
     pub fail_policy: ExtensionFailPolicy,
-    #[serde(default)]
+    #[serde(
+        default = "crate::resources::empty_json_object",
+        skip_serializing_if = "serde_json::Value::is_null"
+    )]
     pub config: serde_json::Value,
 }
 

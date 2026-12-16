@@ -4979,3 +4979,78 @@ effect = "no_schedule"
         let _ = std::fs::remove_file(&sock_path);
     }
 }
+
+#[test]
+fn test_parallel_profile_toml_serialization_without_explicit_config_tables() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("profiles");
+    let prof = root.join("exp-toml");
+    std::fs::create_dir_all(&prof).unwrap();
+
+    // Fresh default profile config serialized to TOML must not emit `extensions = []` / `interceptors = []`
+    let mut scaffold = make_daemon_cfg(
+        "main-exp-toml",
+        "http://127.0.0.1:8080",
+        vec![],
+        prof.join("tmp"),
+    );
+    scaffold.models.clear();
+    scaffold.taints.push(Taint::new(
+        "ragents.io/parallel",
+        Some("exp-toml".to_string()),
+        TaintEffect::NoSchedule,
+    ));
+    let mut rendered = toml::to_string_pretty(&scaffold).unwrap();
+    assert!(
+        !rendered.contains("extensions = []"),
+        "rendered:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("interceptors = []"),
+        "rendered:\n{rendered}"
+    );
+    assert!(!rendered.contains("[parallel]"), "rendered:\n{rendered}");
+
+    // Appending [[extensions]] and [[interceptors]] without `config = {}` must parse & re-serialize cleanly
+    rendered.push_str(
+        r#"
+[[extensions]]
+name = "shell"
+enabled = true
+
+[[interceptors]]
+id = "rsi-webhook"
+driver = "webhook"
+endpoint = "http://127.0.0.1:8787/hook"
+hooks = ["before_model_request", "after_model_response"]
+fail_policy = "fail_open"
+"#,
+    );
+    std::fs::write(prof.join("daemon.toml"), &rendered).unwrap();
+
+    let mut main_cfg = make_daemon_cfg(
+        "main-node-01",
+        "https://apiserver.example.test",
+        vec![],
+        tmp.path().join("main-tmp"),
+    );
+    main_cfg.parallel.enabled = true;
+    main_cfg.parallel.trusted_roots = vec![root.clone()];
+
+    let prepared = crate::supervisor::prepare_effective_profile_config(
+        &main_cfg,
+        "exp-toml",
+        &std::fs::canonicalize(&prof).unwrap(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(prepared.effective_config.interceptors.len(), 1);
+    assert_eq!(
+        prepared.effective_config.interceptors[0].config,
+        serde_json::json!({})
+    );
+    let effective_toml = toml::to_string_pretty(&prepared.effective_config).unwrap();
+    let reparsed: DaemonConfig = toml::from_str(&effective_toml).unwrap();
+    assert_eq!(reparsed.interceptors.len(), 1);
+    assert_eq!(reparsed.extensions.len(), 1);
+}

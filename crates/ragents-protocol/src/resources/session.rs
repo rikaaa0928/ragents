@@ -167,7 +167,10 @@ pub struct ExtensionSpec {
     pub path: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
-    #[serde(default = "empty_json_object")]
+    #[serde(
+        default = "empty_json_object",
+        skip_serializing_if = "serde_json::Value::is_null"
+    )]
     pub config: serde_json::Value,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub allowed_dirs: Vec<String>,

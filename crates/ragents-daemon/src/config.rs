@@ -81,7 +81,7 @@ pub enum ExecutorMode {
     InProcess,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParallelSecurityCeiling {
     #[serde(default = "default_true_flag")]
     pub require_distinct_node_id: bool,
@@ -125,7 +125,7 @@ impl Default for ParallelSecurityCeiling {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParallelDaemonConfig {
     #[serde(default)]
     pub enabled: bool,
@@ -170,6 +170,10 @@ impl Default for ParallelDaemonConfig {
 }
 
 impl ParallelDaemonConfig {
+    pub fn is_default(&self) -> bool {
+        self == &Self::default()
+    }
+
     pub fn effective_trusted_roots(&self) -> Vec<PathBuf> {
         if self.trusted_roots.is_empty() {
             vec![default_parallel_root()]
@@ -230,10 +234,10 @@ pub struct DaemonConfig {
     /// `/tmp` (and system temp dir) is always included by default.
     #[serde(default = "default_allowed_workspace_dirs")]
     pub allowed_workspace_dirs: Vec<PathBuf>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
     /// Kubernetes-style taints reported by this node (`base_taints` on `NodeSpec`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taints: Vec<Taint>,
     /// Automatically query local provider `/v1/models` endpoint(s) to discover node-local models,
     /// using explicitly configured `models` entries as supplements/overrides (default: `true`).
@@ -242,16 +246,16 @@ pub struct DaemonConfig {
     /// Inherit cluster-wide models and provider credentials from `api-server` (default: `true`).
     #[serde(default = "default_use_cluster_models")]
     pub use_cluster_models: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, LocalModelConfig>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extensions: Vec<ExtensionSpec>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interceptors: Vec<DaemonInterceptorSpec>,
     #[serde(default)]
     pub default_permissions: PermissionPolicyLayer,
     /// Supervisor configuration for managing isolated `process`-mode parallel daemon profiles.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "ParallelDaemonConfig::is_default")]
     pub parallel: ParallelDaemonConfig,
 }
 
