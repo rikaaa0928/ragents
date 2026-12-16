@@ -28,7 +28,7 @@
 
 | 消息类型 | 触发时机 | 关键字段 | 期望回复 |
 | :--- | :--- | :--- | :--- |
-| `register_node` | 隧道建立后首帧 | `request_id`, `node_id`, `hostname`, `os`, `arch`, `labels`, `local_models`, `use_cluster_models`, `default_model?`, `default_system_prompt?`, `default_permissions`, `installed_extensions`, `allowed_workspace_dirs`, `max_concurrent_runners`, `running_activation_ids?` | `Registered`（含 `lease_ttl_ms`、控制面持久 `node_spec` 与 `cluster_default_model`） |
+| `register_node` | 隧道建立后首帧 | `request_id`, `node_id`, `hostname`, `os`, `arch`, `labels`, `taints`, `local_models`, `use_cluster_models`, `default_model?`, `default_system_prompt?`, `default_permissions`, `installed_extensions`, `allowed_workspace_dirs`, `max_concurrent_runners`, `running_activation_ids?` | `Registered`（含 `lease_ttl_ms`、控制面持久 `node_spec` 与 `cluster_default_model`） |
 | `resolve_model_provider` | 执行需要集群模型时 | `request_id`, `model?` | `ModelProviderReply`（安全下发 `ResolvedModelProvider { model_id, base_url, api_key, extra_headers, ... }`） |
 | `heartbeat` | 周期心跳（通常 `< lease_ttl_ms / 3`） | `request_id`, `node_id`, `active_runners`, `running_activation_ids?` | `Ack`（或异常恢复指令） |
 | `accept_activation` | 收到调度并准备执行前 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `effective_config: ConfigRevision`, `effective_permission: PermissionSnapshot` | `Ack` |

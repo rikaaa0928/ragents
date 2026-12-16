@@ -36,6 +36,8 @@ pub enum WorkerToParentMessage {
         usage: Option<Usage>,
         #[serde(default)]
         drain_realtime: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
     CommitToolOutput {
         turn_id: TurnId,

@@ -39,7 +39,7 @@ pub trait CoreExecutor: Send + Sync {
   - `load_effective_context()`
   - `begin_turn(turn_id, include_context) -> BeginTurnOutput { drained_realtime, effective_items? }`
   - `report_prepared_config(extension_prompts, effective_tools)`（`agent.prepare` 结束后立即将最终 4 段式提示词和过滤后工具清单回写控制面）
-  - `commit_model_output(...)` / `commit_model_output_with_drain(..., drain_realtime)`
+  - `commit_model_output(...)` / `commit_model_output_with_drain(..., drain_realtime)` / `commit_model_output_with_drain_timed(..., drain_realtime, duration_ms?)`
   - `commit_tool_output(...)` / `commit_tool_output_with_placeholder(..., view_mode_placeholder, items)`
   - `drain_realtime_messages(turn_id?) -> DrainedRealtimeBatch`
   - `emit_event(turn_id?, SessionEvent)`
@@ -96,7 +96,7 @@ pub trait ModelBackend: Send + Sync {
 | `report_prepared_config { extension_prompts, effective_tools }` | `report_prepared_config_reply { result }` | 上报 `agent.prepare` 产物 |
 | `load_effective_context` | `effective_context_reply { result }` | 获取初始上下文 |
 | `begin_turn { turn_id, include_context }` | `begin_turn_reply { result }` | 原子 Turn 启动与实时队列拉取 |
-| `commit_model_output { turn_id, response_id?, items, usage?, drain_realtime }` | `commit_model_output_reply { result }` | 提交模型响应与退出前排空 |
+| `commit_model_output { turn_id, response_id?, items, usage?, drain_realtime, duration_ms? }` | `commit_model_output_reply { result }` | 提交模型响应、耗时与退出前排空 |
 | `commit_tool_output { turn_id, call_id, tool_name, success, duration_ms, view_mode_placeholder?, items }` | `commit_batch_reply { result }` | 提交工具执行产物 |
 | `emit_event { turn_id?, event }` | `emit_event_reply { result }` | 转发流式增量/权限请求/工具状态事件 |
 | `check_permission { extension_id?, capability, original_path?, reason? }` | `check_permission_reply { result }` | 委派宿主执行权限与审批裁决 |

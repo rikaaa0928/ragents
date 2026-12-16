@@ -56,8 +56,9 @@ impl SqliteStore {
         metadata_json: String,
         created_at_str: String,
     ) -> Result<SessionQueueMessage, StoreError> {
-        let queue_kind = QueueKind::parse(&queue_kind_str)
-            .ok_or_else(|| StoreError::Conflict(format!("invalid queue_kind '{queue_kind_str}'")))?;
+        let queue_kind = QueueKind::parse(&queue_kind_str).ok_or_else(|| {
+            StoreError::Conflict(format!("invalid queue_kind '{queue_kind_str}'"))
+        })?;
         let content: Vec<MessageContent> = serde_json::from_str(&content_json)?;
         let tool_policy: QueueToolPolicy = serde_json::from_str(&tool_policy_json)?;
         let metadata: BTreeMap<String, String> = serde_json::from_str(&metadata_json)?;
@@ -242,7 +243,8 @@ impl SqliteStore {
         let mut pending = Vec::new();
         for r in rows {
             let (id, sid, kind_s, c_json, tp_json, meta_json, created_at) = r?;
-            let msg = Self::parse_queue_row(id, sid, kind_s, c_json, tp_json, meta_json, created_at)?;
+            let msg =
+                Self::parse_queue_row(id, sid, kind_s, c_json, tp_json, meta_json, created_at)?;
             match msg.queue_kind {
                 QueueKind::Realtime => realtime.push(msg),
                 QueueKind::Pending => pending.push(msg),
@@ -512,7 +514,9 @@ impl SqliteStore {
                  WHERE session_id = ?1 AND queue_kind = 'realtime'
                  ORDER BY id ASC",
             )?;
-            let rows = stmt.query_map(params![session_id.as_str()], |r| r.get::<_, Option<String>>(0))?;
+            let rows = stmt.query_map(params![session_id.as_str()], |r| {
+                r.get::<_, Option<String>>(0)
+            })?;
             let mut out = Vec::new();
             for r in rows {
                 out.push(r?);

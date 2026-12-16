@@ -149,6 +149,7 @@ fn handle_daemon_message(
             os,
             arch,
             labels,
+            taints,
             local_models,
             use_cluster_models,
             default_model,
@@ -193,23 +194,26 @@ fn handle_daemon_message(
                 allowed_workspace_dirs
             };
 
-            match state.store.register_node_with_models_and_running_activations(
-                node_id.clone(),
-                hostname,
-                os,
-                arch,
-                labels,
-                local_models,
-                use_cluster_models,
-                default_model,
-                default_system_prompt,
-                default_permissions,
-                installed_extensions,
-                effective_dirs,
-                max_concurrent_runners,
-                state.lease_ttl_ms,
-                running_activation_ids,
-            ) {
+            match state
+                .store
+                .register_node_with_models_taints_and_running_activations(
+                    node_id.clone(),
+                    hostname,
+                    os,
+                    arch,
+                    labels,
+                    taints,
+                    local_models,
+                    use_cluster_models,
+                    default_model,
+                    default_system_prompt,
+                    default_permissions,
+                    installed_extensions,
+                    effective_dirs,
+                    max_concurrent_runners,
+                    state.lease_ttl_ms,
+                    running_activation_ids,
+                ) {
                 Ok((node, _dispatches)) => {
                     let _ = out_tx.send(ServerToDaemonMessage::Registered {
                         request_id,
@@ -241,8 +245,12 @@ fn handle_daemon_message(
                         ok: false,
                         provider: None,
                         error: Some(match model {
-                            Some(m) => format!("cluster model '{m}' is not configured or discovered on api-server"),
-                            None => "no default cluster model is configured on api-server".to_string(),
+                            Some(m) => format!(
+                                "cluster model '{m}' is not configured or discovered on api-server"
+                            ),
+                            None => {
+                                "no default cluster model is configured on api-server".to_string()
+                            }
                         }),
                     });
                 }
@@ -624,7 +632,7 @@ fn handle_daemon_message(
                 },
             };
             cache_and_send(state, out_tx, request_id, reply);
-        },
+        }
         DaemonToServerMessage::QuerySessionHistory {
             request_id,
             session_id,
@@ -761,6 +769,7 @@ mod tests {
                 os: "linux".into(),
                 arch: "x86_64".into(),
                 labels: BTreeMap::new(),
+                taints: vec![],
                 local_models: vec!["gpt-4.1".into()],
                 use_cluster_models: true,
                 default_model: Some("gpt-4.1".into()),
@@ -791,6 +800,7 @@ mod tests {
                 os: "linux".into(),
                 arch: "x86_64".into(),
                 labels: BTreeMap::new(),
+                taints: vec![],
                 local_models: vec!["gpt-4.1".into()],
                 use_cluster_models: true,
                 default_model: Some("gpt-4.1".into()),
@@ -824,6 +834,7 @@ mod tests {
                     extensions: vec![],
                     permissions: PermissionPolicyLayer::default(),
                     extra_tmp_dirs: vec![],
+                    tolerations: vec![],
                 },
                 initial_message: Some(EnqueueSessionMessageRequest::from_text("go")),
             })
@@ -859,7 +870,9 @@ mod tests {
         match rx1.recv().await.expect("stale hb reply") {
             ServerToDaemonMessage::Ack { ok, error, .. } => {
                 assert!(!ok);
-                assert!(error.unwrap_or_default().contains("stale tunnel connection"));
+                assert!(error
+                    .unwrap_or_default()
+                    .contains("stale tunnel connection"));
             }
             other => panic!("expected Ack error, got {other:?}"),
         }

@@ -1,9 +1,11 @@
-use crate::args::{Cli, Commands, ModelSubcommand, NodeSubcommand, SessionSubcommand};
-use crate::helpers::{
-    build_scheduling_mode, parse_extension_specs, parse_session_sources,
-    watch_activation_to_completion,
+use crate::args::{
+    Cli, Commands, ModelSubcommand, NodeSubcommand, ParallelSubcommand, SessionSubcommand,
 };
-use anyhow::{anyhow, Result};
+use crate::helpers::{
+    build_scheduling_mode, parse_extension_specs, parse_kv_pairs, parse_session_sources,
+    parse_taints, parse_tolerations, watch_activation_to_completion,
+};
+use anyhow::{anyhow, bail, Result};
 use futures::StreamExt;
 use ragents_apiserver::{
     serve_tcp, ApiServerExtensions, ApiServerState, ApiserverConfig, ClusterModelCatalog,
@@ -11,12 +13,66 @@ use ragents_apiserver::{
 };
 use ragents_client::RagentsClient;
 use ragents_core::run_subprocess_worker;
-use ragents_daemon::{parse_workspace_dirs_csv, AgentDaemon, DaemonConfig};
+use ragents_daemon::{
+    default_parallel_root, discover_parallel_profiles, expand_tilde, parse_workspace_dirs_csv,
+    resolve_default_daemon_config_path, resolve_trusted_profile_dir, send_supervisor_request,
+    AgentDaemon, DaemonConfig, ExecutorMode, ParallelRunState, SupervisorRequest,
+};
 use ragents_protocol::*;
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
 use tokio_util::sync::CancellationToken;
+
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => { res?; }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c().await?;
+        Ok(())
+    }
+}
+
+fn load_optional_main_daemon_config(
+    config_path: Option<PathBuf>,
+) -> Result<Option<(PathBuf, DaemonConfig)>> {
+    if let Some(p) = config_path {
+        let abs = expand_tilde(&p);
+        let cfg = DaemonConfig::load_from_file(&abs)?;
+        return Ok(Some((abs, cfg)));
+    }
+    if let Some(default_path) = resolve_default_daemon_config_path() {
+        let cfg = DaemonConfig::load_from_file(&default_path)?;
+        return Ok(Some((default_path, cfg)));
+    }
+    Ok(None)
+}
+
+fn resolve_supervisor_socket(
+    explicit_socket: Option<PathBuf>,
+    explicit_config: Option<PathBuf>,
+) -> Result<(PathBuf, Option<DaemonConfig>)> {
+    let loaded = load_optional_main_daemon_config(explicit_config)?;
+    let main_cfg = loaded.map(|(_, c)| c);
+    let socket = if let Some(s) = explicit_socket {
+        expand_tilde(&s)
+    } else if let Some(ref cfg) = main_cfg {
+        cfg.parallel.effective_control_socket()
+    } else {
+        ragents_daemon::ParallelDaemonConfig::default().effective_control_socket()
+    };
+    Ok((socket, main_cfg))
+}
 
 fn build_apiserver_extensions(auth_token: &Option<String>) -> ApiServerExtensions {
     let mut exts = ApiServerExtensions::new();
@@ -141,6 +197,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                             extensions: vec![],
                             permissions: PermissionPolicyLayer::default(),
                             extra_tmp_dirs: vec![],
+                            tolerations: vec![],
                         },
                         initial_message: Some(EnqueueSessionMessageRequest {
                             content: vec![openresponses_rust::MessageContent::InputText {
@@ -156,11 +213,14 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 if let Some(act_id) = created.spawned_activation_id {
                     watch_activation_to_completion(&up_client, &sess_id, &act_id).await?;
                 } else {
-                    println!("Session {} enqueued initial message {:?}", sess_id, created.initial_message_id);
+                    println!(
+                        "Session {} enqueued initial message {:?}",
+                        sess_id, created.initial_message_id
+                    );
                 }
                 cancel.cancel();
             } else {
-                tokio::signal::ctrl_c().await?;
+                wait_for_shutdown_signal().await?;
                 println!("Shutting down ragents up...");
                 cancel.cancel();
             }
@@ -188,7 +248,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             let listener = TcpListener::bind(&bind).await?;
             let addr = serve_tcp(listener, state, cancel.clone()).await?;
             println!("ragents-apiserver listening on http://{addr}");
-            tokio::signal::ctrl_c().await?;
+            wait_for_shutdown_signal().await?;
             cancel.cancel();
             Ok(())
         }
@@ -197,11 +257,28 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             node_id,
             auto_discover_models,
             allowed_workspace_dirs,
+            labels,
+            taints,
         } => {
             let mut d_cfg = match config {
                 Some(path) => DaemonConfig::load_from_file(path)?,
-                None => DaemonConfig::default_cluster(NodeId::new(&node_id), &server_url),
+                None => match resolve_default_daemon_config_path() {
+                    Some(default_path) => {
+                        eprintln!(
+                            "[ragents-daemon] loading default config from {}",
+                            default_path.display()
+                        );
+                        DaemonConfig::load_from_file(&default_path)?
+                    }
+                    None => {
+                        let fallback_id = node_id.as_deref().unwrap_or("node_local");
+                        DaemonConfig::default_cluster(NodeId::new(fallback_id), &server_url)
+                    }
+                },
             };
+            if let Some(explicit_id) = node_id {
+                d_cfg.node_id = NodeId::new(explicit_id);
+            }
             if let Some(ref exp_srv) = explicit_server {
                 d_cfg.server_url = exp_srv.clone();
             }
@@ -214,6 +291,18 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             if let Some(ref raw_dirs) = allowed_workspace_dirs {
                 d_cfg.allowed_workspace_dirs = parse_workspace_dirs_csv(raw_dirs);
             }
+            if !labels.is_empty() {
+                let extra_labels = parse_kv_pairs(&labels, "--label")?;
+                d_cfg.labels.extend(extra_labels);
+            }
+            if !taints.is_empty() {
+                let parsed_taints = parse_taints(&taints)?;
+                for t in parsed_taints {
+                    if !d_cfg.taints.contains(&t) {
+                        d_cfg.taints.push(t);
+                    }
+                }
+            }
             let cancel = CancellationToken::new();
             let daemon = AgentDaemon::new(d_cfg);
             daemon.start(cancel.clone()).await?;
@@ -222,20 +311,305 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 daemon.config().node_id,
                 daemon.config().server_url
             );
-            tokio::signal::ctrl_c().await?;
+            wait_for_shutdown_signal().await?;
             cancel.cancel();
             Ok(())
         }
+        Commands::Parallel { cmd } => match cmd {
+            ParallelSubcommand::Init {
+                profile,
+                root,
+                node_id,
+                taints,
+                workdirs,
+                labels,
+                model,
+                config,
+            } => {
+                let trimmed_prof = profile.trim();
+                if trimmed_prof.is_empty()
+                    || trimmed_prof.contains('/')
+                    || trimmed_prof.contains('\\')
+                    || trimmed_prof == "."
+                    || trimmed_prof == ".."
+                {
+                    bail!("invalid profile name '{profile}'");
+                }
+
+                let main_cfg_opt = load_optional_main_daemon_config(config)?;
+                let target_root = if let Some(r) = root {
+                    expand_tilde(&r)
+                } else if let Some((_, ref main_cfg)) = main_cfg_opt {
+                    main_cfg
+                        .parallel
+                        .effective_trusted_roots()
+                        .into_iter()
+                        .next()
+                        .unwrap_or_else(default_parallel_root)
+                } else {
+                    default_parallel_root()
+                };
+
+                let profile_dir = target_root.join(trimmed_prof);
+                let config_path = profile_dir.join("daemon.toml");
+                if config_path.exists() {
+                    bail!(
+                        "parallel profile already exists at '{}'",
+                        config_path.display()
+                    );
+                }
+
+                let resolved_node_id = node_id.unwrap_or_else(|| match main_cfg_opt {
+                    Some((_, ref cfg)) => format!("{}-{}", cfg.node_id, trimmed_prof),
+                    None => format!("parallel-{}", trimmed_prof),
+                });
+                let parsed_taints = if taints.is_empty() {
+                    vec![Taint::new(
+                        "ragents.io/parallel",
+                        Some(trimmed_prof.to_string()),
+                        TaintEffect::NoSchedule,
+                    )]
+                } else {
+                    parse_taints(&taints)?
+                };
+                let mut parsed_labels = parse_kv_pairs(&labels, "--label")?;
+                parsed_labels
+                    .entry("ragents.io/parallel-profile".to_string())
+                    .or_insert_with(|| trimmed_prof.to_string());
+
+                std::fs::create_dir_all(profile_dir.join("home"))?;
+                std::fs::create_dir_all(profile_dir.join("tmp"))?;
+                std::fs::create_dir_all(profile_dir.join("wasm"))?;
+                let default_ws = profile_dir.join("workspaces");
+                std::fs::create_dir_all(&default_ws)?;
+
+                let mut allowed_ws = vec![default_ws];
+                for w in workdirs {
+                    allowed_ws.push(expand_tilde(&w));
+                }
+
+                let server_url_str = main_cfg_opt
+                    .as_ref()
+                    .map(|(_, c)| c.server_url.clone())
+                    .unwrap_or_else(|| server_url.clone());
+
+                let mut default_perms = PermissionPolicyLayer {
+                    deny_on_ask: Some(true),
+                    ..Default::default()
+                };
+                default_perms.file_read = Some(RuleSet {
+                    allow: Some(vec![".".to_string()]),
+                    deny: None,
+                    default: Some(DefaultPermissionDecision::Deny),
+                });
+                default_perms.file_write = Some(RuleSet {
+                    allow: Some(vec![".".to_string()]),
+                    deny: None,
+                    default: Some(DefaultPermissionDecision::Deny),
+                });
+                default_perms.command_work_dir = Some(RuleSet {
+                    allow: Some(vec![".".to_string()]),
+                    deny: None,
+                    default: Some(DefaultPermissionDecision::Deny),
+                });
+                default_perms.http_hosts = Some(RuleSet {
+                    allow: None,
+                    deny: None,
+                    default: Some(DefaultPermissionDecision::Deny),
+                });
+
+                let profile_cfg = DaemonConfig {
+                    node_id: NodeId::new(resolved_node_id),
+                    server_url: server_url_str,
+                    auth_token: None,
+                    executor_mode: ExecutorMode::Subprocess,
+                    max_concurrent_runners: 2,
+                    max_turns: None,
+                    default_system_prompt: format!(
+                        "You are an isolated parallel AI assistant (profile '{trimmed_prof}')."
+                    ),
+                    default_model: model,
+                    temp_root_dir: profile_dir.join("tmp"),
+                    extensions_dir: profile_dir.join("wasm"),
+                    strict_extensions_dir: true,
+                    allowed_workspace_dirs: allowed_ws,
+                    labels: parsed_labels,
+                    taints: parsed_taints,
+                    auto_discover_models: true,
+                    use_cluster_models: true,
+                    models: BTreeMap::new(),
+                    extensions: Vec::new(),
+                    interceptors: Vec::new(),
+                    default_permissions: default_perms,
+                    parallel: Default::default(),
+                };
+
+                let toml_text = toml::to_string_pretty(&profile_cfg)?;
+                std::fs::write(&config_path, toml_text)?;
+                println!("Initialized parallel profile '{trimmed_prof}':");
+                println!("  config : {}", config_path.display());
+                println!("  node_id: {}", profile_cfg.node_id);
+                println!("  taints : {:?}", profile_cfg.taints);
+                println!("  wasm   : {}", profile_dir.join("wasm").display());
+                if let Some((ref main_path, ref main_cfg)) = main_cfg_opt {
+                    if !main_cfg.parallel.enabled {
+                        println!(
+                            "\nNote: main config '{}' does not have `[parallel] enabled = true` yet.",
+                            main_path.display()
+                        );
+                    }
+                }
+                Ok(())
+            }
+            ParallelSubcommand::List { socket, config } => {
+                let (sock, main_cfg_opt) = resolve_supervisor_socket(socket, config)?;
+                match send_supervisor_request(&sock, &SupervisorRequest::List).await {
+                    Ok(resp) => {
+                        if !resp.ok {
+                            bail!(resp.error.unwrap_or_else(|| "supervisor error".into()));
+                        }
+                        if resp.profiles.is_empty() {
+                            println!(
+                                "No parallel profiles found under trusted_roots {:?}.",
+                                resp.trusted_roots
+                            );
+                        } else {
+                            for p in resp.profiles {
+                                let taints_str: Vec<String> =
+                                    p.taints.iter().map(ToString::to_string).collect();
+                                println!(
+                                    "{}\tstate={:?}\tpid={}\tnode={}\ttaints=[{}]\tconfig={}",
+                                    p.profile,
+                                    p.state,
+                                    p.pid
+                                        .map(|x| x.to_string())
+                                        .unwrap_or_else(|| "-".to_string()),
+                                    p.node_id.as_ref().map(|n| n.as_str()).unwrap_or("-"),
+                                    taints_str.join(","),
+                                    p.config_path.display()
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(ref main_cfg) = main_cfg_opt {
+                            let discovered = discover_parallel_profiles(main_cfg);
+                            eprintln!("[warning] supervisor offline ({err})");
+                            for d in discovered {
+                                let parsed = DaemonConfig::load_from_file_raw(&d.config_path).ok();
+                                let nid = parsed
+                                    .as_ref()
+                                    .map(|c| c.node_id.to_string())
+                                    .unwrap_or_else(|| "-".into());
+                                let taints_str: Vec<String> = parsed
+                                    .map(|c| c.taints.iter().map(ToString::to_string).collect())
+                                    .unwrap_or_default();
+                                println!(
+                                    "{}\tstate={:?}\tnode={}\ttaints=[{}]\tconfig={}",
+                                    d.profile,
+                                    ParallelRunState::Stopped,
+                                    nid,
+                                    taints_str.join(","),
+                                    d.config_path.display()
+                                );
+                            }
+                        } else {
+                            bail!(err);
+                        }
+                    }
+                }
+                Ok(())
+            }
+            ParallelSubcommand::Status { socket, config } => {
+                let (sock, _) = resolve_supervisor_socket(socket, config)?;
+                let resp = send_supervisor_request(&sock, &SupervisorRequest::Status)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                if !resp.ok {
+                    bail!(resp.error.unwrap_or_else(|| "supervisor error".into()));
+                }
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            ParallelSubcommand::Start {
+                profile,
+                socket,
+                config,
+            } => {
+                let (sock, _) = resolve_supervisor_socket(socket, config)?;
+                let resp = send_supervisor_request(&sock, &SupervisorRequest::Start { profile })
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                if !resp.ok {
+                    bail!(resp
+                        .error
+                        .unwrap_or_else(|| "failed to start profile".into()));
+                }
+                println!("{}", serde_json::to_string_pretty(&resp.profiles)?);
+                Ok(())
+            }
+            ParallelSubcommand::Stop {
+                profile,
+                socket,
+                config,
+            } => {
+                let (sock, _) = resolve_supervisor_socket(socket, config)?;
+                let resp = send_supervisor_request(&sock, &SupervisorRequest::Stop { profile })
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                if !resp.ok {
+                    bail!(resp
+                        .error
+                        .unwrap_or_else(|| "failed to stop profile".into()));
+                }
+                println!("{}", serde_json::to_string_pretty(&resp.profiles)?);
+                Ok(())
+            }
+            ParallelSubcommand::Logs {
+                profile,
+                tail,
+                config,
+            } => {
+                let (_, main_cfg_opt) = resolve_supervisor_socket(None, config)?;
+                let main_cfg = main_cfg_opt.ok_or_else(|| {
+                    anyhow!(
+                        "main daemon config not found (pass --config or configure ~/.config/ragents/daemon.toml)"
+                    )
+                })?;
+                let (_, profile_dir) =
+                    resolve_trusted_profile_dir(&main_cfg, &profile).map_err(|e| anyhow!(e))?;
+                let log_path = profile_dir.join(".runtime/daemon.log");
+                if !log_path.is_file() {
+                    println!("No log file at '{}' yet.", log_path.display());
+                    return Ok(());
+                }
+                let content = std::fs::read_to_string(&log_path)?;
+                let lines: Vec<&str> = content.lines().collect();
+                let start = lines.len().saturating_sub(tail);
+                for line in &lines[start..] {
+                    println!("{line}");
+                }
+                Ok(())
+            }
+        },
         Commands::Node { cmd } => match cmd {
             NodeSubcommand::List => {
                 let nodes = client.list_nodes().await?;
                 for n in nodes {
+                    let taints_str: Vec<String> = n
+                        .status
+                        .effective_taints
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect();
                     println!(
-                        "{}\tphase={:?}\trunners={}/{}\tmodels={:?}",
+                        "{}\tphase={:?}\trunners={}/{}\tlabels={:?}\ttaints=[{}]\tmodels={:?}",
                         n.metadata.id,
                         n.status.phase,
                         n.status.active_runners,
                         n.status.max_concurrent_runners,
+                        n.metadata.labels,
+                        taints_str.join(","),
                         n.status.supported_models
                     );
                 }
@@ -252,6 +626,54 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             NodeSubcommand::Delete { node_id } => {
                 let resp = client.delete_node(&NodeId::new(&node_id)).await?;
                 println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            NodeSubcommand::Taint {
+                node_id,
+                taints,
+                replace,
+                clear,
+                remove_keys,
+            } => {
+                let nid = NodeId::new(&node_id);
+                let new_taints = if clear {
+                    Vec::new()
+                } else {
+                    let parsed = parse_taints(&taints)?;
+                    if replace {
+                        parsed
+                    } else {
+                        let existing_node = client
+                            .get_node(&nid)
+                            .await?
+                            .ok_or_else(|| anyhow!("Node '{node_id}' not found"))?;
+                        let mut merged = existing_node.spec.taints;
+                        if !remove_keys.is_empty() {
+                            merged.retain(|t| !remove_keys.iter().any(|k| k == &t.key));
+                        }
+                        for t in parsed {
+                            if let Some(pos) = merged
+                                .iter()
+                                .position(|x| x.key == t.key && x.effect == t.effect)
+                            {
+                                merged[pos] = t;
+                            } else {
+                                merged.push(t);
+                            }
+                        }
+                        merged
+                    }
+                };
+                let updated = client
+                    .patch_node(
+                        &nid,
+                        PatchNodeSpecRequest {
+                            taints: Some(new_taints),
+                            ..Default::default()
+                        },
+                    )
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&updated)?);
                 Ok(())
             }
         },
@@ -273,6 +695,10 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 node,
                 workdir,
                 floating,
+                node_selectors,
+                tolerations,
+                labels,
+                deny_on_ask,
                 model,
                 system_prompt,
                 extensions,
@@ -280,14 +706,20 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 prompt,
                 wait,
             } => {
-                let scheduling = build_scheduling_mode(node, workdir, floating)?;
+                let scheduling = build_scheduling_mode(node, workdir, floating, &node_selectors)?;
                 let parsed_exts = parse_extension_specs(&extensions)?;
                 let parsed_sources = parse_session_sources(&sources)?;
+                let parsed_tols = parse_tolerations(&tolerations)?;
+                let parsed_labels = parse_kv_pairs(&labels, "--label")?;
+                let mut perms = PermissionPolicyLayer::default();
+                if deny_on_ask {
+                    perms.deny_on_ask = Some(true);
+                }
 
                 let created = client
                     .create_session(CreateSessionRequest {
                         session_id: id.map(SessionId::new),
-                        labels: BTreeMap::new(),
+                        labels: parsed_labels,
                         spec: SessionSpec {
                             scheduling,
                             sources: parsed_sources,
@@ -296,11 +728,14 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                             system_prompt,
                             model: model.map(ModelRequestSpec::new),
                             extensions: parsed_exts,
-                            permissions: PermissionPolicyLayer::default(),
+                            permissions: perms,
                             extra_tmp_dirs: vec![],
+                            tolerations: parsed_tols,
                         },
                         initial_message: prompt.map(|p| EnqueueSessionMessageRequest {
-                            content: vec![openresponses_rust::MessageContent::InputText { text: p }],
+                            content: vec![openresponses_rust::MessageContent::InputText {
+                                text: p,
+                            }],
                             tool_policy: QueueToolPolicy::default(),
                             metadata: BTreeMap::new(),
                             model_override: None,
@@ -366,14 +801,39 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 model,
                 system_prompt,
                 phase,
+                tolerations,
+                clear_tolerations,
+                deny_on_ask,
             } => {
+                let sid = SessionId::new(&session_id);
+                let parsed_tols = if clear_tolerations {
+                    Some(Vec::new())
+                } else if !tolerations.is_empty() {
+                    Some(parse_tolerations(&tolerations)?)
+                } else {
+                    None
+                };
+                let patched_perms = match deny_on_ask {
+                    Some(flag) => {
+                        let existing = client
+                            .get_session(&sid)
+                            .await?
+                            .ok_or_else(|| anyhow!("Session '{session_id}' not found"))?;
+                        let mut p = existing.spec.permissions;
+                        p.deny_on_ask = Some(flag);
+                        Some(p)
+                    }
+                    None => None,
+                };
                 let updated = client
                     .patch_session(
-                        &SessionId::new(&session_id),
+                        &sid,
                         PatchSessionSpecRequest {
                             desired_phase: phase.map(Into::into),
                             system_prompt,
                             model: model.map(ModelRequestSpec::new),
+                            permissions: patched_perms,
+                            tolerations: parsed_tols,
                             ..Default::default()
                         },
                     )
@@ -387,6 +847,10 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             node,
             workdir,
             floating,
+            node_selectors,
+            tolerations,
+            labels,
+            deny_on_ask,
             model,
             system_prompt,
             extensions,
@@ -415,12 +879,18 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     Some(resp.message.id),
                 )
             } else {
-                let scheduling = build_scheduling_mode(node, workdir, floating)?;
+                let scheduling = build_scheduling_mode(node, workdir, floating, &node_selectors)?;
                 let parsed_exts = parse_extension_specs(&extensions)?;
+                let parsed_tols = parse_tolerations(&tolerations)?;
+                let parsed_labels = parse_kv_pairs(&labels, "--label")?;
+                let mut perms = PermissionPolicyLayer::default();
+                if deny_on_ask {
+                    perms.deny_on_ask = Some(true);
+                }
                 let created = client
                     .create_session(CreateSessionRequest {
                         session_id: None,
-                        labels: BTreeMap::new(),
+                        labels: parsed_labels,
                         spec: SessionSpec {
                             scheduling,
                             sources: vec![],
@@ -429,8 +899,9 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                             system_prompt,
                             model: model.map(ModelRequestSpec::new),
                             extensions: parsed_exts,
-                            permissions: PermissionPolicyLayer::default(),
+                            permissions: perms,
                             extra_tmp_dirs: vec![],
+                            tolerations: parsed_tols,
                         },
                         initial_message: Some(EnqueueSessionMessageRequest {
                             content: vec![openresponses_rust::MessageContent::InputText {
@@ -443,7 +914,11 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     })
                     .await?;
                 let s_id = SessionId::new(created.session.metadata.id);
-                (s_id, created.spawned_activation_id, created.initial_message_id)
+                (
+                    s_id,
+                    created.spawned_activation_id,
+                    created.initial_message_id,
+                )
             };
 
             match act_id {

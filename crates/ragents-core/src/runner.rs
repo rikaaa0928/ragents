@@ -424,6 +424,7 @@ async fn run_react_loop(
         }
         iteration += 1;
 
+        let turn_started_at = Instant::now();
         let turn_id = TurnId::generate();
         last_turn_id = Some(turn_id.clone());
 
@@ -436,8 +437,11 @@ async fn run_react_loop(
             }
         }
         if tools_changed {
-            let (next_active, next_req, next_names) =
-                rebuild_effective_tools(&draft.tools, &cfg.model.built_in_tools, &disabled_tools_set);
+            let (next_active, next_req, next_names) = rebuild_effective_tools(
+                &draft.tools,
+                &cfg.model.built_in_tools,
+                &disabled_tools_set,
+            );
             active_tools = next_active;
             request_tools = next_req;
             host.report_prepared_config(extension_prompts.clone(), next_names)
@@ -518,6 +522,7 @@ async fn run_react_loop(
             Some(turn_metadata),
         );
 
+        let model_started_at = Instant::now();
         let raw_step = tokio::select! {
             res = AgentCore::execute_request_streaming(
                 prepared_request,
@@ -528,6 +533,7 @@ async fn run_react_loop(
             ) => res?,
             _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
         };
+        let model_duration_ms = model_started_at.elapsed().as_millis() as u64;
 
         if let Some(ref usage) = raw_step.usage {
             accumulated_usage = Some(match accumulated_usage {
@@ -565,12 +571,13 @@ async fn run_react_loop(
 
         let drain_realtime_on_commit = step.function_calls.is_empty();
         let commit_res = host
-            .commit_model_output_with_drain(
+            .commit_model_output_with_drain_timed(
                 &turn_id,
                 step.response_id.clone(),
                 step.output_items.clone(),
                 step.usage.clone(),
                 drain_realtime_on_commit,
+                Some(model_duration_ms),
             )
             .await?;
 
@@ -728,8 +735,10 @@ async fn run_react_loop(
                             completed.push(res?);
                         }
 
-                        for (idx, (tool_output_item, success, duration_ms, view_mode_placeholder)) in
-                            indices.into_iter().zip(completed)
+                        for (
+                            idx,
+                            (tool_output_item, success, duration_ms, view_mode_placeholder),
+                        ) in indices.into_iter().zip(completed)
                         {
                             let prepared = &prepared_calls[idx];
                             host.commit_tool_output_with_placeholder(
@@ -764,6 +773,8 @@ async fn run_react_loop(
                         "usage": step.usage,
                         "accumulated_usage": accumulated_usage,
                         "function_calls_count": step.function_calls.len(),
+                        "model_duration_ms": model_duration_ms,
+                        "duration_ms": turn_started_at.elapsed().as_millis() as u64,
                     }),
                 )
                 .await?;
@@ -781,6 +792,8 @@ async fn run_react_loop(
                         "usage": step.usage,
                         "accumulated_usage": accumulated_usage,
                         "function_calls_count": 0,
+                        "model_duration_ms": model_duration_ms,
+                        "duration_ms": turn_started_at.elapsed().as_millis() as u64,
                     }),
                 )
                 .await?;
@@ -869,9 +882,31 @@ fn rebuild_effective_tools(
     (active_tools, request_tools, active_tool_names)
 }
 
-enum ContextProjectionOutcome {
+pub(crate) enum ContextProjectionOutcome {
     Projected(Vec<Item>),
     CompactionRequested(CompactionPlan),
+}
+
+pub(crate) fn validate_context_projection_payload(val: &serde_json::Value) -> Result<(), String> {
+    serde_json::from_value::<Vec<Item>>(val.clone())
+        .map(|_| ())
+        .map_err(|e| format!("context.project.prepare continue payload must be Vec<Item>: {e}"))
+}
+
+pub(crate) fn resolve_context_projection_outcome(
+    original_items: Vec<Item>,
+    transformed: crate::hooks::protocol::TransformResult,
+) -> Result<ContextProjectionOutcome, CoreError> {
+    if transformed.control == FlowControl::Stop {
+        if let Ok(plan) = serde_json::from_value::<CompactionPlan>(transformed.payload.clone()) {
+            return Ok(ContextProjectionOutcome::CompactionRequested(plan));
+        }
+    }
+    if transformed.control == FlowControl::Continue {
+        let projected: Vec<Item> = serde_json::from_value(transformed.payload)?;
+        return Ok(ContextProjectionOutcome::Projected(projected));
+    }
+    Ok(ContextProjectionOutcome::Projected(original_items))
 }
 
 pub(crate) async fn forward_coalesced_stream_deltas(
@@ -942,15 +977,10 @@ async fn apply_context_projection_hook(
             HOOK_CONTEXT_PROJECT_PREPARE,
             Some(iteration),
             payload,
-            |_| Ok(()),
+            validate_context_projection_payload,
         )
         .await?;
-    if transformed.control == FlowControl::Stop {
-        if let Ok(plan) = serde_json::from_value::<CompactionPlan>(transformed.payload.clone()) {
-            return Ok(ContextProjectionOutcome::CompactionRequested(plan));
-        }
-    }
-    Ok(ContextProjectionOutcome::Projected(items))
+    resolve_context_projection_outcome(items, transformed)
 }
 
 async fn execute_compaction_plan(
@@ -1200,7 +1230,11 @@ async fn execute_prepared_tool_call(
             owner,
             call_req,
             view_mode_placeholder,
-        } => (owner.as_str(), call_req.clone(), view_mode_placeholder.clone()),
+        } => (
+            owner.as_str(),
+            call_req.clone(),
+            view_mode_placeholder.clone(),
+        ),
     };
 
     let perm_req_transformed = hook_manager

@@ -1,6 +1,6 @@
 use super::{
     default_true, empty_json_object, ObjectMeta, PermissionPolicyLayer, PromptParts,
-    ProtocolValidationError,
+    ProtocolValidationError, Toleration,
 };
 use crate::ids::*;
 use openresponses_rust::ReasoningConfig;
@@ -212,6 +212,9 @@ pub struct SessionSpec {
     /// serves as the session's `workspace_root`; if `extra_tmp_dirs` is empty, `session_tmp_dir` is used.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_tmp_dirs: Vec<PathBuf>,
+    /// Kubernetes-style tolerations allowing this session to be scheduled onto tainted nodes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tolerations: Vec<Toleration>,
 }
 
 impl SessionSpec {
@@ -222,6 +225,9 @@ impl SessionSpec {
         }
         if let Some(ref model) = self.model {
             model.validate()?;
+        }
+        for tol in &self.tolerations {
+            tol.validate()?;
         }
         Ok(())
     }

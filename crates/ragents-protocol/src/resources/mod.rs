@@ -42,6 +42,10 @@ pub enum ProtocolValidationError {
     },
     #[error("disallowed permission decision: {0}")]
     DisallowedPermissionDecision(String),
+    #[error("invalid taint: {0}")]
+    InvalidTaint(String),
+    #[error("invalid toleration: {0}")]
+    InvalidToleration(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

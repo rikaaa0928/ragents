@@ -115,9 +115,7 @@ impl AgentDaemon {
             w_guard.clear();
             for (ws_str, pol) in &node_spec.workspace_permissions {
                 let raw_path = PathBuf::from(ws_str);
-                let canon_path = raw_path
-                    .canonicalize()
-                    .unwrap_or_else(|_| raw_path.clone());
+                let canon_path = raw_path.canonicalize().unwrap_or_else(|_| raw_path.clone());
                 let grants = policy_layer_to_capability_grants(pol);
                 for key in [raw_path, canon_path] {
                     let entry = w_guard.entry(key).or_default();
@@ -167,12 +165,13 @@ impl AgentDaemon {
         let arch = std::env::consts::ARCH.to_string();
 
         let (lease_ttl_ms, _rv, initial_node_spec, _cluster_default) = tunnel
-            .register_node_with_models_and_running_activations(
+            .register_node_with_models_taints_and_running_activations(
                 self.config.node_id.clone(),
                 hostname,
                 os,
                 arch,
                 self.config.labels.clone(),
+                self.config.taints.clone(),
                 self.effective_supported_models(),
                 self.config.use_cluster_models,
                 self.effective_default_model(),
@@ -185,6 +184,18 @@ impl AgentDaemon {
             )
             .await?;
         self.sync_grants_from_node_spec(&initial_node_spec);
+
+        if self.config.parallel.enabled {
+            let sup_cfg = (*self.config).clone();
+            let sup_shutdown = shutdown.clone();
+            if let Err(err) =
+                crate::supervisor::ParallelSupervisor::start(sup_cfg, sup_shutdown).await
+            {
+                return Err(ClientError::Tunnel(format!(
+                    "failed to start parallel supervisor: {err}"
+                )));
+            }
+        }
 
         let active_runners = Arc::new(AtomicU32::new(0));
         let active_tasks: Arc<Mutex<HashMap<ActivationId, ActiveActivationControl>>> =
@@ -434,12 +445,13 @@ impl AgentDaemon {
                                     .cloned()
                                     .collect();
                                 match new_tunnel
-                                    .register_node_with_models_and_running_activations(
+                                    .register_node_with_models_taints_and_running_activations(
                                         daemon.config.node_id.clone(),
                                         hostname,
                                         os,
                                         arch,
                                         daemon.config.labels.clone(),
+                                        daemon.config.taints.clone(),
                                         daemon.effective_supported_models(),
                                         daemon.config.use_cluster_models,
                                         daemon.effective_default_model(),
@@ -548,7 +560,9 @@ impl AgentDaemon {
                     });
 
                 let resolved_provider = if daemon.config.use_cluster_models && !is_local_model {
-                    let target_for_rpc = explicit_model.clone().or_else(|| cluster_default_model.clone());
+                    let target_for_rpc = explicit_model
+                        .clone()
+                        .or_else(|| cluster_default_model.clone());
                     let matches_pushed = cluster_model_provider.as_ref().is_some_and(|p| {
                         target_for_rpc
                             .as_deref()
@@ -1108,4 +1122,3 @@ async fn execute_node_extension_call(
         },
     }
 }
-

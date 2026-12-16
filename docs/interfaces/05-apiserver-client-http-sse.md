@@ -15,7 +15,7 @@
 | :--- | :--- | :--- | :--- | :--- |
 | `GET /api/v1/nodes` | `list_nodes()` | 无 | `Vec<Node>` | 列出全部已注册节点及其能力、负载与实时租约状态 |
 | `GET /api/v1/nodes/{node_id}` | `get_node(node_id)` | 无 | `Node`（SDK 自动将 `404` 映射为 `Ok(None)`） | 查询单个节点详情 |
-| `PATCH /api/v1/nodes/{node_id}` | `patch_node(node_id, &PatchNodeSpecRequest)` | `unschedulable?`, `node_prompt_override?`, `granted_permissions?`, `workspace_permissions?` | `Node` | 控制面动态修改节点调度状态、提示词覆盖或持久授权/撤销规则 |
+| `PATCH /api/v1/nodes/{node_id}` | `patch_node(node_id, &PatchNodeSpecRequest)` | `unschedulable?`, `taints?`, `node_prompt_override?`, `granted_permissions?`, `workspace_permissions?` | `Node` | 控制面动态修改节点调度状态、污点配置、提示词覆盖或持久授权/撤销规则 |
 | `DELETE /api/v1/nodes/{node_id}` | `delete_node(node_id)` | 无 | `{ ok, deleted_node }` | 仅允许删除处于 `not_ready` 且无绑定房间/活跃会话的节点（否则 `409 Conflict`） |
 | `POST /api/v1/nodes/{node_id}/extensions/call` | `node_extension_call(node_id, &NodeExtensionCallRequest)` | `{ extension, config, payload }` | `NodeExtensionCallResponse { ok, error?, output }` | 透明经隧道唤醒节点本地 `.wasm` 插件执行 `hook="node.call"` |
 | `GET /api/v1/models` | `list_models()` | 无 | `ClusterModelsResponse` | 聚合返回集群级 + 各节点本地可用模型目录 |
@@ -27,7 +27,7 @@
 | `POST /api/v1/sessions` | `create_session(&CreateSessionRequest)` | `{ session_id?, labels, spec, initial_message? }` | `CreateSessionResponse` | 创建 Session；若附带 `initial_message`，在同一事务中入队 `Pending` 并立即触发调度 |
 | `GET /api/v1/sessions` | `list_sessions()` | 无 | `Vec<Session>` | 列出全部会话 |
 | `GET /api/v1/sessions/{session_id}` | `get_session(session_id)` | 无 | `Session`（SDK 将 `404` 转为 `Ok(None)`） | 查询会话状态与 `effective_config` |
-| `PATCH /api/v1/sessions/{session_id}` | `patch_session(session_id, &PatchSessionSpecRequest)` | `desired_phase?`, `system_prompt?`, `model?`, `extensions?`, `permissions?`, `bound_node_id?`, `extra_tmp_dirs?` | `Session` | 声明式修改会话人设、模型、权限、绑定节点（如 Floating 漂移）或关闭会话 |
+| `PATCH /api/v1/sessions/{session_id}` | `patch_session(session_id, &PatchSessionSpecRequest)` | `desired_phase?`, `system_prompt?`, `model?`, `extensions?`, `permissions?`, `bound_node_id?`, `extra_tmp_dirs?`, `tolerations?` | `Session` | 声明式修改会话人设、模型、权限、容忍度、绑定节点（如 Floating 漂移）或关闭会话 |
 | `GET /api/v1/sessions/{session_id}/context` | `get_session_context` / `get_session_context_with_options(id, mode, include_batches)` | `?mode=full\|view&include_batches=bool` | `SessionContextResponse` | 读取 `effective_items` 与本地 `ItemBatch`；`mode=view` 时用占位符替换大体积图片/工具二进制载荷 |
 | `POST /api/v1/sessions/{session_id}/workspace-history` | `query_workspace_session_history(id, &SessionHistoryQueryRequest)` | `{ action, ... }` | `SessionHistoryQueryResponse` | 查询同一工作区内的其他 Session 历史（供透视与历史回溯） |
 | `GET /api/v1/sessions/{session_id}/activations` | `list_session_activations(id)` | 无 | `Vec<Activation>` | 列出该会话的历史与当前 `Activation` |

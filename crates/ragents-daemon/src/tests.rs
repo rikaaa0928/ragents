@@ -72,21 +72,25 @@ fn make_daemon_cfg(
         default_model: models.first().map(|s| s.to_string()),
         temp_root_dir: temp_root,
         extensions_dir: default_extensions_dir(),
+        strict_extensions_dir: false,
         allowed_workspace_dirs: {
             let mut dirs = default_allowed_workspace_dirs();
-            let env_tmp = ragents_protocol::normalize_and_resolve_workspace_path(&std::env::temp_dir());
+            let env_tmp =
+                ragents_protocol::normalize_and_resolve_workspace_path(&std::env::temp_dir());
             if !dirs.contains(&env_tmp) {
                 dirs.push(env_tmp);
             }
             dirs
         },
         labels: BTreeMap::new(),
+        taints: Vec::new(),
         auto_discover_models: false,
         use_cluster_models: true,
         models: model_map,
         extensions: vec![],
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
+        parallel: ParallelDaemonConfig::default(),
     }
 }
 
@@ -137,6 +141,7 @@ async fn test_multi_daemon_floating_failover_and_context_continuity() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello turn 1")),
         })
@@ -373,6 +378,7 @@ async fn test_daemon_model_interceptor_mutates_params_headers_and_vendor_fields(
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "test model interceptor",
@@ -457,7 +463,8 @@ async fn test_background_process_lifecycle_logs_stop_and_multi_block_realtime_qu
     let server_url = format!("http://{addr}");
     let client = RagentsClient::new(&server_url);
 
-    let base_tmp = std::path::PathBuf::from("/tmp").join(format!("ragents-bg-proc-{}", uuid::Uuid::now_v7()));
+    let base_tmp =
+        std::path::PathBuf::from("/tmp").join(format!("ragents-bg-proc-{}", uuid::Uuid::now_v7()));
     let ws_root = base_tmp.join("ws");
     std::fs::create_dir_all(&ws_root).unwrap();
 
@@ -710,6 +717,7 @@ async fn test_background_process_lifecycle_logs_stop_and_multi_block_realtime_qu
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: None,
         })
@@ -1029,7 +1037,10 @@ async fn test_three_session_context_compaction_and_multi_generation_chain() {
         }
     }
 
-    let tmp = tempfile::Builder::new().prefix("ragents-compact-").tempdir_in("/tmp").unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("ragents-compact-")
+        .tempdir_in("/tmp")
+        .unwrap();
     let ws_dir = tmp.path().join("ws");
     std::fs::create_dir_all(&ws_dir).unwrap();
     std::fs::write(
@@ -1093,6 +1104,7 @@ async fn test_three_session_context_compaction_and_multi_generation_chain() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Please inspect config.toml and write output_v1.txt with the initial payload.",
@@ -1394,6 +1406,7 @@ async fn test_daemon_auto_reconnect_and_session_close_process_cleanup() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Start session background sleep",
@@ -1622,6 +1635,7 @@ async fn test_daemon_auto_discover_models_from_v1_models_endpoint() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "hello discovered model",
@@ -1714,7 +1728,10 @@ async fn test_daemon_allowed_workspace_dirs_restriction_and_default_tmp() {
         tag: "ws_guard".to_string(),
         seen_inputs: seen,
     }));
-    daemon.start(daemon_cancel.clone()).await.expect("start daemon");
+    daemon
+        .start(daemon_cancel.clone())
+        .await
+        .expect("start daemon");
 
     let nodes = client.list_nodes().await.expect("list nodes");
     assert_eq!(nodes.len(), 1);
@@ -1726,9 +1743,10 @@ async fn test_daemon_allowed_workspace_dirs_restriction_and_default_tmp() {
         .status
         .allowed_workspace_dirs
         .contains(&"/a/b/d".to_string()));
-    let expected_tmp = ragents_protocol::normalize_and_resolve_workspace_path(std::path::Path::new("/tmp"))
-        .to_string_lossy()
-        .to_string();
+    let expected_tmp =
+        ragents_protocol::normalize_and_resolve_workspace_path(std::path::Path::new("/tmp"))
+            .to_string_lossy()
+            .to_string();
     assert!(nodes[0]
         .status
         .allowed_workspace_dirs
@@ -1752,6 +1770,7 @@ async fn test_daemon_allowed_workspace_dirs_restriction_and_default_tmp() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: None,
         })
@@ -1779,6 +1798,7 @@ async fn test_daemon_allowed_workspace_dirs_restriction_and_default_tmp() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: None,
         })
@@ -1858,7 +1878,7 @@ async fn test_four_segment_system_prompt_ssot_permissions_and_disabled_tools() {
     impl ModelBackend for InspectingBackend {
         async fn create_response(
             &self,
-            _endpoint: & ragents_core::ModelEndpointConfig,
+            _endpoint: &ragents_core::ModelEndpointConfig,
             request: openresponses_rust::CreateResponseBody,
         ) -> Result<openresponses_rust::ResponseResource, CoreError> {
             self.seen_instructions
@@ -1910,6 +1930,7 @@ async fn test_four_segment_system_prompt_ssot_permissions_and_disabled_tools() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest {
                 content: vec![openresponses_rust::MessageContent::InputText {
@@ -1997,11 +2018,7 @@ async fn test_four_segment_system_prompt_ssot_permissions_and_disabled_tools() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        sess_after
-            .status
-            .latest_prompt_parts
-            .unwrap()
-            .node_prompt,
+        sess_after.status.latest_prompt_parts.unwrap().node_prompt,
         "Node Environment Prompt v2 (Updated on Restart)"
     );
 
@@ -2132,10 +2149,9 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
     }
 
     let d_cancel = CancellationToken::new();
-    let daemon =
-        AgentDaemon::new(cfg).with_model_backend(Arc::new(ScriptedModelBackend {
-            step: std::sync::Mutex::new(0),
-        }));
+    let daemon = AgentDaemon::new(cfg).with_model_backend(Arc::new(ScriptedModelBackend {
+        step: std::sync::Mutex::new(0),
+    }));
     daemon.start(d_cancel.clone()).await.unwrap();
 
     let mut events_rx = client.watch_events(None, 0).await.unwrap();
@@ -2175,6 +2191,7 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Investigate OOM in train_model.py",
@@ -2202,6 +2219,7 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Secret task in other workspace",
@@ -2238,6 +2256,7 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
                 }],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Check what Alpha found",
@@ -2333,33 +2352,35 @@ async fn test_centralized_cluster_models_direct_invocation_and_local_override() 
         )
         .route(
             "/v1/responses",
-            post(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
-                let calls = cluster_calls_ref.clone();
-                async move {
-                    let auth = headers
-                        .get("authorization")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let extra = headers
-                        .get("x-cluster-provider")
-                        .and_then(|v| v.to_str().ok())
-                        .map(str::to_string);
-                    let model = body
-                        .get("model")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    calls.lock().unwrap().push((model.clone(), auth, extra));
-                    let resp = make_openresponses_resource(
-                        "resp_cluster_1",
-                        &model,
-                        vec![Item::assistant_message(format!("cluster handled {model}"))],
-                        None,
-                    );
-                    Json(resp)
-                }
-            }),
+            post(
+                move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let calls = cluster_calls_ref.clone();
+                    async move {
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_string();
+                        let extra = headers
+                            .get("x-cluster-provider")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let model = body
+                            .get("model")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        calls.lock().unwrap().push((model.clone(), auth, extra));
+                        let resp = make_openresponses_resource(
+                            "resp_cluster_1",
+                            &model,
+                            vec![Item::assistant_message(format!("cluster handled {model}"))],
+                            None,
+                        );
+                        Json(resp)
+                    }
+                },
+            ),
         );
     let cluster_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let cluster_addr = cluster_listener.local_addr().unwrap();
@@ -2371,29 +2392,33 @@ async fn test_centralized_cluster_models_direct_invocation_and_local_override() 
     let local_calls_ref = local_calls.clone();
     let local_router = Router::new().route(
         "/v1/responses",
-        post(move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
-            let calls = local_calls_ref.clone();
-            async move {
-                let auth = headers
-                    .get("authorization")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                let model = body
-                    .get("model")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                calls.lock().unwrap().push((model.clone(), auth, None));
-                let resp = make_openresponses_resource(
-                    "resp_local_1",
-                    &model,
-                    vec![Item::assistant_message(format!("local override handled {model}"))],
-                    None,
-                );
-                Json(resp)
-            }
-        }),
+        post(
+            move |headers: HeaderMap, Json(body): Json<serde_json::Value>| {
+                let calls = local_calls_ref.clone();
+                async move {
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    let model = body
+                        .get("model")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    calls.lock().unwrap().push((model.clone(), auth, None));
+                    let resp = make_openresponses_resource(
+                        "resp_local_1",
+                        &model,
+                        vec![Item::assistant_message(format!(
+                            "local override handled {model}"
+                        ))],
+                        None,
+                    );
+                    Json(resp)
+                }
+            },
+        ),
     );
     let local_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let local_addr = local_listener.local_addr().unwrap();
@@ -2403,7 +2428,10 @@ async fn test_centralized_cluster_models_direct_invocation_and_local_override() 
 
     // 3. Start api-server with centralized ClusterModelCatalog
     let mut extra_headers = BTreeMap::new();
-    extra_headers.insert("x-cluster-provider".to_string(), "rosetta-central".to_string());
+    extra_headers.insert(
+        "x-cluster-provider".to_string(),
+        "rosetta-central".to_string(),
+    );
     let apiserver_cfg = ApiserverConfig {
         auto_discover_models: true,
         default_model: Some("cluster-pro".to_string()),
@@ -2449,7 +2477,9 @@ async fn test_centralized_cluster_models_direct_invocation_and_local_override() 
     daemon_cfg.temp_root_dir = tmp.path().join("daemon_tmp");
     daemon_cfg.auto_discover_models = false;
     daemon_cfg.models = local_models;
-    daemon_cfg.allowed_workspace_dirs.push(tmp.path().to_path_buf());
+    daemon_cfg
+        .allowed_workspace_dirs
+        .push(tmp.path().to_path_buf());
 
     let daemon_cancel = CancellationToken::new();
     let daemon = AgentDaemon::new(daemon_cfg);
@@ -2474,6 +2504,7 @@ async fn test_centralized_cluster_models_direct_invocation_and_local_override() 
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "hello cluster default",
@@ -2507,6 +2538,7 @@ async fn test_centralized_cluster_models_direct_invocation_and_local_override() 
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "hello local override",
@@ -2563,7 +2595,9 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
         ) -> Result<ResponseResource, CoreError> {
             let mut guard = self.script.lock().unwrap();
             if guard.is_empty() {
-                return Err(CoreError::ResponseFailed("no more scripted responses".into()));
+                return Err(CoreError::ResponseFailed(
+                    "no more scripted responses".into(),
+                ));
             }
             Ok(guard.remove(0))
         }
@@ -2745,10 +2779,9 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
                 ],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
-            initial_message: Some(EnqueueSessionMessageRequest::from_text(
-                "run activation 1",
-            )),
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("run activation 1")),
         })
         .await
         .unwrap();
@@ -2872,7 +2905,10 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
             _ => {}
         }
     }
-    assert_eq!(act2_perm_prompts, 1, "AllowActivation must expire before act2");
+    assert_eq!(
+        act2_perm_prompts, 1,
+        "AllowActivation must expire before act2"
+    );
     assert_eq!(
         std::fs::read_to_string(&target_file).unwrap(),
         "second write via passive allow_once"
@@ -2923,7 +2959,10 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
             _ => {}
         }
     }
-    assert_eq!(act3_perm_prompts, 1, "passive AllowOnce must not persist into act3");
+    assert_eq!(
+        act3_perm_prompts, 1,
+        "passive AllowOnce must not persist into act3"
+    );
     assert_eq!(
         std::fs::read_to_string(&target_file).unwrap(),
         "third write via allow_session"
@@ -3043,7 +3082,9 @@ async fn test_concurrent_reads_same_external_dir_deduplicates_permission_ask() {
         ) -> Result<openresponses_rust::ResponseResource, CoreError> {
             let mut g = self.script.lock().unwrap();
             if g.is_empty() {
-                return Err(CoreError::ResponseFailed("no more scripted responses".into()));
+                return Err(CoreError::ResponseFailed(
+                    "no more scripted responses".into(),
+                ));
             }
             Ok(g.remove(0))
         }
@@ -3080,6 +3121,7 @@ async fn test_concurrent_reads_same_external_dir_deduplicates_permission_ask() {
                 }],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("read both files")),
         })
@@ -3270,14 +3312,12 @@ fn test_write_covers_read_policy_and_workspace_grant_sync_clears_revokes() {
         .workspace_permissions
         .insert(ws.to_string_lossy().into_owned(), ws_layer);
     daemon.sync_grants_from_node_spec(&node_spec);
-    assert!(
-        daemon
-            .workspace_grants
-            .lock()
-            .unwrap()
-            .get(&ws)
-            .is_some_and(|v| !v.is_empty())
-    );
+    assert!(daemon
+        .workspace_grants
+        .lock()
+        .unwrap()
+        .get(&ws)
+        .is_some_and(|v| !v.is_empty()));
     node_spec.workspace_permissions.clear();
     daemon.sync_grants_from_node_spec(&node_spec);
     assert!(daemon.workspace_grants.lock().unwrap().is_empty());
@@ -3360,7 +3400,9 @@ async fn test_allow_session_write_covers_subsequent_read_without_extra_prompt() 
         ) -> Result<ResponseResource, CoreError> {
             let mut g = self.script.lock().unwrap();
             if g.is_empty() {
-                return Err(CoreError::ResponseFailed("no more scripted responses".into()));
+                return Err(CoreError::ResponseFailed(
+                    "no more scripted responses".into(),
+                ));
             }
             Ok(g.remove(0))
         }
@@ -3395,6 +3437,7 @@ async fn test_allow_session_write_covers_subsequent_read_without_extra_prompt() 
                 }],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "write then read external file",
@@ -3457,15 +3500,13 @@ async fn test_allow_session_write_covers_subsequent_read_without_extra_prompt() 
         "FileWrite grant must NOT duplicate into session.spec.permissions.file_read: {:?}",
         sess_after.spec.permissions
     );
-    assert!(
-        sess_after
-            .spec
-            .permissions
-            .file_write
-            .as_ref()
-            .and_then(|r| r.allow.as_ref())
-            .is_some_and(|a| !a.is_empty())
-    );
+    assert!(sess_after
+        .spec
+        .permissions
+        .file_write
+        .as_ref()
+        .and_then(|r| r.allow.as_ref())
+        .is_some_and(|a| !a.is_empty()));
 
     let ctx = client.get_session_context(&sess_id).await.unwrap();
     let ctx_json = serde_json::to_string(&ctx.effective_items).unwrap();
@@ -3672,6 +3713,7 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
                     ..Default::default()
                 },
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: None,
         })
@@ -3733,7 +3775,11 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
         recorded[0].0
     );
     assert!(
-        recorded.last().unwrap().0.contains(&"write_file".to_string()),
+        recorded
+            .last()
+            .unwrap()
+            .0
+            .contains(&"write_file".to_string()),
         "Activation 2 (kept pending task) must NOT inherit Activation 1 disabled_tools: {:?}",
         recorded.last().unwrap().0
     );
@@ -3854,6 +3900,7 @@ async fn test_session_background_process_api_list_and_manual_stop_across_idle_ac
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("launch bg")),
         })
@@ -3970,7 +4017,9 @@ async fn permission_deny_with_optional_message_reaches_events_and_tools() {
             }
             let mut guard = self.script.lock().unwrap();
             if guard.is_empty() {
-                return Err(CoreError::ResponseFailed("no more scripted responses".into()));
+                return Err(CoreError::ResponseFailed(
+                    "no more scripted responses".into(),
+                ));
             }
             Ok(guard.remove(0))
         }
@@ -4090,6 +4139,7 @@ async fn permission_deny_with_optional_message_reaches_events_and_tools() {
                 ],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("test deny msg")),
         })
@@ -4209,7 +4259,9 @@ async fn test_recent_three_ancestor_session_tmp_dirs_e2e() {
             }
             let mut guard = self.script.lock().unwrap();
             if guard.is_empty() {
-                return Err(CoreError::ResponseFailed("no more scripted responses".into()));
+                return Err(CoreError::ResponseFailed(
+                    "no more scripted responses".into(),
+                ));
             }
             Ok(guard.remove(0))
         }
@@ -4277,6 +4329,7 @@ async fn test_recent_three_ancestor_session_tmp_dirs_e2e() {
         }],
         permissions: PermissionPolicyLayer::default(),
         extra_tmp_dirs: vec![],
+        tolerations: vec![],
     };
 
     for (idx, sid) in anc_ids.iter().enumerate() {
@@ -4371,7 +4424,12 @@ async fn test_recent_three_ancestor_session_tmp_dirs_e2e() {
     ]));
     let captured_outputs = Arc::new(Mutex::new(Vec::new()));
 
-    let mut cfg = make_daemon_cfg("node_anc_e2e", &server_url, vec!["gpt-4.1"], daemon_tmp_root);
+    let mut cfg = make_daemon_cfg(
+        "node_anc_e2e",
+        &server_url,
+        vec!["gpt-4.1"],
+        daemon_tmp_root,
+    );
     cfg.allowed_workspace_dirs = vec![ws_root.clone()];
 
     let daemon_cancel = CancellationToken::new();
@@ -4392,7 +4450,9 @@ async fn test_recent_three_ancestor_session_tmp_dirs_e2e() {
                 from_context_pos: ContextPos::new(0),
                 through_context_pos: ContextPos::new(0),
             }]),
-            initial_message: Some(EnqueueSessionMessageRequest::from_text("read historical tmps")),
+            initial_message: Some(EnqueueSessionMessageRequest::from_text(
+                "read historical tmps",
+            )),
         })
         .await
         .unwrap();
@@ -4428,15 +4488,494 @@ async fn test_recent_three_ancestor_session_tmp_dirs_e2e() {
         }
     }
 
-    assert_eq!(asked_paths, vec![file_s0], "only 4th oldest session tmp should trigger Ask");
+    assert_eq!(
+        asked_paths,
+        vec![file_s0],
+        "only 4th oldest session tmp should trigger Ask"
+    );
     let outs = captured_outputs.lock().unwrap().clone();
-    assert!(outs.iter().any(|(c, t)| c == "call_read_s3" && t.contains("from_sess_anc_hist_3_3")));
-    assert!(outs.iter().any(|(c, t)| c == "call_read_s2" && t.contains("from_sess_anc_hist_2_2")));
-    assert!(outs.iter().any(|(c, t)| c == "call_read_s1" && t.contains("from_sess_anc_hist_1_1")));
-    assert!(outs.iter().any(|(c, t)| c == "call_read_s0" && t.contains("[PERMISSION_DENIED]")));
+    assert!(outs
+        .iter()
+        .any(|(c, t)| c == "call_read_s3" && t.contains("from_sess_anc_hist_3_3")));
+    assert!(outs
+        .iter()
+        .any(|(c, t)| c == "call_read_s2" && t.contains("from_sess_anc_hist_2_2")));
+    assert!(outs
+        .iter()
+        .any(|(c, t)| c == "call_read_s1" && t.contains("from_sess_anc_hist_1_1")));
+    assert!(outs
+        .iter()
+        .any(|(c, t)| c == "call_read_s0" && t.contains("[PERMISSION_DENIED]")));
 
     daemon_cancel.cancel();
     server_cancel.cancel();
 }
 
+#[tokio::test]
+async fn test_deny_on_ask_prevents_interactive_wait() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_root = tmp.path().join("ws");
+    let outside_dir = tmp.path().join("outside");
+    let outside_file = outside_dir.join("secret.txt");
+    std::fs::create_dir_all(&ws_root).unwrap();
+    std::fs::create_dir_all(&outside_dir).unwrap();
+    std::fs::write(&outside_file, "should not be readable").unwrap();
 
+    let daemon_tmp_root = tmp.path().join("daemon_tmp");
+    let file_editor_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../extensions/file_editor/target/wasm32-wasip2/release/ragent_file_editor_extension.wasm");
+    if !file_editor_wasm.exists() {
+        return;
+    }
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let state = ApiServerState::new(store.clone(), 5_000);
+    let server_cancel = CancellationToken::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = serve_tcp(listener, state, server_cancel.clone())
+        .await
+        .unwrap();
+    let server_url = format!("http://{addr}");
+    let client = RagentsClient::new(server_url.clone());
+
+    struct DenyOnAskBackend {
+        step: Arc<Mutex<usize>>,
+        outside_file: std::path::PathBuf,
+        captured: Arc<Mutex<Vec<String>>>,
+    }
+
+    #[async_trait]
+    impl ModelBackend for DenyOnAskBackend {
+        async fn create_response(
+            &self,
+            _endpoint: &ModelEndpointConfig,
+            request: CreateResponseBody,
+        ) -> Result<ResponseResource, CoreError> {
+            let mut guard = self.step.lock().unwrap();
+            let cur = *guard;
+            *guard += 1;
+            if cur == 0 {
+                Ok(make_openresponses_resource(
+                    "resp_doa_1",
+                    "gpt-4.1",
+                    vec![Item::FunctionCall {
+                        id: Some("fc_doa".into()),
+                        call_id: "call_doa".into(),
+                        name: "read_file".into(),
+                        arguments: serde_json::json!({
+                            "path": self.outside_file.to_string_lossy()
+                        })
+                        .to_string(),
+                        status: None,
+                    }],
+                    None,
+                ))
+            } else {
+                if let Some(openresponses_rust::Input::Items(items)) = &request.input {
+                    for it in items {
+                        if let Item::FunctionCallOutput {
+                            output: openresponses_rust::FunctionOutput::Text(t),
+                            ..
+                        } = it
+                        {
+                            self.captured.lock().unwrap().push(t.clone());
+                        }
+                    }
+                }
+                Ok(make_openresponses_resource(
+                    "resp_doa_2",
+                    "gpt-4.1",
+                    vec![Item::assistant_message("handled deny_on_ask")],
+                    None,
+                ))
+            }
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut cfg = make_daemon_cfg("node_doa", &server_url, vec!["gpt-4.1"], daemon_tmp_root);
+    cfg.allowed_workspace_dirs = vec![ws_root.clone()];
+
+    let daemon_cancel = CancellationToken::new();
+    let daemon = AgentDaemon::new(cfg).with_model_backend(Arc::new(DenyOnAskBackend {
+        step: Arc::new(Mutex::new(0)),
+        outside_file,
+        captured: captured.clone(),
+    }));
+    daemon.start(daemon_cancel.clone()).await.unwrap();
+
+    let mut watch = client.watch_events(None, 0).await.unwrap();
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_doa")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Pinned {
+                    node_id: NodeId::new("node_doa"),
+                    workspace_path: ws_root,
+                },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: None,
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![ExtensionSpec {
+                    name: "file_editor".into(),
+                    path: file_editor_wasm.to_string_lossy().into(),
+                    enabled: true,
+                    config: serde_json::json!({}),
+                    allowed_dirs: vec![],
+                    filter_env: vec![],
+                }],
+                permissions: PermissionPolicyLayer {
+                    deny_on_ask: Some(true),
+                    ..Default::default()
+                },
+                extra_tmp_dirs: vec![],
+                tolerations: vec![],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest::from_text(
+                "try reading outside",
+            )),
+        })
+        .await
+        .unwrap();
+    let sess_id = SessionId::new(created.session.metadata.id);
+
+    let mut permission_requested_count = 0usize;
+    while let Some(Ok(env)) = watch.next().await {
+        if env.session_id != sess_id {
+            continue;
+        }
+        match env.event {
+            SessionEvent::PermissionRequested { .. } => permission_requested_count += 1,
+            SessionEvent::ActivationCompleted { .. } => break,
+            SessionEvent::ActivationFailed { error, .. } => panic!("unexpected failure: {error}"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(permission_requested_count, 0);
+    let tool_outs = captured.lock().unwrap().clone();
+    assert!(
+        tool_outs
+            .iter()
+            .any(|t| t.contains("deny_on_ask=true") || t.contains("[PERMISSION_DENIED]")),
+        "expected non-interactive denial, got {tool_outs:?}"
+    );
+
+    daemon_cancel.cancel();
+    server_cancel.cancel();
+}
+
+#[test]
+fn test_strict_extensions_dir_isolates_wasm_resolution() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ext_dir = tmp.path().join("profile_wasm");
+    let other_dir = tmp.path().join("other_wasm");
+    std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+    let other_wasm = other_dir.join("ragent_other_extension.wasm");
+    std::fs::write(&other_wasm, b"fake").unwrap();
+
+    let mut cfg = make_daemon_cfg(
+        "node_strict_ext",
+        "http://127.0.0.1:8080",
+        vec!["gpt-4.1"],
+        tmp.path().join("tmp"),
+    );
+    cfg.extensions_dir = ext_dir.clone();
+    cfg.strict_extensions_dir = true;
+
+    // Session passing an arbitrary absolute path outside `extensions_dir` must be forced back
+    // inside `extensions_dir` and disabled when missing!
+    let sess = Session {
+        metadata: ObjectMeta::new("sess_strict", ResourceVersion::new(1)),
+        spec: SessionSpec {
+            scheduling: SchedulingMode::Floating {
+                node_selector: BTreeMap::new(),
+            },
+            sources: vec![],
+            producer: None,
+            desired_phase: DesiredSessionPhase::Open,
+            system_prompt: None,
+            model: Some(ModelRequestSpec::new("gpt-4.1")),
+            extensions: vec![ExtensionSpec {
+                name: "other".into(),
+                path: other_wasm.to_string_lossy().into_owned(),
+                enabled: true,
+                config: serde_json::json!({}),
+                allowed_dirs: vec![],
+                filter_env: vec![],
+            }],
+            permissions: PermissionPolicyLayer::default(),
+            extra_tmp_dirs: vec![],
+            tolerations: vec![],
+        },
+        status: SessionStatus::initial(None, 0),
+    };
+    let act = Activation {
+        metadata: ObjectMeta::new("act_strict", ResourceVersion::new(1)),
+        spec: ActivationSpec {
+            session_id: SessionId::new("sess_strict"),
+            submission_kind: SubmissionKind::Normal,
+            input: vec![],
+            model_override: None,
+            tool_policy: QueueToolPolicy::default(),
+            desired_phase: DesiredActivationPhase::Running,
+            interaction_responses: BTreeMap::new(),
+        },
+        status: ActivationStatus::initial_queued(),
+    };
+    let (rev, _, _) = cfg.merge_for_activation(&sess, &act).unwrap();
+    assert_eq!(rev.extensions.len(), 1);
+    assert_eq!(
+        rev.extensions[0].path,
+        ext_dir
+            .join("ragent_other_extension.wasm")
+            .to_string_lossy()
+    );
+}
+
+#[tokio::test]
+async fn test_parallel_supervisor_security_ceiling_and_lifecycle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let trusted_root = tmp.path().join("parallel_root");
+    let untrusted_dir = tmp.path().join("untrusted");
+    let prof_ok = trusted_root.join("exp-1");
+    let prof_bad_node = trusted_root.join("bad-node");
+    let prof_bad_taint = trusted_root.join("bad-taint");
+    let prof_bad_ws = trusted_root.join("bad-ws");
+    std::fs::create_dir_all(&prof_ok).unwrap();
+    std::fs::create_dir_all(&prof_bad_node).unwrap();
+    std::fs::create_dir_all(&prof_bad_taint).unwrap();
+    std::fs::create_dir_all(&prof_bad_ws).unwrap();
+    std::fs::create_dir_all(&untrusted_dir).unwrap();
+
+    // Short socket path inside /tmp to avoid macOS 104-byte sun_path limit
+    let sock_path = std::path::PathBuf::from(format!(
+        "/tmp/ragents-test-sup-{}.sock",
+        uuid::Uuid::now_v7()
+    ));
+
+    let mut main_cfg = make_daemon_cfg(
+        "main-node-01",
+        "https://apiserver.example.test",
+        vec!["gpt-4.1"],
+        tmp.path().join("main_tmp"),
+    );
+    main_cfg.auth_token = Some("main-secret-token".to_string());
+    main_cfg.parallel = ParallelDaemonConfig {
+        enabled: true,
+        trusted_roots: vec![trusted_root.clone()],
+        max_daemons: 2,
+        control_socket: Some(sock_path.clone()),
+        security: ParallelSecurityCeiling {
+            require_distinct_node_id: true,
+            require_taint: true,
+            enforce_strict_extensions_dir: true,
+            protect_main_config_dir: true,
+            max_concurrent_runners_limit: Some(2),
+            allowed_workspace_roots: vec![trusted_root.clone()],
+            enforced_file_read_deny: vec!["/etc/shadow".to_string()],
+            enforced_file_write_deny: vec![],
+            enforced_command_work_dir_deny: vec![],
+            enforced_http_hosts_deny: vec!["metadata.google.internal".to_string()],
+            enforce_deny_on_ask: Some(true),
+        },
+        inherit_env: vec![],
+        env: BTreeMap::from([("CUSTOM_PARALLEL_TAG".to_string(), "v1".to_string())]),
+        isolate_home: true,
+        preserve_toolchain_env: true,
+        inherit_apiserver_auth: true,
+        autostart_profiles: vec![],
+    };
+
+    // Valid profile
+    std::fs::write(
+        prof_ok.join("daemon.toml"),
+        r#"
+node_id = "exp-node-1"
+max_concurrent_runners = 10
+allowed_workspace_dirs = ["workspaces"]
+
+[[taints]]
+key = "ragents.io/parallel"
+value = "exp-1"
+effect = "no_schedule"
+"#,
+    )
+    .unwrap();
+
+    // Invalid profiles (same node_id, missing taint, workspace outside allowed_workspace_roots, untrusted root)
+    std::fs::write(
+        prof_bad_node.join("daemon.toml"),
+        "node_id = \"main-node-01\"\n[[taints]]\nkey = \"k\"\neffect = \"no_schedule\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        prof_bad_taint.join("daemon.toml"),
+        "node_id = \"exp-bad-taint\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        prof_bad_ws.join("daemon.toml"),
+        "node_id = \"exp-bad-ws\"\nallowed_workspace_dirs = [\"/var/data/outside\"]\n[[taints]]\nkey = \"k\"\neffect = \"no_schedule\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        untrusted_dir.join("daemon.toml"),
+        "node_id = \"exp-untrusted\"\n[[taints]]\nkey = \"k\"\neffect = \"no_schedule\"\n",
+    )
+    .unwrap();
+
+    let prepared = crate::supervisor::prepare_effective_profile_config(
+        &main_cfg,
+        "exp-1",
+        &std::fs::canonicalize(&prof_ok).unwrap(),
+        &[],
+    )
+    .unwrap();
+    assert_eq!(prepared.effective_config.max_concurrent_runners, 2);
+    assert!(prepared.effective_config.strict_extensions_dir);
+    assert_eq!(
+        prepared.effective_config.server_url,
+        "https://apiserver.example.test"
+    );
+    assert_eq!(
+        prepared.effective_config.auth_token.as_deref(),
+        Some("main-secret-token")
+    );
+    assert_eq!(
+        prepared.effective_config.default_permissions.deny_on_ask,
+        Some(true)
+    );
+    assert!(prepared
+        .effective_config
+        .default_permissions
+        .file_read
+        .as_ref()
+        .and_then(|r| r.deny.as_ref())
+        .is_some_and(|d| d.iter().any(|x| x == "/etc/shadow")));
+    assert_eq!(
+        prepared.env_map.get("HOME").map(String::as_str),
+        Some(
+            std::fs::canonicalize(&prof_ok)
+                .unwrap()
+                .join("home")
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    assert_eq!(
+        prepared
+            .env_map
+            .get("CUSTOM_PARALLEL_TAG")
+            .map(String::as_str),
+        Some("v1")
+    );
+    assert!(!prepared.env_map.contains_key("RAGENTS_AUTH_TOKEN"));
+
+    // Verify untrusted & security-violating profiles are rejected
+    assert!(crate::supervisor::resolve_trusted_profile_dir(
+        &main_cfg,
+        &untrusted_dir.to_string_lossy()
+    )
+    .is_err());
+    assert!(crate::supervisor::prepare_effective_profile_config(
+        &main_cfg,
+        "bad-node",
+        &std::fs::canonicalize(&prof_bad_node).unwrap(),
+        &[]
+    )
+    .is_err());
+    assert!(crate::supervisor::prepare_effective_profile_config(
+        &main_cfg,
+        "bad-taint",
+        &std::fs::canonicalize(&prof_bad_taint).unwrap(),
+        &[]
+    )
+    .is_err());
+    assert!(crate::supervisor::prepare_effective_profile_config(
+        &main_cfg,
+        "bad-ws",
+        &std::fs::canonicalize(&prof_bad_ws).unwrap(),
+        &[]
+    )
+    .is_err());
+
+    // Live UDS supervisor start + list + stop with a tiny mock script
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mock_bin = tmp.path().join("mock-ragents");
+        let dump_file = tmp.path().join("child_env.txt");
+        std::fs::write(
+            &mock_bin,
+            format!(
+                "#!/bin/sh\nenv > \"{}\"\necho \"args=$*\"\ntrap 'exit 0' TERM INT\nwhile true; do sleep 1; done\n",
+                dump_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sup_cancel = CancellationToken::new();
+        let _sup = crate::supervisor::ParallelSupervisor::start_with_binary(
+            main_cfg,
+            mock_bin,
+            sup_cancel.clone(),
+        )
+        .await
+        .unwrap();
+
+        let start_resp = crate::supervisor::send_supervisor_request(
+            &sock_path,
+            &crate::supervisor::SupervisorRequest::Start {
+                profile: "exp-1".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(start_resp.ok, "start failed: {:?}", start_resp.error);
+        assert_eq!(
+            start_resp.profiles[0].state,
+            crate::supervisor::ParallelRunState::Running
+        );
+
+        let mut dumped = None;
+        for _ in 0..60 {
+            if let Ok(text) = std::fs::read_to_string(&dump_file) {
+                if !text.is_empty() {
+                    dumped = Some(text);
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let log_contents = std::fs::read_to_string(&prepared.log_path).unwrap_or_default();
+        let dumped =
+            dumped.unwrap_or_else(|| panic!("dump_file missing; daemon.log:\n{log_contents}"));
+        assert!(dumped.contains("RAGENTS_DAEMON_MANAGED_PROFILE=exp-1"));
+        assert!(dumped.contains("CUSTOM_PARALLEL_TAG=v1"));
+        assert!(!dumped.contains("RAGENTS_AUTH_TOKEN="));
+
+        let stop_resp = crate::supervisor::send_supervisor_request(
+            &sock_path,
+            &crate::supervisor::SupervisorRequest::Stop {
+                profile: "exp-1".to_string(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(stop_resp.ok, "stop failed: {:?}", stop_resp.error);
+        assert_eq!(
+            stop_resp.profiles[0].state,
+            crate::supervisor::ParallelRunState::Exited
+        );
+        assert!(!prepared.effective_config_path.exists());
+
+        sup_cancel.cancel();
+        let _ = std::fs::remove_file(&sock_path);
+    }
+}

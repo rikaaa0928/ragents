@@ -11,6 +11,8 @@ pub enum DaemonConfigError {
     Io(#[from] std::io::Error),
     #[error("toml parse error: {0}")]
     Toml(#[from] toml::de::Error),
+    #[error("validation error: {0}")]
+    Validation(#[from] ProtocolValidationError),
     #[error("no models configured on daemon node '{0}'")]
     NoModelsConfigured(String),
     #[error(
@@ -80,6 +82,124 @@ pub enum ExecutorMode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParallelSecurityCeiling {
+    #[serde(default = "default_true_flag")]
+    pub require_distinct_node_id: bool,
+    #[serde(default = "default_true_flag")]
+    pub require_taint: bool,
+    #[serde(default = "default_true_flag")]
+    pub enforce_strict_extensions_dir: bool,
+    #[serde(default = "default_true_flag")]
+    pub protect_main_config_dir: bool,
+    #[serde(default)]
+    pub max_concurrent_runners_limit: Option<u32>,
+    #[serde(default)]
+    pub allowed_workspace_roots: Vec<PathBuf>,
+    #[serde(default)]
+    pub enforced_file_read_deny: Vec<String>,
+    #[serde(default)]
+    pub enforced_file_write_deny: Vec<String>,
+    #[serde(default)]
+    pub enforced_command_work_dir_deny: Vec<String>,
+    #[serde(default)]
+    pub enforced_http_hosts_deny: Vec<String>,
+    #[serde(default)]
+    pub enforce_deny_on_ask: Option<bool>,
+}
+
+impl Default for ParallelSecurityCeiling {
+    fn default() -> Self {
+        Self {
+            require_distinct_node_id: true,
+            require_taint: true,
+            enforce_strict_extensions_dir: true,
+            protect_main_config_dir: true,
+            max_concurrent_runners_limit: None,
+            allowed_workspace_roots: Vec::new(),
+            enforced_file_read_deny: Vec::new(),
+            enforced_file_write_deny: Vec::new(),
+            enforced_command_work_dir_deny: Vec::new(),
+            enforced_http_hosts_deny: Vec::new(),
+            enforce_deny_on_ask: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ParallelDaemonConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub trusted_roots: Vec<PathBuf>,
+    #[serde(default = "default_parallel_max_daemons")]
+    pub max_daemons: usize,
+    #[serde(default)]
+    pub control_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub security: ParallelSecurityCeiling,
+    #[serde(default)]
+    pub inherit_env: Vec<String>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default = "default_true_flag")]
+    pub isolate_home: bool,
+    #[serde(default = "default_true_flag")]
+    pub preserve_toolchain_env: bool,
+    #[serde(default = "default_true_flag")]
+    pub inherit_apiserver_auth: bool,
+    #[serde(default)]
+    pub autostart_profiles: Vec<String>,
+}
+
+impl Default for ParallelDaemonConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            trusted_roots: Vec::new(),
+            max_daemons: default_parallel_max_daemons(),
+            control_socket: None,
+            security: ParallelSecurityCeiling::default(),
+            inherit_env: Vec::new(),
+            env: BTreeMap::new(),
+            isolate_home: true,
+            preserve_toolchain_env: true,
+            inherit_apiserver_auth: true,
+            autostart_profiles: Vec::new(),
+        }
+    }
+}
+
+impl ParallelDaemonConfig {
+    pub fn effective_trusted_roots(&self) -> Vec<PathBuf> {
+        if self.trusted_roots.is_empty() {
+            vec![default_parallel_root()]
+        } else {
+            self.trusted_roots.iter().map(|p| expand_tilde(p)).collect()
+        }
+    }
+
+    pub fn effective_control_socket(&self) -> PathBuf {
+        if let Some(ref sock) = self.control_socket {
+            return expand_tilde(sock);
+        }
+        let candidate = default_config_dir().join("parallel-supervisor.sock");
+        if candidate.to_string_lossy().len() <= 100 {
+            candidate
+        } else {
+            std::env::temp_dir().join("ragents-parallel-supervisor.sock")
+        }
+    }
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_parallel_max_daemons() -> usize {
+    8
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonConfig {
     pub node_id: NodeId,
     #[serde(default = "default_server_url")]
@@ -102,12 +222,19 @@ pub struct DaemonConfig {
     /// Used to resolve `ExtensionSpec` entries that specify only `name` or a relative filename.
     #[serde(default = "default_extensions_dir")]
     pub extensions_dir: PathBuf,
+    /// When `true`, resolve extensions strictly from `extensions_dir` (and node-configured `extensions`),
+    /// disabling implicit fallbacks to `/etc/ragents/wasm` or `~/.config/ragents/wasm`.
+    #[serde(default)]
+    pub strict_extensions_dir: bool,
     /// Allowed parent directories for Pinned session `workspace_path` (e.g. `["/a/b/c", "/a/b/d"]`).
     /// `/tmp` (and system temp dir) is always included by default.
     #[serde(default = "default_allowed_workspace_dirs")]
     pub allowed_workspace_dirs: Vec<PathBuf>,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Kubernetes-style taints reported by this node (`base_taints` on `NodeSpec`).
+    #[serde(default)]
+    pub taints: Vec<Taint>,
     /// Automatically query local provider `/v1/models` endpoint(s) to discover node-local models,
     /// using explicitly configured `models` entries as supplements/overrides (default: `true`).
     #[serde(default = "default_auto_discover_models")]
@@ -123,6 +250,9 @@ pub struct DaemonConfig {
     pub interceptors: Vec<DaemonInterceptorSpec>,
     #[serde(default)]
     pub default_permissions: PermissionPolicyLayer,
+    /// Supervisor configuration for managing isolated `process`-mode parallel daemon profiles.
+    #[serde(default)]
+    pub parallel: ParallelDaemonConfig,
 }
 
 fn default_server_url() -> String {
@@ -141,28 +271,107 @@ fn default_temp_root() -> PathBuf {
     std::env::temp_dir().join("ragents")
 }
 
+pub fn host_home_dir() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(dirs::home_dir)
+}
+
+pub fn expand_tilde_str(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        return host_home_dir()
+            .map(|h| h.to_string_lossy().into_owned())
+            .unwrap_or_else(|| trimmed.to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix("~/") {
+        if let Some(home) = host_home_dir() {
+            return home.join(rest).to_string_lossy().into_owned();
+        }
+    }
+    trimmed.to_string()
+}
+
+pub fn expand_tilde(path: &Path) -> PathBuf {
+    PathBuf::from(expand_tilde_str(&path.to_string_lossy()))
+}
+
+pub fn default_config_dir() -> PathBuf {
+    if let Ok(env_dir) = std::env::var("RAGENTS_CONFIG_DIR") {
+        let trimmed = env_dir.trim();
+        if !trimmed.is_empty() {
+            return expand_tilde(Path::new(trimmed));
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Path::new(trimmed).join("ragents");
+        }
+    }
+    if let Some(home) = host_home_dir() {
+        return home.join(".config/ragents");
+    }
+    PathBuf::from("/etc/ragents")
+}
+
+pub fn default_parallel_root() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Path::new(trimmed).join("ragents-daemon");
+        }
+    }
+    if let Some(home) = host_home_dir() {
+        return home.join(".config/ragents-daemon");
+    }
+    PathBuf::from("/etc/ragents-daemon")
+}
+
+pub fn resolve_default_daemon_config_path() -> Option<PathBuf> {
+    if let Ok(env_cfg) = std::env::var("RAGENTS_DAEMON_CONFIG") {
+        let trimmed = env_cfg.trim();
+        if !trimmed.is_empty() {
+            return Some(expand_tilde(Path::new(trimmed)));
+        }
+    }
+    let user_cfg = default_config_dir().join("daemon.toml");
+    if user_cfg.is_file() {
+        return Some(user_cfg);
+    }
+    let etc_cfg = PathBuf::from("/etc/ragents/daemon.toml");
+    if etc_cfg.is_file() {
+        return Some(etc_cfg);
+    }
+    None
+}
+
 pub fn default_extensions_dir() -> PathBuf {
     if let Ok(env_dir) = std::env::var("RAGENTS_EXTENSIONS_DIR") {
         let trimmed = env_dir.trim();
         if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
+            return expand_tilde(Path::new(trimmed));
         }
     }
     let etc_dir = PathBuf::from("/etc/ragents/wasm");
     if etc_dir.exists() {
         return etc_dir;
     }
-    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        let user_dir = Path::new(&home).join(".config/ragents/wasm");
-        if user_dir.exists() {
-            return user_dir;
-        }
+    let user_dir = default_config_dir().join("wasm");
+    if user_dir.exists() {
+        return user_dir;
     }
     etc_dir
 }
 
 pub fn default_allowed_workspace_dirs() -> Vec<PathBuf> {
-    vec![ragents_protocol::normalize_and_resolve_workspace_path(Path::new("/tmp"))]
+    vec![ragents_protocol::normalize_and_resolve_workspace_path(
+        Path::new("/tmp"),
+    )]
 }
 
 pub fn parse_workspace_dirs_csv(raw: &str) -> Vec<PathBuf> {
@@ -205,74 +414,141 @@ fn default_use_cluster_models() -> bool {
 
 impl DaemonConfig {
     pub fn load_from_file(path: impl AsRef<Path>) -> Result<Self, DaemonConfigError> {
-        let content = std::fs::read_to_string(path)?;
-        let mut cfg: Self = toml::from_str(&content)?;
-        if let Ok(raw_cluster) = std::env::var("RAGENTS_USE_CLUSTER_MODELS") {
-            match raw_cluster.trim().to_ascii_lowercase().as_str() {
-                "false" | "0" | "no" | "off" => cfg.use_cluster_models = false,
-                "true" | "1" | "yes" | "on" => cfg.use_cluster_models = true,
-                _ => {}
-            }
-        }
-        if let Ok(env_base_url) = std::env::var("RAGENTS_BASE_URL") {
-            if !env_base_url.trim().is_empty() {
-                for m in cfg.models.values_mut() {
-                    if m.base_url.trim().is_empty() || m.base_url == "${RAGENTS_BASE_URL}" {
-                        m.base_url = env_base_url.clone();
-                    }
+        Self::load_from_file_with_options(path, true)
+    }
+
+    pub fn load_from_file_raw(path: impl AsRef<Path>) -> Result<Self, DaemonConfigError> {
+        Self::load_from_file_with_options(path, false)
+    }
+
+    fn load_from_file_with_options(
+        path: impl AsRef<Path>,
+        apply_env_overrides: bool,
+    ) -> Result<Self, DaemonConfigError> {
+        let path_ref = path.as_ref();
+        let config_dir_base = path_ref
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| {
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    std::env::current_dir()
+                        .unwrap_or_else(|_| PathBuf::from("/"))
+                        .join(p)
                 }
-                if !cfg.use_cluster_models {
-                    if let Ok(env_model) = std::env::var("RAGENTS_MODEL") {
-                        let trimmed = env_model.trim();
-                        if !trimmed.is_empty() {
-                            cfg.models
-                                .entry(trimmed.to_string())
-                                .or_insert_with(|| LocalModelConfig {
+            });
+        let content = std::fs::read_to_string(path_ref)?;
+        let raw_toml: toml::Value = toml::from_str(&content)?;
+        let has_explicit_ext_dir = raw_toml.get("extensions_dir").is_some();
+        let mut cfg: Self = toml::from_str(&content)?;
+        for t in &cfg.taints {
+            t.validate()?;
+        }
+
+        if apply_env_overrides {
+            if let Ok(raw_cluster) = std::env::var("RAGENTS_USE_CLUSTER_MODELS") {
+                match raw_cluster.trim().to_ascii_lowercase().as_str() {
+                    "false" | "0" | "no" | "off" => cfg.use_cluster_models = false,
+                    "true" | "1" | "yes" | "on" => cfg.use_cluster_models = true,
+                    _ => {}
+                }
+            }
+            if let Ok(env_base_url) = std::env::var("RAGENTS_BASE_URL") {
+                if !env_base_url.trim().is_empty() {
+                    for m in cfg.models.values_mut() {
+                        if m.base_url.trim().is_empty() || m.base_url == "${RAGENTS_BASE_URL}" {
+                            m.base_url = env_base_url.clone();
+                        }
+                    }
+                    if !cfg.use_cluster_models {
+                        if let Ok(env_model) = std::env::var("RAGENTS_MODEL") {
+                            let trimmed = env_model.trim();
+                            if !trimmed.is_empty() {
+                                cfg.models.entry(trimmed.to_string()).or_insert_with(|| {
+                                    LocalModelConfig {
+                                        base_url: env_base_url.clone(),
+                                        api_key: None,
+                                        api_key_env: Some("RAGENTS_API_KEY".to_string()),
+                                        extra_headers: BTreeMap::new(),
+                                        default_temperature: None,
+                                        default_max_output_tokens: None,
+                                    }
+                                });
+                                if cfg.default_model.is_none() {
+                                    cfg.default_model = Some(trimmed.to_string());
+                                }
+                            }
+                        } else if cfg.models.is_empty() {
+                            cfg.models.insert(
+                                "gpt-4.1".to_string(),
+                                LocalModelConfig {
                                     base_url: env_base_url.clone(),
                                     api_key: None,
                                     api_key_env: Some("RAGENTS_API_KEY".to_string()),
                                     extra_headers: BTreeMap::new(),
                                     default_temperature: None,
                                     default_max_output_tokens: None,
-                                });
-                            if cfg.default_model.is_none() {
-                                cfg.default_model = Some(trimmed.to_string());
-                            }
+                                },
+                            );
                         }
-                    } else if cfg.models.is_empty() {
-                        cfg.models.insert(
-                            "gpt-4.1".to_string(),
-                            LocalModelConfig {
-                                base_url: env_base_url.clone(),
-                                api_key: None,
-                                api_key_env: Some("RAGENTS_API_KEY".to_string()),
-                                extra_headers: BTreeMap::new(),
-                                default_temperature: None,
-                                default_max_output_tokens: None,
-                            },
-                        );
+                    }
+                }
+            }
+            if let Ok(raw_flag) = std::env::var("RAGENTS_AUTO_DISCOVER_MODELS") {
+                match raw_flag.trim().to_ascii_lowercase().as_str() {
+                    "false" | "0" | "no" | "off" => cfg.auto_discover_models = false,
+                    "true" | "1" | "yes" | "on" => cfg.auto_discover_models = true,
+                    _ => {}
+                }
+            }
+            if let Ok(raw_dirs) = std::env::var("RAGENTS_ALLOWED_WORKSPACE_DIRS") {
+                if !raw_dirs.trim().is_empty() {
+                    cfg.allowed_workspace_dirs = parse_workspace_dirs_csv(&raw_dirs);
+                }
+            }
+            if !has_explicit_ext_dir {
+                if let Ok(ext_dir) = std::env::var("RAGENTS_EXTENSIONS_DIR") {
+                    let trimmed = ext_dir.trim();
+                    if !trimmed.is_empty() {
+                        cfg.extensions_dir = PathBuf::from(trimmed);
                     }
                 }
             }
         }
-        if let Ok(raw_flag) = std::env::var("RAGENTS_AUTO_DISCOVER_MODELS") {
-            match raw_flag.trim().to_ascii_lowercase().as_str() {
-                "false" | "0" | "no" | "off" => cfg.auto_discover_models = false,
-                "true" | "1" | "yes" | "on" => cfg.auto_discover_models = true,
-                _ => {}
+
+        let resolve_against_cfg_dir = |p: PathBuf| -> PathBuf {
+            let expanded = expand_tilde(&p);
+            if expanded.is_absolute() {
+                expanded
+            } else if let Some(ref base) = config_dir_base {
+                base.join(expanded)
+            } else {
+                expanded
             }
-        }
-        if let Ok(raw_dirs) = std::env::var("RAGENTS_ALLOWED_WORKSPACE_DIRS") {
-            if !raw_dirs.trim().is_empty() {
-                cfg.allowed_workspace_dirs = parse_workspace_dirs_csv(&raw_dirs);
-            }
-        }
-        if let Ok(ext_dir) = std::env::var("RAGENTS_EXTENSIONS_DIR") {
-            let trimmed = ext_dir.trim();
-            if !trimmed.is_empty() {
-                cfg.extensions_dir = PathBuf::from(trimmed);
-            }
-        }
+        };
+
+        cfg.temp_root_dir = resolve_against_cfg_dir(cfg.temp_root_dir);
+        cfg.extensions_dir = resolve_against_cfg_dir(cfg.extensions_dir);
+        cfg.allowed_workspace_dirs = cfg
+            .allowed_workspace_dirs
+            .into_iter()
+            .map(resolve_against_cfg_dir)
+            .collect();
+        cfg.parallel.trusted_roots = cfg
+            .parallel
+            .trusted_roots
+            .into_iter()
+            .map(resolve_against_cfg_dir)
+            .collect();
+        cfg.parallel.control_socket = cfg.parallel.control_socket.map(resolve_against_cfg_dir);
+        cfg.parallel.security.allowed_workspace_roots = cfg
+            .parallel
+            .security
+            .allowed_workspace_roots
+            .into_iter()
+            .map(resolve_against_cfg_dir)
+            .collect();
         ensure_default_tmp_in_allowed_dirs(&mut cfg.allowed_workspace_dirs);
         Ok(cfg)
     }
@@ -295,14 +571,17 @@ impl DaemonConfig {
             default_model: None,
             temp_root_dir: default_temp_root(),
             extensions_dir: default_extensions_dir(),
+            strict_extensions_dir: false,
             allowed_workspace_dirs,
             labels: BTreeMap::new(),
+            taints: Vec::new(),
             auto_discover_models: default_auto_discover_models(),
             use_cluster_models: true,
             models: BTreeMap::new(),
             extensions: Vec::new(),
             interceptors: Vec::new(),
             default_permissions: PermissionPolicyLayer::default(),
+            parallel: ParallelDaemonConfig::default(),
         }
     }
 
@@ -343,14 +622,17 @@ impl DaemonConfig {
             default_model: Some(model_name),
             temp_root_dir: default_temp_root(),
             extensions_dir: default_extensions_dir(),
+            strict_extensions_dir: false,
             allowed_workspace_dirs,
             labels: BTreeMap::new(),
+            taints: Vec::new(),
             auto_discover_models: default_auto_discover_models(),
             use_cluster_models: true,
             models,
             extensions: Vec::new(),
             interceptors: Vec::new(),
             default_permissions: PermissionPolicyLayer::default(),
+            parallel: ParallelDaemonConfig::default(),
         }
     }
 
@@ -407,7 +689,9 @@ impl DaemonConfig {
         let mut providers: BTreeMap<String, LocalModelConfig> = BTreeMap::new();
         for cfg in self.models.values() {
             let trimmed = cfg.base_url.trim().trim_end_matches('/').to_string();
-            if trimmed.is_empty() || trimmed == "${RAGENTS_BASE_URL}" || trimmed.contains(".internal")
+            if trimmed.is_empty()
+                || trimmed == "${RAGENTS_BASE_URL}"
+                || trimmed.contains(".internal")
             {
                 continue;
             }
@@ -510,30 +794,36 @@ impl DaemonConfig {
 
     pub fn resolve_extension_wasm_path(&self, name_or_path: &str) -> PathBuf {
         let mut local_wasm_dirs: Vec<PathBuf> = vec![self.extensions_dir.clone()];
-        for ext in &self.extensions {
-            if !ext.path.trim().is_empty() {
-                if let Some(parent) = Path::new(&ext.path).parent() {
-                    if !parent.as_os_str().is_empty()
-                        && !local_wasm_dirs.contains(&parent.to_path_buf())
-                    {
-                        local_wasm_dirs.push(parent.to_path_buf());
+        if !self.strict_extensions_dir {
+            for ext in &self.extensions {
+                if !ext.path.trim().is_empty() {
+                    if let Some(parent) = Path::new(&ext.path).parent() {
+                        if !parent.as_os_str().is_empty()
+                            && !local_wasm_dirs.contains(&parent.to_path_buf())
+                        {
+                            local_wasm_dirs.push(parent.to_path_buf());
+                        }
                     }
                 }
             }
-        }
-        let etc_dir = PathBuf::from("/etc/ragents/wasm");
-        if !local_wasm_dirs.contains(&etc_dir) {
-            local_wasm_dirs.push(etc_dir);
-        }
-        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-            let user_dir = Path::new(&home).join(".config/ragents/wasm");
-            if !local_wasm_dirs.contains(&user_dir) {
-                local_wasm_dirs.push(user_dir);
+            let etc_dir = PathBuf::from("/etc/ragents/wasm");
+            if !local_wasm_dirs.contains(&etc_dir) {
+                local_wasm_dirs.push(etc_dir);
+            }
+            if let Some(home) = host_home_dir() {
+                let user_dir = home.join(".config/ragents/wasm");
+                if !local_wasm_dirs.contains(&user_dir) {
+                    local_wasm_dirs.push(user_dir);
+                }
             }
         }
 
         let trimmed = name_or_path.trim();
-        if !trimmed.is_empty() && Path::new(trimmed).is_absolute() && Path::new(trimmed).exists() {
+        if !self.strict_extensions_dir
+            && !trimmed.is_empty()
+            && Path::new(trimmed).is_absolute()
+            && Path::new(trimmed).exists()
+        {
             return PathBuf::from(trimmed);
         }
 
@@ -779,7 +1069,10 @@ impl DaemonConfig {
         };
 
         let effective_np = node_spec.effective_node_prompt();
-        let node_prompt = if !effective_np.is_empty() || node_spec.node_prompt.is_some() || node_spec.node_prompt_override.is_some() {
+        let node_prompt = if !effective_np.is_empty()
+            || node_spec.node_prompt.is_some()
+            || node_spec.node_prompt_override.is_some()
+        {
             effective_np
         } else {
             self.default_system_prompt.clone()
@@ -796,29 +1089,37 @@ impl DaemonConfig {
         // Merge daemon extensions with session extensions (session overrides by name,
         // while resolving extension names or relative/non-existent paths against `self.extensions_dir`).
         let mut local_wasm_dirs: Vec<PathBuf> = vec![self.extensions_dir.clone()];
-        for ext in &self.extensions {
-            if !ext.path.trim().is_empty() {
-                if let Some(parent) = Path::new(&ext.path).parent() {
-                    if !parent.as_os_str().is_empty() && !local_wasm_dirs.contains(&parent.to_path_buf()) {
-                        local_wasm_dirs.push(parent.to_path_buf());
+        if !self.strict_extensions_dir {
+            for ext in &self.extensions {
+                if !ext.path.trim().is_empty() {
+                    if let Some(parent) = Path::new(&ext.path).parent() {
+                        if !parent.as_os_str().is_empty()
+                            && !local_wasm_dirs.contains(&parent.to_path_buf())
+                        {
+                            local_wasm_dirs.push(parent.to_path_buf());
+                        }
                     }
                 }
             }
-        }
-        let etc_dir = PathBuf::from("/etc/ragents/wasm");
-        if !local_wasm_dirs.contains(&etc_dir) {
-            local_wasm_dirs.push(etc_dir);
-        }
-        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-            let user_dir = Path::new(&home).join(".config/ragents/wasm");
-            if !local_wasm_dirs.contains(&user_dir) {
-                local_wasm_dirs.push(user_dir);
+            let etc_dir = PathBuf::from("/etc/ragents/wasm");
+            if !local_wasm_dirs.contains(&etc_dir) {
+                local_wasm_dirs.push(etc_dir);
+            }
+            if let Some(home) = host_home_dir() {
+                let user_dir = home.join(".config/ragents/wasm");
+                if !local_wasm_dirs.contains(&user_dir) {
+                    local_wasm_dirs.push(user_dir);
+                }
             }
         }
 
-        let resolve_wasm_path = |ext: &ExtensionSpec| -> String {
+        let resolve_wasm_path = |ext: &ExtensionSpec, allow_explicit_abs: bool| -> String {
             let trimmed = ext.path.trim();
-            if !trimmed.is_empty() && Path::new(trimmed).is_absolute() && Path::new(trimmed).exists() {
+            if allow_explicit_abs
+                && !trimmed.is_empty()
+                && Path::new(trimmed).is_absolute()
+                && Path::new(trimmed).exists()
+            {
                 return trimmed.to_string();
             }
             let mut candidate_names: Vec<String> = Vec::new();
@@ -842,29 +1143,37 @@ impl DaemonConfig {
                     if direct.exists() {
                         return direct.to_string_lossy().to_string();
                     }
-                    let nested = dir.join(&ext.name).join("target/wasm32-wasip2/release").join(fname);
+                    let nested = dir
+                        .join(&ext.name)
+                        .join("target/wasm32-wasip2/release")
+                        .join(fname);
                     if nested.exists() {
                         return nested.to_string_lossy().to_string();
                     }
                 }
             }
 
-            if !trimmed.is_empty() {
+            if allow_explicit_abs && !trimmed.is_empty() {
                 trimmed.to_string()
             } else {
-                self.extensions_dir.join(std_name).to_string_lossy().to_string()
+                self.extensions_dir
+                    .join(std_name)
+                    .to_string_lossy()
+                    .to_string()
             }
         };
 
         let mut ext_map: BTreeMap<String, ExtensionSpec> = BTreeMap::new();
         for ext in &self.extensions {
             let mut resolved = ext.clone();
-            resolved.path = resolve_wasm_path(&resolved);
+            resolved.path = resolve_wasm_path(&resolved, true);
             ext_map.insert(resolved.name.clone(), resolved);
         }
         for ext in &session.spec.extensions {
             let mut merged = ext.clone();
+            let mut matched_daemon_ext = false;
             if let Some(existing) = ext_map.get(&ext.name) {
+                matched_daemon_ext = true;
                 for dir in &existing.allowed_dirs {
                     if !merged.allowed_dirs.contains(dir) {
                         merged.allowed_dirs.push(dir.clone());
@@ -892,7 +1201,8 @@ impl DaemonConfig {
                 }
             }
             let had_explicit_path = !merged.path.trim().is_empty();
-            merged.path = resolve_wasm_path(&merged);
+            let allow_abs = !self.strict_extensions_dir || matched_daemon_ext;
+            merged.path = resolve_wasm_path(&merged, allow_abs);
             if !had_explicit_path && !Path::new(&merged.path).exists() {
                 merged.enabled = false;
             }
@@ -1000,4 +1310,3 @@ pub fn extract_model_ids_from_v1_models_json(val: &serde_json::Value) -> Vec<Str
     }
     ids
 }
-

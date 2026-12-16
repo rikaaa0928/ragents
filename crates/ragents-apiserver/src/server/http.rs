@@ -392,7 +392,9 @@ pub(crate) async fn handle_stop_session_process(
         return Ok(Json(StopSessionProcessResponse {
             ok: false,
             process: None,
-            error: Some(format!("Failed to send stop_process request to node '{node_id}'")),
+            error: Some(format!(
+                "Failed to send stop_process request to node '{node_id}'"
+            )),
         }));
     }
 
@@ -591,9 +593,7 @@ pub(crate) async fn handle_enqueue_session_message(
         )
     })?;
     let id = SessionId::new(session_id);
-    let (resp, _) = state
-        .store
-        .enqueue_session_message(&id, queue_kind, req)?;
+    let (resp, _) = state.store.enqueue_session_message(&id, queue_kind, req)?;
     Ok((StatusCode::CREATED, Json(resp)))
 }
 
@@ -637,7 +637,9 @@ pub(crate) async fn handle_withdraw_session_queue_message(
         )
     })?;
     let id = SessionId::new(session_id);
-    let resp = state.store.withdraw_session_queue_message(&id, message_id)?;
+    let resp = state
+        .store
+        .withdraw_session_queue_message(&id, message_id)?;
     Ok(Json(resp))
 }
 
@@ -733,11 +735,10 @@ pub(crate) async fn handle_watch_events(
     let filter_session = query.session_id.clone();
     let mode = query.mode;
 
-    let historical = state.store.read_events_after_with_mode(
-        filter_session.as_ref(),
-        after_rv,
-        mode,
-    )?;
+    let historical =
+        state
+            .store
+            .read_events_after_with_mode(filter_session.as_ref(), after_rv, mode)?;
 
     let stream = async_stream_events(historical, live_rx, filter_session, after_rv, mode);
     Ok(Sse::new(stream).keep_alive(KeepAlive::default()))

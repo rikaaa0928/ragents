@@ -32,7 +32,15 @@ impl ContextProjection {
         let last_user_msg_idx = self
             .items
             .iter()
-            .rposition(|item| matches!(item, Item::Message { role: MessageRole::User, .. }))
+            .rposition(|item| {
+                matches!(
+                    item,
+                    Item::Message {
+                        role: MessageRole::User,
+                        ..
+                    }
+                )
+            })
             .unwrap_or(0);
 
         let mut cleaned = Vec::with_capacity(self.items.len());

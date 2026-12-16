@@ -407,9 +407,10 @@ impl CoreExecutor for SubprocessExecutor {
                         items,
                         usage,
                         drain_realtime,
+                        duration_ms,
                     } => {
                         let res = tokio::select! {
-                            r = host.commit_model_output_with_drain(&turn_id, response_id, items, usage, drain_realtime) => r.map_err(|e| e.to_string()),
+                            r = host.commit_model_output_with_drain_timed(&turn_id, response_id, items, usage, drain_realtime, duration_ms) => r.map_err(|e| e.to_string()),
                             _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
                         };
                         send_jsonl(

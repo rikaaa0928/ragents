@@ -9,9 +9,7 @@ use wasmtime::component::Resource;
 use wasmtime_wasi::filesystem::{WasiFilesystemCtxView, WasiFilesystemView as _};
 use wasmtime_wasi::p2::bindings::filesystem::{preopens as wasi_preopens, types as wasi_fs_types};
 use wasmtime_wasi::p2::{DynInputStream, DynOutputStream, FsError, FsResult};
-use wasmtime_wasi_http::{
-    RequestOptions, WasiHttpCtxView, WasiHttpHooks, WasiHttpView, WasiBody,
-};
+use wasmtime_wasi_http::{RequestOptions, WasiBody, WasiHttpCtxView, WasiHttpHooks, WasiHttpView};
 
 pub(crate) struct HostHttpHooks {
     pub(crate) core_host: Option<Arc<dyn CoreHost>>,
@@ -42,12 +40,18 @@ impl WasiHttpHooks for HostHttpHooks {
         &mut self,
         request: hyper::Request<WasiBody>,
         options: Option<RequestOptions>,
-        fut: Box<dyn Future<Output = wasmtime_wasi_http::Result<(), wasmtime_wasi_http::Error>> + Send>,
+        fut: Box<
+            dyn Future<Output = wasmtime_wasi_http::Result<(), wasmtime_wasi_http::Error>> + Send,
+        >,
     ) -> Box<
         dyn Future<
                 Output = wasmtime_wasi_http::Result<(
                     hyper::Response<WasiBody>,
-                    Box<dyn Future<Output = wasmtime_wasi_http::Result<(), wasmtime_wasi_http::Error>> + Send>,
+                    Box<
+                        dyn Future<
+                                Output = wasmtime_wasi_http::Result<(), wasmtime_wasi_http::Error>,
+                            > + Send,
+                    >,
                 )>,
             > + Send,
     > {
@@ -143,8 +147,9 @@ impl WasiHttpHooks for HostHttpHooks {
                 res.map(BodyExt::boxed_unsync),
                 Box::new(io)
                     as Box<
-                        dyn Future<Output = wasmtime_wasi_http::Result<(), wasmtime_wasi_http::Error>>
-                            + Send,
+                        dyn Future<
+                                Output = wasmtime_wasi_http::Result<(), wasmtime_wasi_http::Error>,
+                            > + Send,
                     >,
             ))
         })

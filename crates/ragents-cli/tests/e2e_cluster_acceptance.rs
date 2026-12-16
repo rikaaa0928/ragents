@@ -49,27 +49,49 @@ async fn start_mock_openresponses_http_server(
 #[test]
 fn test_cli_build_scheduling_mode_validation() {
     // Both omitted -> Floating
-    let m1 = build_scheduling_mode(None, None, false).unwrap();
+    let m1 = build_scheduling_mode(None, None, false, &[]).unwrap();
     assert!(m1.is_floating());
 
     // Explicit --floating -> Floating
-    let m2 = build_scheduling_mode(None, None, true).unwrap();
+    let m2 = build_scheduling_mode(None, None, true, &[]).unwrap();
     assert!(m2.is_floating());
+
+    // --node-selector -> Floating with populated selector
+    let m2_sel = build_scheduling_mode(
+        None,
+        None,
+        false,
+        &["ragents.io/parallel=exp-1".to_string()],
+    )
+    .unwrap();
+    assert!(matches!(
+        m2_sel,
+        SchedulingMode::Floating { ref node_selector }
+            if node_selector.get("ragents.io/parallel").map(String::as_str) == Some("exp-1")
+    ));
 
     // Both --node and --workdir -> Pinned
     let m3 = build_scheduling_mode(
         Some("node_1".into()),
         Some(PathBuf::from("/tmp/work")),
         false,
+        &[],
     )
     .unwrap();
     assert!(m3.is_pinned());
 
     // Only --node without --workdir -> Error
-    assert!(build_scheduling_mode(Some("node_1".into()), None, false).is_err());
+    assert!(build_scheduling_mode(Some("node_1".into()), None, false, &[]).is_err());
 
-    // --floating combined with --node -> Error
-    assert!(build_scheduling_mode(Some("node_1".into()), None, true).is_err());
+    // --floating / --node-selector combined with --node -> Error
+    assert!(build_scheduling_mode(Some("node_1".into()), None, true, &[]).is_err());
+    assert!(build_scheduling_mode(
+        Some("node_1".into()),
+        Some(PathBuf::from("/tmp/work")),
+        false,
+        &["k=v".to_string()],
+    )
+    .is_err());
 }
 
 #[tokio::test]
@@ -144,8 +166,10 @@ async fn test_e2e_openresponses_http_wasm_tool_and_interactive_permission_approv
         default_model: Some("gpt-4.1".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
         extensions_dir: ragents_daemon::default_extensions_dir(),
+        strict_extensions_dir: false,
         allowed_workspace_dirs: vec![tmp.path().to_path_buf()],
         labels: BTreeMap::new(),
+        taints: Vec::new(),
         auto_discover_models: false,
         use_cluster_models: true,
         models,
@@ -159,6 +183,7 @@ async fn test_e2e_openresponses_http_wasm_tool_and_interactive_permission_approv
         }],
         interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
+        parallel: Default::default(),
     };
 
     let daemon = AgentDaemon::new(daemon_cfg);
@@ -190,8 +215,10 @@ async fn test_e2e_openresponses_http_wasm_tool_and_interactive_permission_approv
                     }),
                     http_hosts: None,
                     command_work_dir: None,
+                    deny_on_ask: None,
                 },
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest {
                 content: vec![openresponses_rust::MessageContent::InputText {

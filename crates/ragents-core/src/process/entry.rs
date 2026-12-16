@@ -78,7 +78,11 @@ pub(crate) async fn request_sandbox_violation_approval(
             command,
             v.raw_path.display()
         )
-    } else if v.raw_path.parent().is_some_and(crate::sandbox::is_system_executable_dir) {
+    } else if v
+        .raw_path
+        .parent()
+        .is_some_and(crate::sandbox::is_system_executable_dir)
+    {
         format!(
             "Command `{}` requires {} access to executable '{}'",
             command,

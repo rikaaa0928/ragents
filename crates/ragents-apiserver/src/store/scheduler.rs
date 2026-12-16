@@ -16,7 +16,12 @@ impl SqliteStore {
                 let Some(node) = Self::load_node_in_tx(tx, node_id)? else {
                     return Ok(None);
                 };
-                if !Self::node_can_run(&node, required_model, &BTreeMap::new()) {
+                if !Self::node_can_run(
+                    &node,
+                    required_model,
+                    &BTreeMap::new(),
+                    &session.spec.tolerations,
+                ) {
                     return Ok(None);
                 }
                 Ok(Some(node_id.clone()))
@@ -24,7 +29,12 @@ impl SqliteStore {
             SchedulingMode::Floating { node_selector } => {
                 if let Some(ref prev_id) = previous_assigned {
                     if let Some(prev_node) = Self::load_node_in_tx(tx, prev_id)? {
-                        if Self::node_is_eligible(&prev_node, required_model, node_selector) {
+                        if Self::node_is_eligible(
+                            &prev_node,
+                            required_model,
+                            node_selector,
+                            &session.spec.tolerations,
+                        ) {
                             if prev_node.status.active_runners
                                 < prev_node.status.max_concurrent_runners
                             {
@@ -38,6 +48,7 @@ impl SqliteStore {
                     tx,
                     required_model,
                     node_selector,
+                    &session.spec.tolerations,
                     None,
                 )?;
                 Ok(candidates.into_iter().next())
@@ -296,14 +307,7 @@ impl SqliteStore {
             }
         };
 
-        let ev = Self::append_event_in_tx(
-            tx,
-            &sess_id,
-            Some(act_id),
-            None,
-            None,
-            sched_event,
-        )?;
+        let ev = Self::append_event_in_tx(tx, &sess_id, Some(act_id), None, None, sched_event)?;
         session.status.event_count = ev.event_seq.value() + 1;
         events_out.push(ev);
 
@@ -414,8 +418,7 @@ impl SqliteStore {
                 continue;
             }
 
-            let queue_model_override =
-                Self::peek_next_queue_model_override_in_tx(tx, &sess_id)?;
+            let queue_model_override = Self::peek_next_queue_model_override_in_tx(tx, &sess_id)?;
             let required_model = queue_model_override
                 .as_ref()
                 .map(|m| m.name.as_str())
@@ -471,6 +474,7 @@ impl SqliteStore {
         node: &Node,
         required_model: Option<&str>,
         selector: &BTreeMap<String, String>,
+        tolerations: &[Toleration],
     ) -> bool {
         if node.spec.unschedulable || node.status.phase != NodePhase::Ready {
             return false;
@@ -479,6 +483,9 @@ impl SqliteStore {
             if node.metadata.labels.get(k) != Some(v) {
                 return false;
             }
+        }
+        if !tolerates_all_blocking_taints(&node.spec.effective_taints(), tolerations) {
+            return false;
         }
         match required_model {
             Some(model_name) => node.status.supported_models.iter().any(|m| m == model_name),
@@ -490,8 +497,9 @@ impl SqliteStore {
         node: &Node,
         required_model: Option<&str>,
         selector: &BTreeMap<String, String>,
+        tolerations: &[Toleration],
     ) -> bool {
-        if !Self::node_is_eligible(node, required_model, selector) {
+        if !Self::node_is_eligible(node, required_model, selector, tolerations) {
             return false;
         }
         node.status.active_runners < node.status.max_concurrent_runners
@@ -501,6 +509,7 @@ impl SqliteStore {
         tx: &rusqlite::Transaction<'_>,
         required_model: Option<&str>,
         selector: &BTreeMap<String, String>,
+        tolerations: &[Toleration],
         preferred_node: Option<&NodeId>,
     ) -> Result<Vec<NodeId>, StoreError> {
         let mut stmt = tx.prepare(
@@ -515,29 +524,41 @@ impl SqliteStore {
             ))
         })?;
 
-        let mut matching: Vec<(NodeId, bool, u32)> = Vec::new();
+        let mut matching: Vec<(NodeId, bool, usize, u32)> = Vec::new();
         for r in rows {
             let (id_str, rv, spec_json, status_json) = r?;
             let spec: NodeSpec = serde_json::from_str(&spec_json)?;
             let status: NodeStatus = serde_json::from_str(&status_json)?;
             let node_id = NodeId::new(id_str.clone());
+            let mut meta = ObjectMeta::new(id_str, ResourceVersion::new(rv as u64));
+            meta.labels = spec.labels.clone();
             let node = Node {
-                metadata: ObjectMeta::new(id_str, ResourceVersion::new(rv as u64)),
+                metadata: meta,
                 spec,
                 status,
             };
-            if Self::node_can_run(&node, required_model, selector) {
+            if Self::node_can_run(&node, required_model, selector, tolerations) {
                 let is_preferred = preferred_node == Some(&node_id);
-                matching.push((node_id, is_preferred, node.status.active_runners));
+                let prefer_no_sched = untolerated_prefer_no_schedule_count(
+                    &node.spec.effective_taints(),
+                    tolerations,
+                );
+                matching.push((
+                    node_id,
+                    is_preferred,
+                    prefer_no_sched,
+                    node.status.active_runners,
+                ));
             }
         }
 
         matching.sort_by(|a, b| {
             b.1.cmp(&a.1)
                 .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
                 .then_with(|| a.0.cmp(&b.0))
         });
 
-        Ok(matching.into_iter().map(|(id, _, _)| id).collect())
+        Ok(matching.into_iter().map(|(id, _, _, _)| id).collect())
     }
 }

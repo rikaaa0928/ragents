@@ -18,9 +18,7 @@ use wasi_permissions::host_matches_pattern;
 use wasmtime::component::{Component, HasSelf, Linker};
 use wasmtime::{Config, Engine, Store};
 use wasmtime_wasi::p2::bindings::filesystem::{preopens as wasi_preopens, types as wasi_fs_types};
-use wasmtime_wasi::{
-    FsPerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView,
-};
+use wasmtime_wasi::{FsPerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpView};
 
 static SHARED_ENGINE: OnceLock<Engine> = OnceLock::new();
@@ -263,19 +261,18 @@ impl ragent::extension::host::Host for HostState {
         let cap_kind = req.capability.trim().to_ascii_lowercase();
         let (cap, original_path) = match cap_kind.as_str() {
             "http" | "http_hosts" | "network" => {
-                let (scheme, after_scheme) =
-                    if let Some((s, rest)) = target_raw.split_once("://") {
-                        (
-                            if s.trim().is_empty() {
-                                "https".to_string()
-                            } else {
-                                s.trim().to_ascii_lowercase()
-                            },
-                            rest,
-                        )
-                    } else {
-                        ("https".to_string(), target_raw)
-                    };
+                let (scheme, after_scheme) = if let Some((s, rest)) = target_raw.split_once("://") {
+                    (
+                        if s.trim().is_empty() {
+                            "https".to_string()
+                        } else {
+                            s.trim().to_ascii_lowercase()
+                        },
+                        rest,
+                    )
+                } else {
+                    ("https".to_string(), target_raw)
+                };
                 let authority = after_scheme
                     .split(&['/', '?', '#'][..])
                     .next()
@@ -579,7 +576,8 @@ impl WasmPlugin {
                 if let Ok(canon) = dir.canonicalize() {
                     if canon != *dir {
                         if let Some(canon_str) = canon.to_str() {
-                            let _ = wasi_builder.preopened_dir(&canon, canon_str, FsPerms::ReadWrite);
+                            let _ =
+                                wasi_builder.preopened_dir(&canon, canon_str, FsPerms::ReadWrite);
                         }
                     }
                 }

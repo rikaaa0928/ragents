@@ -291,6 +291,7 @@ impl SqliteStore {
     ) -> Result<Session, StoreError> {
         let mut events_to_publish = Vec::new();
         let mut reconcile_notices = Vec::new();
+        let mut dispatches = Vec::new();
         let session = {
             let mut conn = self.conn.lock().expect("store mutex poisoned");
             let tx = conn.transaction()?;
@@ -358,6 +359,14 @@ impl SqliteStore {
             }
             if let Some(extra_tmp) = patch.extra_tmp_dirs {
                 session.spec.extra_tmp_dirs = extra_tmp;
+            }
+            let mut should_reschedule = false;
+            if let Some(tols) = patch.tolerations {
+                for t in &tols {
+                    t.validate()?;
+                }
+                session.spec.tolerations = tols;
+                should_reschedule = true;
             }
             if let Some(bound_opt) = patch.bound_node_id {
                 if session.spec.scheduling.is_floating() {
@@ -497,6 +506,9 @@ impl SqliteStore {
             }
 
             Self::save_session_in_tx(&tx, &mut session)?;
+            if should_reschedule {
+                dispatches = Self::schedule_pending_in_tx(&tx, &mut events_to_publish)?;
+            }
             tx.commit()?;
             session
         };
@@ -505,6 +517,9 @@ impl SqliteStore {
             let _ = self.reconcile_tx.send(notice);
         }
         self.publish_events(events_to_publish);
+        if !dispatches.is_empty() {
+            self.publish_dispatches(dispatches);
+        }
         Ok(session)
     }
 
@@ -524,8 +539,7 @@ impl SqliteStore {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let session = Self::load_session_from_conn(&conn, session_id)?
             .ok_or_else(|| StoreError::NotFound(format!("session {session_id}")))?;
-        let effective_items =
-            Self::resolve_effective_items_with_mode(&conn, session_id, mode)?;
+        let effective_items = Self::resolve_effective_items_with_mode(&conn, session_id, mode)?;
         let local_batches = if include_batches {
             Self::read_local_batches_with_mode(&conn, session_id, mode)?
         } else {
@@ -555,7 +569,8 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::NotFound(format!("session {session_id}")))?;
         let mut effective = Vec::new();
         for src in &session.spec.sources {
-            let parent_items = Self::resolve_effective_items_with_mode(conn, &src.session_id, mode)?;
+            let parent_items =
+                Self::resolve_effective_items_with_mode(conn, &src.session_id, mode)?;
             let from = src.from_context_pos.value() as usize;
             let through = src.through_context_pos.value() as usize;
             if through >= parent_items.len() || from > through {
@@ -658,8 +673,7 @@ impl SqliteStore {
                 let clamped_limit = limit.clamp(1, 100);
                 let mut summaries = Vec::new();
                 for (sess, relation) in scoped_sessions {
-                    if !include_current_session
-                        && relation == WorkspaceSessionRelation::SelfCurrent
+                    if !include_current_session && relation == WorkspaceSessionRelation::SelfCurrent
                     {
                         continue;
                     }
@@ -669,9 +683,12 @@ impl SqliteStore {
                         continue;
                     }
                     let sid = SessionId::new(sess.metadata.id.clone());
-                    let items =
-                        Self::resolve_effective_items_with_mode(&conn, &sid, ContentFetchMode::View)
-                            .unwrap_or_default();
+                    let items = Self::resolve_effective_items_with_mode(
+                        &conn,
+                        &sid,
+                        ContentFetchMode::View,
+                    )
+                    .unwrap_or_default();
                     let (first_user_preview, latest_activity_preview) =
                         extract_session_previews(&items);
                     summaries.push(WorkspaceSessionSummary {
@@ -769,9 +786,12 @@ impl SqliteStore {
                         continue;
                     }
 
-                    let items =
-                        Self::resolve_effective_items_with_mode(&conn, &sid, ContentFetchMode::View)
-                            .unwrap_or_default();
+                    let items = Self::resolve_effective_items_with_mode(
+                        &conn,
+                        &sid,
+                        ContentFetchMode::View,
+                    )
+                    .unwrap_or_default();
                     let call_tools = build_call_id_tool_map(&items);
 
                     for (idx, item) in items.iter().enumerate() {
@@ -795,11 +815,9 @@ impl SqliteStore {
                         }
 
                         let combined_lower = match &parsed.tool_name {
-                            Some(tn) => format!(
-                                "{} {}",
-                                tn.to_lowercase(),
-                                parsed.content.to_lowercase()
-                            ),
+                            Some(tn) => {
+                                format!("{} {}", tn.to_lowercase(), parsed.content.to_lowercase())
+                            }
                             None => parsed.content.to_lowercase(),
                         };
 
@@ -808,7 +826,8 @@ impl SqliteStore {
                         }
 
                         let total_chars = parsed.content.chars().count();
-                        let snippet = build_search_snippet(&parsed.content, &query_lower, &tokens, 240);
+                        let snippet =
+                            build_search_snippet(&parsed.content, &query_lower, &tokens, 240);
                         matches.push(WorkspaceSessionSearchMatch {
                             session_id: sid.clone(),
                             relation,
@@ -886,10 +905,7 @@ impl SqliteStore {
                                 .status
                                 .compaction
                                 .compacted_from_session_id,
-                            continued_in_session_id: sess
-                                .status
-                                .compaction
-                                .continued_in_session_id,
+                            continued_in_session_id: sess.status.compaction.continued_in_session_id,
                             labels: sess.metadata.labels,
                             total_items: 0,
                             start_index: 0,
@@ -955,14 +971,8 @@ impl SqliteStore {
                         relation,
                         phase: sess.status.phase,
                         generation: sess.status.compaction.generation,
-                        compacted_from_session_id: sess
-                            .status
-                            .compaction
-                            .compacted_from_session_id,
-                        continued_in_session_id: sess
-                            .status
-                            .compaction
-                            .continued_in_session_id,
+                        compacted_from_session_id: sess.status.compaction.compacted_from_session_id,
+                        continued_in_session_id: sess.status.compaction.continued_in_session_id,
                         labels: sess.metadata.labels,
                         total_items,
                         start_index,
@@ -1007,7 +1017,8 @@ impl SqliteStore {
                     "SELECT payload_json FROM events
                      WHERE session_id = ?1 AND kind = 'background_process_exited'",
                 )?;
-                let rows = stmt.query_map(params![session_id.as_str()], |r| r.get::<_, String>(0))?;
+                let rows =
+                    stmt.query_map(params![session_id.as_str()], |r| r.get::<_, String>(0))?;
                 let mut found = false;
                 for row in rows {
                     if let Ok(env) = serde_json::from_str::<SessionEventEnvelope>(&row?) {
@@ -1369,14 +1380,10 @@ fn extract_session_previews(items: &[Item]) -> (Option<String>, Option<String>) 
         let prefix = match parsed.item_type.as_str() {
             "user_message" => "[user] ".to_string(),
             "assistant_message" => "[assistant] ".to_string(),
-            "function_call" => format!(
-                "[call:{}] ",
-                parsed.tool_name.as_deref().unwrap_or("tool")
-            ),
-            "function_call_output" => format!(
-                "[out:{}] ",
-                parsed.tool_name.as_deref().unwrap_or("tool")
-            ),
+            "function_call" => format!("[call:{}] ", parsed.tool_name.as_deref().unwrap_or("tool")),
+            "function_call_output" => {
+                format!("[out:{}] ", parsed.tool_name.as_deref().unwrap_or("tool"))
+            }
             _ => String::new(),
         };
         latest = Some(format!(

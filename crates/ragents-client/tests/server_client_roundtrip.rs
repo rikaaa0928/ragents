@@ -60,6 +60,7 @@ async fn test_http_sse_and_ws_daemon_tunnel_roundtrip() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("ping over cluster")),
         })
@@ -112,6 +113,7 @@ async fn test_http_sse_and_ws_daemon_tunnel_roundtrip() {
             BatchCompanionEvent::TurnCompleted {
                 response_id: Some("resp_1".to_string()),
                 usage: None,
+                duration_ms: None,
             },
         )
         .await
@@ -176,8 +178,7 @@ async fn test_static_token_authn() {
     assert!(anon_client.list_nodes().await.is_err());
 
     // 2. Wrong token is rejected with 401
-    let wrong_client =
-        RagentsClient::new(&base_url).with_auth_token(Some("sk-wrong".into()));
+    let wrong_client = RagentsClient::new(&base_url).with_auth_token(Some("sk-wrong".into()));
     assert!(wrong_client.list_nodes().await.is_err());
 
     // 3. Valid token succeeds on ClientHttp and DaemonTunnel
@@ -187,11 +188,9 @@ async fn test_static_token_authn() {
     assert!(nodes.is_empty());
 
     let ws_url = valid_client.ws_tunnel_url();
-    assert!(
-        connect_daemon_tunnel_with_token(&ws_url, Some("sk-wrong"))
-            .await
-            .is_err()
-    );
+    assert!(connect_daemon_tunnel_with_token(&ws_url, Some("sk-wrong"))
+        .await
+        .is_err());
     let (tunnel, _rx) = connect_daemon_tunnel_with_token(&ws_url, Some("sk-cluster-secret"))
         .await
         .expect("valid daemon tunnel authn");
@@ -267,6 +266,7 @@ async fn test_tunnel_reconnect_preserves_inflight_rpc_and_deduplicates_request_i
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello")),
         })
@@ -319,6 +319,7 @@ async fn test_tunnel_reconnect_preserves_inflight_rpc_and_deduplicates_request_i
                 BatchCompanionEvent::TurnCompleted {
                     response_id: Some("resp_reconn".to_string()),
                     usage: None,
+                    duration_ms: None,
                 },
             )
             .await
@@ -460,6 +461,7 @@ async fn test_stale_superseded_tunnel_heartbeat_cannot_interrupt_new_activation(
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("first activation")),
         })
@@ -487,7 +489,13 @@ async fn test_stale_superseded_tunnel_heartbeat_cannot_interrupt_new_activation(
     );
     let perm = PermissionSnapshot::from_effective_policy(PermissionPolicyLayer::default());
     stale_tunnel
-        .accept_activation(sess1.clone(), act1.clone(), epoch1, cfg.clone(), perm.clone())
+        .accept_activation(
+            sess1.clone(),
+            act1.clone(),
+            epoch1,
+            cfg.clone(),
+            perm.clone(),
+        )
         .await
         .expect("accept act1");
 
@@ -545,6 +553,7 @@ async fn test_stale_superseded_tunnel_heartbeat_cannot_interrupt_new_activation(
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("second activation")),
         })
@@ -655,6 +664,7 @@ async fn list_and_stop_session_background_processes_roundtrip() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("run proc")),
         })

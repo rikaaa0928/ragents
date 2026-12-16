@@ -163,6 +163,19 @@ pub trait CoreHost: Send + Sync {
         })
     }
 
+    async fn commit_model_output_with_drain_timed(
+        &self,
+        turn_id: &TurnId,
+        response_id: Option<String>,
+        items: Vec<Item>,
+        usage: Option<Usage>,
+        drain_realtime: bool,
+        _duration_ms: Option<u64>,
+    ) -> Result<CommitModelOutputResult, CoreError> {
+        self.commit_model_output_with_drain(turn_id, response_id, items, usage, drain_realtime)
+            .await
+    }
+
     async fn commit_tool_output(
         &self,
         turn_id: &TurnId,

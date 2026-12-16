@@ -272,10 +272,12 @@ impl SqliteStore {
                 BatchCompanionEvent::TurnCompleted {
                     response_id: resp_id,
                     usage,
+                    duration_ms,
                 } => SessionEvent::TurnCompleted {
                     response_id: resp_id,
                     appended_batch_seq,
                     usage,
+                    duration_ms,
                     items: committed_items,
                 },
                 BatchCompanionEvent::ToolCallFinished {
@@ -583,6 +585,7 @@ impl SqliteStore {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: from_session.spec.tolerations.clone(),
             };
 
             let mut compact_status =
@@ -784,6 +787,7 @@ impl SqliteStore {
                 extensions: from_session.spec.extensions.clone(),
                 permissions: from_session.spec.permissions.clone(),
                 extra_tmp_dirs: from_session.spec.extra_tmp_dirs.clone(),
+                tolerations: from_session.spec.tolerations.clone(),
             };
             let mut cont_status =
                 SessionStatus::initial(from_session.status.bound_node_id.clone(), inherited_count);
@@ -911,7 +915,8 @@ impl SqliteStore {
                 &mut events_to_publish,
             )?;
             let cont_act_id = ActivationId::new(cont_act.metadata.id.clone());
-            if let Some(mut cont_sess_reload) = Self::load_session_in_tx(&tx, &continued_session_id)?
+            if let Some(mut cont_sess_reload) =
+                Self::load_session_in_tx(&tx, &continued_session_id)?
             {
                 cont_sess_reload.status.realtime_queue_count = rt_moved as u32;
                 cont_sess_reload.status.pending_queue_count = pd_moved as u32;
@@ -923,10 +928,9 @@ impl SqliteStore {
                 let mut stmt = tx.prepare(
                     "SELECT activation_id FROM activations WHERE session_id = ?1 AND phase = 'queued' ORDER BY created_at ASC",
                 )?;
-                let rows = stmt
-                    .query_map(params![req.from_session_id.as_str()], |r| {
-                        r.get::<_, String>(0)
-                    })?;
+                let rows = stmt.query_map(params![req.from_session_id.as_str()], |r| {
+                    r.get::<_, String>(0)
+                })?;
                 let mut ids = Vec::new();
                 for r in rows {
                     ids.push(r?);
@@ -1085,10 +1089,7 @@ impl SqliteStore {
                                     .as_ref()
                                     .and_then(|nid| Self::load_node_in_tx(&tx, nid).ok().flatten()),
                             ) {
-                                (
-                                    SchedulingMode::Pinned { workspace_path, .. },
-                                    Some(mut node),
-                                ) => {
+                                (SchedulingMode::Pinned { workspace_path, .. }, Some(mut node)) => {
                                     let ws_key =
                                         normalize_and_resolve_workspace_path(workspace_path)
                                             .to_string_lossy()
@@ -1107,11 +1108,7 @@ impl SqliteStore {
                                 }
                                 _ => {
                                     session.spec.permissions.grant_capability(&effective_cap);
-                                    Self::prune_session_permissions_in_tx(
-                                        &tx,
-                                        &mut session,
-                                        None,
-                                    )?;
+                                    Self::prune_session_permissions_in_tx(&tx, &mut session, None)?;
                                 }
                             }
                         }

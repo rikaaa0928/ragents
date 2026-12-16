@@ -6,7 +6,7 @@ use ragents_protocol::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 use std::time::Duration;
 use thiserror::Error;
@@ -186,12 +186,44 @@ fn apply_env_overrides(cfg: &mut ApiserverConfig) {
     });
 }
 
+fn default_apiserver_config_dir() -> PathBuf {
+    if let Ok(dir) = std::env::var("RAGENTS_CONFIG_DIR") {
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return Path::new(trimmed).join("ragents");
+        }
+    }
+    if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return Path::new(trimmed).join(".config/ragents");
+        }
+    }
+    PathBuf::from("/etc/ragents")
+}
+
 impl ApiserverConfig {
     pub fn load_from_env() -> Self {
         if let Ok(cfg_path) = std::env::var("RAGENTS_APISERVER_CONFIG") {
             let trimmed = cfg_path.trim();
             if !trimmed.is_empty() {
                 if let Ok(loaded) = Self::load_from_file(trimmed) {
+                    return loaded;
+                }
+            }
+        }
+        for candidate in [
+            default_apiserver_config_dir().join("apiserver.toml"),
+            PathBuf::from("/etc/ragents/apiserver.toml"),
+        ] {
+            if candidate.is_file() {
+                if let Ok(loaded) = Self::load_from_file(&candidate) {
                     return loaded;
                 }
             }
@@ -307,17 +339,20 @@ impl ClusterModelCatalog {
         }
 
         let guard = self.state.read().expect("catalog rwlock poisoned");
-        guard.discovered.get(&target_id).map(|meta| ResolvedModelProvider {
-            model_id: target_id,
-            base_url: meta.provider.base_url.clone(),
-            api_key: resolve_key(
-                meta.provider.api_key.as_deref(),
-                meta.provider.api_key_env.as_deref(),
-            ),
-            extra_headers: meta.provider.extra_headers.clone(),
-            default_temperature: meta.provider.default_temperature,
-            default_max_output_tokens: meta.provider.default_max_output_tokens,
-        })
+        guard
+            .discovered
+            .get(&target_id)
+            .map(|meta| ResolvedModelProvider {
+                model_id: target_id,
+                base_url: meta.provider.base_url.clone(),
+                api_key: resolve_key(
+                    meta.provider.api_key.as_deref(),
+                    meta.provider.api_key_env.as_deref(),
+                ),
+                extra_headers: meta.provider.extra_headers.clone(),
+                default_temperature: meta.provider.default_temperature,
+                default_max_output_tokens: meta.provider.default_max_output_tokens,
+            })
     }
 
     pub fn list_models(&self, store: &SqliteStore) -> Result<ClusterModelsResponse, StoreError> {
@@ -333,7 +368,10 @@ impl ClusterModelCatalog {
             if node.status.phase == NodePhase::Ready {
                 let nid = NodeId::new(node.metadata.id.clone());
                 for m in &node.status.local_models {
-                    local_by_model.entry(m.clone()).or_default().push(nid.clone());
+                    local_by_model
+                        .entry(m.clone())
+                        .or_default()
+                        .push(nid.clone());
                 }
             }
         }

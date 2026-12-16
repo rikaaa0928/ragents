@@ -537,6 +537,8 @@ impl SandboxState {
                 &writable,
                 &denied_write,
                 &denied_read,
+                &allowed_read,
+                self.restrict_reads,
             );
             c.env("XDG_RUNTIME_DIR", hermetic_tmp);
             c
@@ -580,9 +582,9 @@ impl SandboxState {
     pub fn extract_violations_from_output(&self, text: &str) -> Vec<SandboxViolation> {
         let mut violations = Vec::new();
         let extracted = extract_sandbox_error_paths_from_text(text);
-        let has_unreadable = extracted
-            .iter()
-            .any(|item| !item.is_read_only_fs && !self.is_path_readable(&item.path) && item.path.exists());
+        let has_unreadable = extracted.iter().any(|item| {
+            !item.is_read_only_fs && !self.is_path_readable(&item.path) && item.path.exists()
+        });
 
         for item in extracted {
             let raw_path = item.path;
@@ -908,12 +910,31 @@ fn is_linux_bwrap_usable() -> bool {
     })
 }
 
-fn build_linux_bwrap_command(
+fn canonical_existing_paths(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut set = std::collections::BTreeSet::new();
+    for p in paths {
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            set.insert(canon);
+        }
+    }
+    let mut out: Vec<PathBuf> = set.into_iter().collect();
+    out.sort_by(|a, b| {
+        a.components()
+            .count()
+            .cmp(&b.components().count())
+            .then_with(|| a.cmp(b))
+    });
+    out
+}
+
+pub(crate) fn build_linux_bwrap_command(
     work_dir: &Path,
     command: &str,
     writable_paths: &[PathBuf],
     denied_write_paths: &[PathBuf],
     denied_read_paths: &[PathBuf],
+    allowed_read_paths: &[PathBuf],
+    restrict_reads: bool,
 ) -> tokio::process::Command {
     let mut c = tokio::process::Command::new("/usr/bin/bwrap");
     c.arg("--ro-bind")
@@ -942,19 +963,78 @@ fn build_linux_bwrap_command(
         }
     }
 
-    for p in expand_canonical_paths(writable_paths) {
-        if Path::new(&p).exists() {
-            c.arg("--bind").arg(&p).arg(&p);
+    let writable_canon = canonical_existing_paths(writable_paths);
+    let allowed_read_canon = canonical_existing_paths(allowed_read_paths);
+    let denied_write_canon = canonical_existing_paths(denied_write_paths);
+    let denied_read_canon = canonical_existing_paths(denied_read_paths);
+
+    if restrict_reads {
+        let mut sensitive_candidates: Vec<PathBuf> = [
+            "/home",
+            "/var/home",
+            "/root",
+            "/tmp",
+            "/var/tmp",
+            "/mnt",
+            "/media",
+            "/run/media",
+            "/run/user",
+            "/Users",
+            "/Volumes",
+        ]
+        .into_iter()
+        .map(PathBuf::from)
+        .collect();
+        sensitive_candidates.push(std::env::temp_dir());
+        if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+            let home_p = PathBuf::from(home);
+            if let Some(parent) = home_p.parent() {
+                if parent != Path::new("/") {
+                    sensitive_candidates.push(parent.to_path_buf());
+                } else {
+                    sensitive_candidates.push(home_p);
+                }
+            }
+        }
+        let mut base_set = std::collections::BTreeSet::new();
+        for cand in sensitive_candidates {
+            if cand.is_dir() {
+                if let Ok(canon) = std::fs::canonicalize(&cand) {
+                    base_set.insert(canon);
+                }
+            }
+        }
+        for base in base_set {
+            if base == Path::new("/") {
+                continue;
+            }
+            let covered_by_readable = writable_canon
+                .iter()
+                .chain(allowed_read_canon.iter())
+                .any(|r| base.starts_with(r));
+            if !covered_by_readable {
+                c.arg("--tmpfs").arg(&base);
+            }
+        }
+
+        for p in &allowed_read_canon {
+            if !writable_canon.iter().any(|w| p == w) {
+                c.arg("--ro-bind").arg(p).arg(p);
+            }
         }
     }
-    for p in expand_canonical_paths(denied_write_paths) {
-        if Path::new(&p).exists() {
-            c.arg("--ro-bind").arg(&p).arg(&p);
-        }
+
+    for p in &writable_canon {
+        c.arg("--bind").arg(p).arg(p);
     }
-    for p in expand_canonical_paths(denied_read_paths) {
-        if Path::new(&p).exists() && Path::new(&p).is_dir() {
-            c.arg("--tmpfs").arg(&p);
+    for p in &denied_write_canon {
+        c.arg("--ro-bind").arg(p).arg(p);
+    }
+    for p in &denied_read_canon {
+        if p.is_dir() {
+            c.arg("--tmpfs").arg(p);
+        } else {
+            c.arg("--ro-bind").arg("/dev/null").arg(p);
         }
     }
 

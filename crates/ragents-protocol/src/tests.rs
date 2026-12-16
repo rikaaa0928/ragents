@@ -204,11 +204,17 @@ fn test_permission_policy_layer_prunes_redundant_and_subsumed_rules() {
     });
     assert!(workspace.prune_subsumed_by(&node_grant));
     assert_eq!(
-        workspace.file_read.as_ref().and_then(|r| r.allow.as_deref()),
+        workspace
+            .file_read
+            .as_ref()
+            .and_then(|r| r.allow.as_deref()),
         Some(&["/var/home/rikaaa0928/src/minimax".to_string()][..])
     );
     assert_eq!(
-        workspace.file_write.as_ref().and_then(|r| r.allow.as_deref()),
+        workspace
+            .file_write
+            .as_ref()
+            .and_then(|r| r.allow.as_deref()),
         Some(&["/var/home/rikaaa0928/models/anima".to_string()][..])
     );
 
@@ -244,12 +250,18 @@ fn test_permission_policy_layer_prunes_redundant_and_subsumed_rules() {
     assert!(sess_bins.prune_subsumed_by(&parent_node));
     // /usr/bin parent must NOT remove /usr/bin/sudo (requires exact setuid match)
     assert_eq!(
-        sess_bins.file_read.as_ref().and_then(|r| r.allow.as_deref()),
+        sess_bins
+            .file_read
+            .as_ref()
+            .and_then(|r| r.allow.as_deref()),
         Some(&["/usr/bin/sudo".to_string()][..])
     );
     // *.example.com subsumes api.sub.example.com but preserves other.org
     assert_eq!(
-        sess_bins.http_hosts.as_ref().and_then(|r| r.allow.as_deref()),
+        sess_bins
+            .http_hosts
+            .as_ref()
+            .and_then(|r| r.allow.as_deref()),
         Some(&["other.org".to_string()][..])
     );
 
@@ -354,7 +366,9 @@ fn test_write_subsumes_read_and_respects_write_deny_on_merge_and_prune() {
     );
 
     // And pruning ws_layer with extra_write_denies from session/node preserves /data/locked/readme!
-    assert!(ws_layer.prune_subsumed_by_with_write_denies(&node_layer, &["/data/locked".to_string()]));
+    assert!(
+        ws_layer.prune_subsumed_by_with_write_denies(&node_layer, &["/data/locked".to_string()])
+    );
     assert_eq!(
         ws_layer.file_read.as_ref().and_then(|r| r.allow.as_deref()),
         Some(&["/data/locked/readme".to_string()][..])
@@ -395,3 +409,65 @@ fn test_write_subsumes_read_and_respects_write_deny_on_merge_and_prune() {
     );
 }
 
+#[test]
+fn test_taint_and_toleration_matching_and_parsing() {
+    let t1 = parse_taint_str("ragents.io/parallel=exp-1:no_schedule").unwrap();
+    assert_eq!(t1.key, "ragents.io/parallel");
+    assert_eq!(t1.value.as_deref(), Some("exp-1"));
+    assert_eq!(t1.effect, TaintEffect::NoSchedule);
+
+    let t2 = parse_taint_str("dedicated=gpu:NoExecute").unwrap();
+    assert_eq!(t2.effect, TaintEffect::NoExecute);
+
+    let t3 = parse_taint_str("soft-drain:prefer_no_schedule").unwrap();
+    assert_eq!(t3.value, None);
+    assert_eq!(t3.effect, TaintEffect::PreferNoSchedule);
+
+    let tol_exact = parse_toleration_str("ragents.io/parallel=exp-1:no_schedule").unwrap();
+    assert!(tol_exact.matches(&t1));
+    assert!(!tol_exact.matches(&t2));
+
+    let tol_exists_key = parse_toleration_str("ragents.io/parallel:exists").unwrap();
+    assert!(tol_exists_key.matches(&t1));
+    assert!(!tol_exists_key.matches(&t2));
+
+    let tol_wildcard = parse_toleration_str("*").unwrap();
+    assert!(tol_wildcard.matches(&t1));
+    assert!(tol_wildcard.matches(&t2));
+    assert!(tol_wildcard.matches(&t3));
+
+    let taints = vec![t1.clone(), t3.clone()];
+    assert!(!tolerates_all_blocking_taints(&taints, &[]));
+    assert!(tolerates_all_blocking_taints(&taints, &[tol_exact]));
+    assert_eq!(untolerated_prefer_no_schedule_count(&taints, &[]), 1);
+
+    let node = NodeSpec {
+        base_taints: vec![t1.clone()],
+        taints: vec![t1.clone(), t3.clone()],
+        ..Default::default()
+    };
+    assert_eq!(node.effective_taints(), vec![t1, t3]);
+}
+
+#[test]
+fn test_permission_policy_deny_on_ask_merge_and_prune() {
+    let mut base = PermissionPolicyLayer {
+        deny_on_ask: Some(true),
+        ..Default::default()
+    };
+    assert!(!base.is_empty());
+
+    let mut session = PermissionPolicyLayer {
+        deny_on_ask: Some(true),
+        ..Default::default()
+    };
+    assert!(session.prune_subsumed_by(&base));
+    assert!(session.is_empty());
+
+    let override_false = PermissionPolicyLayer {
+        deny_on_ask: Some(false),
+        ..Default::default()
+    };
+    base.merge_from(&override_false);
+    assert_eq!(base.deny_on_ask, Some(false));
+}

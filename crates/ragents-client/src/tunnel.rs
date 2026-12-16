@@ -126,7 +126,10 @@ impl DaemonTunnelHandle {
         };
         old_disc.store(true, Ordering::Release);
         old_cancel.cancel();
-        old_pending.lock().expect("old pending mutex poisoned").clear();
+        old_pending
+            .lock()
+            .expect("old pending mutex poisoned")
+            .clear();
         self.state_notify.notify_waiters();
     }
 
@@ -253,8 +256,7 @@ impl DaemonTunnelHandle {
                 return Err(ClientError::Tunnel("tunnel write channel closed".into()));
             }
 
-            let remaining =
-                overall_deadline.saturating_duration_since(tokio::time::Instant::now());
+            let remaining = overall_deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 pending
                     .lock()
@@ -453,6 +455,45 @@ impl DaemonTunnelHandle {
         max_concurrent_runners: u32,
         running_activation_ids: Option<Vec<ActivationId>>,
     ) -> Result<(u64, ResourceVersion, NodeSpec, Option<String>), ClientError> {
+        self.register_node_with_models_taints_and_running_activations(
+            node_id,
+            hostname,
+            os,
+            arch,
+            labels,
+            Vec::new(),
+            local_models,
+            use_cluster_models,
+            default_model,
+            default_system_prompt,
+            default_permissions,
+            installed_extensions,
+            allowed_workspace_dirs,
+            max_concurrent_runners,
+            running_activation_ids,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_node_with_models_taints_and_running_activations(
+        &self,
+        node_id: NodeId,
+        hostname: String,
+        os: String,
+        arch: String,
+        labels: BTreeMap<String, String>,
+        taints: Vec<Taint>,
+        local_models: Vec<String>,
+        use_cluster_models: bool,
+        default_model: Option<String>,
+        default_system_prompt: Option<String>,
+        default_permissions: PermissionPolicyLayer,
+        installed_extensions: Vec<String>,
+        allowed_workspace_dirs: Vec<String>,
+        max_concurrent_runners: u32,
+        running_activation_ids: Option<Vec<ActivationId>>,
+    ) -> Result<(u64, ResourceVersion, NodeSpec, Option<String>), ClientError> {
         let request_id = format!("req_{}", Uuid::now_v7());
         let resp = self
             .call(DaemonToServerMessage::RegisterNode {
@@ -462,6 +503,7 @@ impl DaemonTunnelHandle {
                 os,
                 arch,
                 labels,
+                taints,
                 local_models,
                 use_cluster_models,
                 default_model,
@@ -1147,7 +1189,10 @@ pub async fn connect_daemon_tunnel_with_token(
             }
         }
         writer_disc.store(true, Ordering::Release);
-        writer_pending.lock().expect("pending mutex poisoned").clear();
+        writer_pending
+            .lock()
+            .expect("pending mutex poisoned")
+            .clear();
         let _ = writer_push_tx.send(DaemonPushEvent::Disconnected);
     });
 

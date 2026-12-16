@@ -189,10 +189,53 @@ impl SqliteStore {
         lease_ttl_ms: u64,
         running_activation_ids: Option<Vec<ActivationId>>,
     ) -> Result<(Node, Vec<ScheduledDispatch>), StoreError> {
+        self.register_node_with_models_taints_and_running_activations(
+            node_id,
+            hostname,
+            os,
+            arch,
+            labels,
+            Vec::new(),
+            local_models,
+            use_cluster_models,
+            local_default_model,
+            default_system_prompt,
+            default_permissions,
+            installed_extensions,
+            allowed_workspace_dirs,
+            max_concurrent_runners,
+            lease_ttl_ms,
+            running_activation_ids,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_node_with_models_taints_and_running_activations(
+        &self,
+        node_id: NodeId,
+        hostname: String,
+        os: String,
+        arch: String,
+        labels: BTreeMap<String, String>,
+        taints: Vec<Taint>,
+        local_models: Vec<String>,
+        use_cluster_models: bool,
+        local_default_model: Option<String>,
+        default_system_prompt: Option<String>,
+        default_permissions: PermissionPolicyLayer,
+        installed_extensions: Vec<String>,
+        allowed_workspace_dirs: Vec<String>,
+        max_concurrent_runners: u32,
+        lease_ttl_ms: u64,
+        running_activation_ids: Option<Vec<ActivationId>>,
+    ) -> Result<(Node, Vec<ScheduledDispatch>), StoreError> {
         if !node_id.is_safe_identifier() {
             return Err(StoreError::Validation(
                 ProtocolValidationError::InvalidIdentifier(node_id.to_string()),
             ));
+        }
+        for taint in &taints {
+            taint.validate()?;
         }
 
         let cluster_snap = self.get_cluster_models_snapshot();
@@ -242,22 +285,27 @@ impl SqliteStore {
                 )
                 .optional()?;
 
-            // Refresh daemon-owned base configuration (`node_prompt` and `base_permissions`) on every registration
-            // while preserving control-plane overrides (`node_prompt_override`) and interactive grants (`granted_permissions`, `workspace_permissions`).
+            // Refresh daemon-owned base configuration (`labels`, `node_prompt`, `base_permissions`, `base_taints`) on every registration
+            // while preserving control-plane overrides (`node_prompt_override`), taints (`taints`), and interactive grants.
             let spec = match existing {
                 Some((spec_json, _)) => {
                     let mut prev = serde_json::from_str::<NodeSpec>(&spec_json)?;
+                    prev.labels = labels.clone();
                     prev.node_prompt = default_system_prompt;
                     prev.base_permissions = default_permissions;
+                    prev.base_taints = taints;
                     prev
                 }
                 None => NodeSpec {
                     unschedulable: false,
+                    labels: labels.clone(),
                     node_prompt: default_system_prompt,
                     node_prompt_override: None,
                     base_permissions: default_permissions,
                     granted_permissions: PermissionPolicyLayer::default(),
                     workspace_permissions: BTreeMap::new(),
+                    base_taints: taints,
+                    taints: Vec::new(),
                 },
             };
 
@@ -266,6 +314,7 @@ impl SqliteStore {
 
             let effective_node_prompt = spec.effective_node_prompt();
             let effective_permissions = spec.effective_permissions();
+            let effective_taints = spec.effective_taints();
 
             let status = NodeStatus {
                 phase: NodePhase::Ready,
@@ -281,6 +330,7 @@ impl SqliteStore {
                 allowed_workspace_dirs,
                 effective_node_prompt: effective_node_prompt.clone(),
                 effective_permissions,
+                effective_taints: effective_taints.clone(),
                 max_concurrent_runners: max_concurrent_runners.max(1),
                 active_runners: active_count,
                 last_heartbeat_at: now,
@@ -333,6 +383,14 @@ impl SqliteStore {
                     }
                 }
             }
+
+            Self::evict_untolerated_no_execute_in_tx(
+                &tx,
+                &node_id,
+                &effective_taints,
+                &mut events_to_publish,
+                &mut reconcile_notices,
+            )?;
 
             dispatches = Self::schedule_pending_in_tx(&tx, &mut events_to_publish)?;
 
@@ -454,8 +512,11 @@ impl SqliteStore {
                 ],
             )?;
 
+            let mut hb_meta = ObjectMeta::new(node_id.as_str(), rv);
+            hb_meta.labels = spec.labels.clone();
+            hb_meta.updated_at = status.last_heartbeat_at;
             let node = Node {
-                metadata: ObjectMeta::new(node_id.as_str(), rv),
+                metadata: hb_meta,
                 spec,
                 status,
             };
@@ -521,8 +582,8 @@ impl SqliteStore {
             } else {
                 // Node is online and reported its active activations, and `act_id` is gone
                 // (e.g. daemon restarted or worker crashed). Mark Interrupted immediately!
-                let mut session = Self::load_session_in_tx(tx, &act.spec.session_id)?
-                    .ok_or_else(|| {
+                let mut session =
+                    Self::load_session_in_tx(tx, &act.spec.session_id)?.ok_or_else(|| {
                         StoreError::NotFound(format!("session {}", act.spec.session_id))
                     })?;
                 act.status.lease_epoch = act.status.lease_epoch.next();
@@ -603,9 +664,8 @@ impl SqliteStore {
 
             let rows: Vec<(String, String)> = {
                 let mut stmt = tx.prepare("SELECT node_id, status_json FROM nodes")?;
-                let mapped = stmt.query_map([], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
+                let mapped =
+                    stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
                 let mut list = Vec::new();
                 for r in mapped {
                     list.push(r?);
@@ -627,7 +687,8 @@ impl SqliteStore {
                     .local_default_model
                     .clone()
                     .or_else(|| snap.default_model.clone());
-                if status.supported_models != next_supported || status.default_model != next_default {
+                if status.supported_models != next_supported || status.default_model != next_default
+                {
                     status.supported_models = next_supported;
                     status.default_model = next_default;
                     let rv = Self::next_resource_version(&tx)?;
@@ -670,6 +731,7 @@ impl SqliteStore {
             let spec: NodeSpec = serde_json::from_str(&spec_json)?;
             let status: NodeStatus = serde_json::from_str(&status_json)?;
             let mut meta = ObjectMeta::new(node_id, ResourceVersion::new(rv));
+            meta.labels = spec.labels.clone();
             meta.updated_at = status.last_heartbeat_at;
             nodes.push(Node {
                 metadata: meta,
@@ -695,6 +757,7 @@ impl SqliteStore {
                 let spec: NodeSpec = serde_json::from_str(&spec_json)?;
                 let status: NodeStatus = serde_json::from_str(&status_json)?;
                 let mut meta = ObjectMeta::new(node_id.as_str(), ResourceVersion::new(rv as u64));
+                meta.labels = spec.labels.clone();
                 meta.updated_at = status.last_heartbeat_at;
                 Ok(Some(Node {
                     metadata: meta,
@@ -711,32 +774,168 @@ impl SqliteStore {
         node_id: &NodeId,
         patch: PatchNodeSpecRequest,
     ) -> Result<Node, StoreError> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
-        let mut node = Self::load_node_in_tx(&tx, node_id)?
-            .ok_or_else(|| StoreError::NotFound(format!("node {node_id}")))?;
-        if let Some(unsched) = patch.unschedulable {
-            node.spec.unschedulable = unsched;
+        let mut events_to_publish = Vec::new();
+        let mut reconcile_notices = Vec::new();
+        let mut dispatches = Vec::new();
+        let node = {
+            let mut conn = self.conn.lock().expect("store mutex poisoned");
+            let tx = conn.transaction()?;
+            let mut node = Self::load_node_in_tx(&tx, node_id)?
+                .ok_or_else(|| StoreError::NotFound(format!("node {node_id}")))?;
+            let should_reschedule = patch.unschedulable == Some(false) || patch.taints.is_some();
+            if let Some(unsched) = patch.unschedulable {
+                node.spec.unschedulable = unsched;
+            }
+            if let Some(prompt_override) = patch.node_prompt_override {
+                node.spec.node_prompt_override = prompt_override;
+            }
+            if let Some(taints) = patch.taints {
+                for t in &taints {
+                    t.validate()?;
+                }
+                node.spec.taints = taints;
+            }
+            let mut perms_modified = false;
+            if let Some(granted) = patch.granted_permissions {
+                node.spec.granted_permissions = granted;
+                perms_modified = true;
+            }
+            if let Some(ws_perms) = patch.workspace_permissions {
+                node.spec.workspace_permissions = ws_perms;
+                perms_modified = true;
+            }
+            if perms_modified {
+                Self::prune_node_and_pinned_sessions_in_tx(&tx, &mut node, None, true)?;
+            } else {
+                Self::save_node_spec_in_tx(&tx, &mut node)?;
+            }
+            Self::evict_untolerated_no_execute_in_tx(
+                &tx,
+                node_id,
+                &node.status.effective_taints,
+                &mut events_to_publish,
+                &mut reconcile_notices,
+            )?;
+            if should_reschedule {
+                dispatches = Self::schedule_pending_in_tx(&tx, &mut events_to_publish)?;
+            }
+            tx.commit()?;
+            node
+        };
+        for notice in reconcile_notices {
+            let _ = self.reconcile_tx.send(notice);
         }
-        if let Some(prompt_override) = patch.node_prompt_override {
-            node.spec.node_prompt_override = prompt_override;
+        self.publish_events(events_to_publish);
+        if !dispatches.is_empty() {
+            self.publish_dispatches(dispatches);
         }
-        let mut perms_modified = false;
-        if let Some(granted) = patch.granted_permissions {
-            node.spec.granted_permissions = granted;
-            perms_modified = true;
-        }
-        if let Some(ws_perms) = patch.workspace_permissions {
-            node.spec.workspace_permissions = ws_perms;
-            perms_modified = true;
-        }
-        if perms_modified {
-            Self::prune_node_and_pinned_sessions_in_tx(&tx, &mut node, None, true)?;
-        } else {
-            Self::save_node_spec_in_tx(&tx, &mut node)?;
-        }
-        tx.commit()?;
         Ok(node)
+    }
+
+    fn evict_untolerated_no_execute_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        node_id: &NodeId,
+        effective_taints: &[Taint],
+        events_out: &mut Vec<SessionEventEnvelope>,
+        reconcile_out: &mut Vec<ReconcileNotice>,
+    ) -> Result<(), StoreError> {
+        if !effective_taints
+            .iter()
+            .any(|t| t.effect == TaintEffect::NoExecute)
+        {
+            return Ok(());
+        }
+
+        let active_rows: Vec<(String, String)> = {
+            let mut stmt = tx.prepare(
+                "SELECT activation_id, session_id FROM activations
+                 WHERE assigned_node = ?1
+                   AND phase IN ('scheduled', 'running', 'waiting_for_interaction')",
+            )?;
+            let rows = stmt.query_map(params![node_id.as_str()], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            let mut list = Vec::new();
+            for r in rows {
+                list.push(r?);
+            }
+            list
+        };
+
+        for (act_id_str, sess_id_str) in active_rows {
+            let sess_id = SessionId::new(sess_id_str);
+            let act_id = ActivationId::new(act_id_str);
+            let (Some(mut session), Some(mut act)) = (
+                Self::load_session_in_tx(tx, &sess_id)?,
+                Self::load_activation_in_tx(tx, &act_id)?,
+            ) else {
+                continue;
+            };
+            if tolerates_no_execute_taints(effective_taints, &session.spec.tolerations) {
+                continue;
+            }
+            act.spec.desired_phase = DesiredActivationPhase::Cancelled;
+            act.status.phase = ActivationPhase::Cancelling;
+            Self::save_activation_in_tx(tx, &mut act)?;
+
+            if session.spec.scheduling.is_floating()
+                && session.status.bound_node_id.as_ref() == Some(node_id)
+            {
+                session.status.bound_node_id = None;
+            }
+            let ev = Self::append_event_in_tx(
+                tx,
+                &sess_id,
+                Some(act_id.clone()),
+                None,
+                None,
+                SessionEvent::ActivationCancellationRequested,
+            )?;
+            session.status.event_count = ev.event_seq.value() + 1;
+            events_out.push(ev);
+            Self::save_session_in_tx(tx, &mut session)?;
+
+            if !reconcile_out
+                .iter()
+                .any(|n| n.activation_id == act_id && n.node_id == *node_id)
+            {
+                reconcile_out.push(ReconcileNotice {
+                    node_id: node_id.clone(),
+                    session_id: sess_id,
+                    activation_id: act_id,
+                    lease_epoch: act.status.lease_epoch,
+                    desired_phase: DesiredActivationPhase::Cancelled,
+                    interaction_responses: act.spec.interaction_responses.clone(),
+                });
+            }
+        }
+
+        let bound_floating: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT session_id FROM sessions
+                 WHERE scheduling_mode = 'floating'
+                   AND bound_node_id = ?1",
+            )?;
+            let rows = stmt.query_map(params![node_id.as_str()], |r| r.get::<_, String>(0))?;
+            let mut list = Vec::new();
+            for r in rows {
+                list.push(r?);
+            }
+            list
+        };
+        for sid_str in bound_floating {
+            let sid = SessionId::new(sid_str);
+            if let Some(mut session) = Self::load_session_in_tx(tx, &sid)? {
+                if session.status.active_activation_id.is_none()
+                    && !tolerates_no_execute_taints(effective_taints, &session.spec.tolerations)
+                {
+                    session.status.bound_node_id = None;
+                    Self::save_session_in_tx(tx, &mut session)?;
+                }
+            }
+        }
+
+        Ok(())
     }
 
     pub fn delete_node(&self, node_id: &NodeId) -> Result<Node, StoreError> {

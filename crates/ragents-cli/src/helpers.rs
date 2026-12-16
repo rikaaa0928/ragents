@@ -7,17 +7,46 @@ use ragents_protocol::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+pub fn parse_kv_pairs(raw: &[String], flag_name: &str) -> Result<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    for item in raw {
+        let (k, v) = item.split_once('=').ok_or_else(|| {
+            anyhow!("{flag_name} entry must be in 'key=value' format, got '{item}'")
+        })?;
+        let key = k.trim();
+        if key.is_empty() {
+            bail!("{flag_name} key cannot be empty in '{item}'");
+        }
+        map.insert(key.to_string(), v.trim().to_string());
+    }
+    Ok(map)
+}
+
+pub fn parse_taints(raw: &[String]) -> Result<Vec<Taint>> {
+    raw.iter()
+        .map(|s| parse_taint_str(s).map_err(|e| anyhow!(e.to_string())))
+        .collect()
+}
+
+pub fn parse_tolerations(raw: &[String]) -> Result<Vec<Toleration>> {
+    raw.iter()
+        .map(|s| parse_toleration_str(s).map_err(|e| anyhow!(e.to_string())))
+        .collect()
+}
+
 pub fn build_scheduling_mode(
     node: Option<String>,
     workdir: Option<PathBuf>,
     floating: bool,
+    node_selectors: &[String],
 ) -> Result<SchedulingMode> {
-    if floating {
+    let selector = parse_kv_pairs(node_selectors, "--node-selector")?;
+    if floating || !selector.is_empty() {
         if node.is_some() || workdir.is_some() {
-            bail!("--floating cannot be combined with --node or --workdir");
+            bail!("--floating / --node-selector cannot be combined with --node or --workdir");
         }
         return Ok(SchedulingMode::Floating {
-            node_selector: BTreeMap::new(),
+            node_selector: selector,
         });
     }
 

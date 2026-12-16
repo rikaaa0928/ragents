@@ -16,10 +16,7 @@ use serde_json::json;
 use std::{
     collections::{HashMap, VecDeque},
     net::SocketAddr,
-    sync::{
-        atomic::AtomicU64,
-        Arc, Mutex,
-    },
+    sync::{atomic::AtomicU64, Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::net::TcpListener;
@@ -109,7 +106,11 @@ pub struct ApiServerState {
 
 impl ApiServerState {
     pub fn new(store: SqliteStore, lease_ttl_ms: u64) -> Self {
-        Self::new_with_catalog(store, lease_ttl_ms, Arc::new(ClusterModelCatalog::from_env()))
+        Self::new_with_catalog(
+            store,
+            lease_ttl_ms,
+            Arc::new(ClusterModelCatalog::from_env()),
+        )
     }
 
     pub fn new_with_catalog(

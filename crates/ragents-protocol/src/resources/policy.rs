@@ -95,6 +95,10 @@ pub struct PermissionPolicyLayer {
     pub http_hosts: Option<RuleSet<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command_work_dir: Option<RuleSet<String>>,
+    /// Non-interactive guard: when `Some(true)`, any capability check that would otherwise
+    /// require interactive approval (`Ask`) is immediately rejected (`Deny`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deny_on_ask: Option<bool>,
 }
 
 impl PermissionPolicyLayer {
@@ -109,6 +113,7 @@ impl PermissionPolicyLayer {
             && rs_empty(&self.file_write)
             && rs_empty(&self.http_hosts)
             && rs_empty(&self.command_work_dir)
+            && self.deny_on_ask.is_none()
     }
 
     pub fn grant_capability(&mut self, cap: &CapabilityRequest) {
@@ -190,21 +195,32 @@ impl PermissionPolicyLayer {
             }
         }
         let mut changed = self.prune_redundant_with_write_denies(&combined_write_denies);
-        changed |= prune_ruleset_against(&mut self.file_read, &higher.file_read, PolicyRuleKind::Path);
         changed |=
-            prune_ruleset_against(&mut self.file_write, &higher.file_write, PolicyRuleKind::Path);
+            prune_ruleset_against(&mut self.file_read, &higher.file_read, PolicyRuleKind::Path);
+        changed |= prune_ruleset_against(
+            &mut self.file_write,
+            &higher.file_write,
+            PolicyRuleKind::Path,
+        );
         changed |= prune_ruleset_against(
             &mut self.command_work_dir,
             &higher.command_work_dir,
             PolicyRuleKind::Path,
         );
-        changed |=
-            prune_ruleset_against(&mut self.http_hosts, &higher.http_hosts, PolicyRuleKind::Host);
+        changed |= prune_ruleset_against(
+            &mut self.http_hosts,
+            &higher.http_hosts,
+            PolicyRuleKind::Host,
+        );
         changed |= prune_read_allows_covered_by_write(
             &mut self.file_read,
             higher.file_write.as_ref(),
             &combined_write_denies,
         );
+        if self.deny_on_ask.is_some() && self.deny_on_ask == higher.deny_on_ask {
+            self.deny_on_ask = None;
+            changed = true;
+        }
         changed
     }
 
@@ -240,6 +256,9 @@ impl PermissionPolicyLayer {
         merge_ruleset(&mut self.file_write, &other.file_write);
         merge_ruleset(&mut self.http_hosts, &other.http_hosts);
         merge_ruleset(&mut self.command_work_dir, &other.command_work_dir);
+        if let Some(deny_on_ask) = other.deny_on_ask {
+            self.deny_on_ask = Some(deny_on_ask);
+        }
     }
 
     /// Removes `rule` from the specified `category` (`file_read`, `file_write`, `http_hosts`, `command_work_dir`)
@@ -427,9 +446,9 @@ fn prune_rule_list_internal(list_opt: &mut Option<Vec<String>>, kind: PolicyRule
 
     let mut deduped: Vec<String> = Vec::with_capacity(normalized.len());
     for item in normalized {
-        let already_eq = deduped
-            .iter()
-            .any(|existing| rule_subsumes(kind, existing, &item) && rule_subsumes(kind, &item, existing));
+        let already_eq = deduped.iter().any(|existing| {
+            rule_subsumes(kind, existing, &item) && rule_subsumes(kind, &item, existing)
+        });
         if !already_eq {
             deduped.push(item);
         }

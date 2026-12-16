@@ -312,6 +312,26 @@ impl CoreHost for DaemonCoreHost {
         usage: Option<Usage>,
         drain_realtime: bool,
     ) -> Result<CommitModelOutputResult, CoreError> {
+        self.commit_model_output_with_drain_timed(
+            turn_id,
+            response_id,
+            items,
+            usage,
+            drain_realtime,
+            None,
+        )
+        .await
+    }
+
+    async fn commit_model_output_with_drain_timed(
+        &self,
+        turn_id: &TurnId,
+        response_id: Option<String>,
+        items: Vec<Item>,
+        usage: Option<Usage>,
+        drain_realtime: bool,
+        duration_ms: Option<u64>,
+    ) -> Result<CommitModelOutputResult, CoreError> {
         let (batch_seq, drained_realtime) = self
             .tunnel
             .commit_batch_with_drain(
@@ -322,7 +342,11 @@ impl CoreHost for DaemonCoreHost {
                 Some(turn_id.clone()),
                 response_id.clone(),
                 items,
-                BatchCompanionEvent::TurnCompleted { response_id, usage },
+                BatchCompanionEvent::TurnCompleted {
+                    response_id,
+                    usage,
+                    duration_ms,
+                },
                 drain_realtime,
             )
             .await
@@ -343,7 +367,13 @@ impl CoreHost for DaemonCoreHost {
         items: Vec<Item>,
     ) -> Result<BatchSeq, CoreError> {
         self.commit_tool_output_with_placeholder(
-            turn_id, call_id, tool_name, success, duration_ms, None, items,
+            turn_id,
+            call_id,
+            tool_name,
+            success,
+            duration_ms,
+            None,
+            items,
         )
         .await
     }
@@ -420,7 +450,11 @@ impl CoreHost for DaemonCoreHost {
             &capability,
         ) || original_path.as_ref().is_some_and(|orig| {
             let exact_cap = capability.with_override_path(Some(orig.as_path()));
-            is_capability_explicitly_denied(&self.effective_policy, &self.workspace_root, &exact_cap)
+            is_capability_explicitly_denied(
+                &self.effective_policy,
+                &self.workspace_root,
+                &exact_cap,
+            )
         }) {
             return Ok(PermissionOutcome::Denied {
                 reason: format!("Denied by permission policy for {capability:?}"),
@@ -502,6 +536,13 @@ impl CoreHost for DaemonCoreHost {
             PolicyEvalResult::Deny => Ok(PermissionOutcome::Denied {
                 reason: format!("Denied by permission policy for {capability:?}"),
             }),
+            PolicyEvalResult::Ask if self.effective_policy.deny_on_ask == Some(true) => {
+                Ok(PermissionOutcome::Denied {
+                    reason: format!(
+                        "Denied by non-interactive policy (deny_on_ask=true) for {capability:?}"
+                    ),
+                })
+            }
             PolicyEvalResult::Ask => {
                 let _ask_guard = tokio::select! {
                     guard = self.permission_ask_lock.lock() => guard,

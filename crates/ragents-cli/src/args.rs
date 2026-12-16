@@ -65,14 +65,26 @@ pub enum Commands {
     Daemon {
         #[arg(long)]
         config: Option<PathBuf>,
-        #[arg(long, default_value = "node_local")]
-        node_id: String,
+        /// Override node_id from daemon config (defaults to config's node_id, or 'node_local' if no config is loaded)
+        #[arg(long)]
+        node_id: Option<String>,
         /// Override automatic `/v1/models` discovery on the daemon (default: true)
         #[arg(long)]
         auto_discover_models: Option<bool>,
         /// Comma-separated allowed parent directories for session `workspace_path` (e.g. `/a/b/c,/a/b/d`, `/tmp` is always included)
         #[arg(long)]
         allowed_workspace_dirs: Option<String>,
+        /// Additional node labels (`key=value`, repeatable)
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Additional node taints (`key[=value][:no_schedule|prefer_no_schedule|no_execute]`, repeatable)
+        #[arg(long = "taint")]
+        taints: Vec<String>,
+    },
+    /// Manage main-daemon-supervised process-only parallel daemon profiles
+    Parallel {
+        #[command(subcommand)]
+        cmd: ParallelSubcommand,
     },
     /// Inspect cluster nodes and their supported models
     Node {
@@ -103,6 +115,18 @@ pub enum Commands {
         /// Explicitly mark session as Floating (no node/workdir binding)
         #[arg(long, default_value_t = false)]
         floating: bool,
+        /// Floating node selector label filter (`key=value`, repeatable)
+        #[arg(long = "node-selector")]
+        node_selectors: Vec<String>,
+        /// Session toleration for tainted nodes (`key[=value][:effect]`, `key:exists`, or `*`, repeatable)
+        #[arg(long = "toleration")]
+        tolerations: Vec<String>,
+        /// Session label (`key=value`, repeatable)
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Non-interactive guard: convert any Ask permission result directly into Deny
+        #[arg(long, default_value_t = false)]
+        deny_on_ask: bool,
         /// Model name (must be in target node's supported_models)
         #[arg(long)]
         model: Option<String>,
@@ -160,9 +184,96 @@ pub enum Commands {
 #[derive(Debug, Subcommand)]
 pub enum NodeSubcommand {
     List,
-    Get { node_id: String },
+    Get {
+        node_id: String,
+    },
     #[command(alias = "rm", alias = "remove")]
-    Delete { node_id: String },
+    Delete {
+        node_id: String,
+    },
+    /// Update control-plane taints on a node
+    Taint {
+        node_id: String,
+        /// Taints in `key[=value][:no_schedule|prefer_no_schedule|no_execute]` format
+        #[arg(value_name = "TAINT")]
+        taints: Vec<String>,
+        /// Replace all existing control-plane taints instead of merging by key+effect
+        #[arg(long, default_value_t = false)]
+        replace: bool,
+        /// Clear all control-plane taints
+        #[arg(long, default_value_t = false)]
+        clear: bool,
+        /// Remove control-plane taints matching a key (repeatable)
+        #[arg(long = "remove")]
+        remove_keys: Vec<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ParallelSubcommand {
+    /// Scaffold a new isolated parallel daemon profile under a trusted root
+    Init {
+        profile: String,
+        /// Parent directory for parallel profiles (defaults to main config's first trusted root or ~/.config/ragents-daemon)
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// Explicit node_id for the parallel profile (defaults to `<main_node_id>-<profile>` or `parallel-<profile>`)
+        #[arg(long)]
+        node_id: Option<String>,
+        /// Initial taint(s) (`key[=value][:effect]`, defaults to `ragents.io/parallel=<profile>:no_schedule`)
+        #[arg(long = "taint")]
+        taints: Vec<String>,
+        /// Additional allowed workspace directories for this profile
+        #[arg(long = "workdir")]
+        workdirs: Vec<PathBuf>,
+        /// Node labels (`key=value`, repeatable)
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        /// Optional default model name
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional main daemon config path used for inheriting server_url / trusted_roots
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// List discovered parallel profiles and their live supervisor status
+    List {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Show detailed status from the main daemon's parallel supervisor
+    Status {
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Ask the main daemon's parallel supervisor to start a trusted parallel profile
+    Start {
+        profile: String,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Ask the main daemon's parallel supervisor to stop a running parallel profile
+    Stop {
+        profile: String,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// View the log file of a parallel profile
+    Logs {
+        profile: String,
+        #[arg(long, default_value_t = 100)]
+        tail: usize,
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -182,6 +293,14 @@ pub enum SessionSubcommand {
         workdir: Option<PathBuf>,
         #[arg(long, default_value_t = false)]
         floating: bool,
+        #[arg(long = "node-selector")]
+        node_selectors: Vec<String>,
+        #[arg(long = "toleration")]
+        tolerations: Vec<String>,
+        #[arg(long = "label")]
+        labels: Vec<String>,
+        #[arg(long, default_value_t = false)]
+        deny_on_ask: bool,
         #[arg(long)]
         model: Option<String>,
         #[arg(long)]
@@ -213,6 +332,12 @@ pub enum SessionSubcommand {
         system_prompt: Option<String>,
         #[arg(long, value_enum)]
         phase: Option<CliDesiredSessionPhase>,
+        #[arg(long = "toleration")]
+        tolerations: Vec<String>,
+        #[arg(long, default_value_t = false)]
+        clear_tolerations: bool,
+        #[arg(long)]
+        deny_on_ask: Option<bool>,
     },
 }
 

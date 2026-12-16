@@ -160,14 +160,37 @@ default = "ask"
 # timeout_ms = 2000
 # fail_policy = "fail_closed"      # fail_closed | fail_open
 # config = {}
+
+# ============================================================================
+# 6. 节点污点、隔离扩展目录与主控平行 Daemon（仅 process 模式）
+# ============================================================================
+# strict_extensions_dir = true     # 严格仅从本机 extensions_dir 解析，不回退 /etc 或 ~/.config/ragents/wasm
+# [default_permissions]
+# deny_on_ask = true               # 非交互模式：任何原本触发 Ask 的请求直接拒绝，不阻塞
+#
+# [[taints]]
+# key = "ragents.io/parallel"
+# value = "exp-1"
+# effect = "no_schedule"           # no_schedule | prefer_no_schedule | no_execute
+#
+# [parallel]
+# enabled = true
+# trusted_roots = ["~/.config/ragents-daemon"]
+# max_daemons = 8
+# [parallel.security]
+# enforced_read_deny = ["~/.ssh", "~/.aws", "~/.gnupg"]
+# enforced_write_deny = ["/etc", "/usr"]
+# allow_host_network = true
 ```
 
 ---
 
-## 4. 多级配置优先级与权限合并规则
+## 4. 默认配置目录、多级优先级与权限合并规则
 
-1. **模型与参数**：`队列消息 model_override` $\succ$ `SessionSpec.model` $\succ$ `daemon.toml default_model` $\succ$ `集群 default_model`；后端连接凭据优先匹配节点本地 `[models.<name>]`，再回退至经安全隧道获取的集群 `ResolvedModelProvider`。
-2. **WASM 扩展**：以 `daemon.toml` `[[extensions]]` 为基线字典，`SessionSpec.extensions` 按 `name` 合并或覆盖 `enabled` / `config` / `allowed_dirs` / `filter_env`；本地 `.wasm` 磁盘路径仅由节点 `extensions_dir` 解析。
-3. **五层权限合并顺序（以 `api-server` 为 SSOT）**：
-   `内置三层受控目录 (workspace_root / extra_tmp_dirs / session_tmp_dir)` $\rightarrow$ `NodeSpec.base_permissions` $\rightarrow$ `NodeSpec.granted_permissions` $\rightarrow$ `NodeSpec.workspace_permissions[workspace_root]` $\rightarrow$ `SessionSpec.permissions`（同时合并启用扩展的 `allowed_dirs` 只读许可与运行时 `AllowOnce`/`AllowActivation` 内存授权）。
-4. **单规则集判定原则**：`deny` 绝对最高（其中 `file_read.deny` 在策略层、WASI 层及 OS 内核沙箱层均不可绕过） $\succ$ `allow`（同路径及未禁止子树的 `file_write.allow` 自动覆盖 `file_read`） $\succ$ `default`（默认 `ask`）。
+1. **默认配置文件加载**：`ragents apiserver`（未传 `--config`）按 `$RAGENTS_APISERVER_CONFIG` $\rightarrow$ `$RAGENTS_CONFIG_DIR/apiserver.toml` $\rightarrow$ `$XDG_CONFIG_HOME/ragents/apiserver.toml` $\rightarrow$ `~/.config/ragents/apiserver.toml` $\rightarrow$ `/etc/ragents/apiserver.toml` 自动发现；`ragents daemon`（未传 `--config`）按 `$RAGENTS_DAEMON_CONFIG` $\rightarrow$ 同目录顺序自动发现 `daemon.toml`，并支持以 `daemon.toml` 所在目录为基准解析相对路径。
+2. **模型与参数**：`队列消息 model_override` $\succ$ `SessionSpec.model` $\succ$ `daemon.toml default_model` $\succ$ `集群 default_model`；后端连接凭据优先匹配节点本地 `[models.<name>]`，再回退至经安全隧道获取的集群 `ResolvedModelProvider`。
+3. **WASM 扩展**：以 `daemon.toml` `[[extensions]]` 为基线字典，`SessionSpec.extensions` 按 `name` 合并或覆盖 `enabled` / `config` / `allowed_dirs` / `filter_env`；本地 `.wasm` 磁盘路径仅由节点 `extensions_dir` 解析（配置 `strict_extensions_dir = true` 或显式设置 `extensions_dir` 时严格隔离不回退公共目录）。
+4. **五层权限合并顺序（以 `api-server` 为 SSOT）**：
+   `内置三层受控目录 (workspace_root / extra_tmp_dirs / session_tmp_dir)` $\rightarrow$ `NodeSpec.base_permissions` $\rightarrow$ `NodeSpec.granted_permissions` $\rightarrow$ `NodeSpec.workspace_permissions[workspace_root]` $\rightarrow$ `SessionSpec.permissions`（同时合并启用扩展的 `allowed_dirs` 只读许可与运行时 `AllowOnce`/`AllowActivation` 内存授权）。任一层存在 `deny_on_ask = true` 时强制关闭人工交互等待。
+5. **单规则集判定原则**：`deny` 绝对最高（其中 `file_read.deny` 在策略层、WASI 层及 OS 内核沙箱层均不可绕过） $\succ$ `allow`（同路径及未禁止子树的 `file_write.allow` 自动覆盖 `file_read`） $\succ$ `default`（默认 `ask`）。
+6. **主从平行 Daemon 生命周期与安全天花板**：主 Daemon 经受控 UDS（`parallel-supervisor.sock`）以 `process` 模式托管 `trusted_roots/<profile>/daemon.toml`，自动清洗子进程环境变量（重写 `HOME`/`XDG_*`/`TMPDIR` 隔离到 profile 目录，清理多余 `RAGENTS_*`），并在内存合并强制 `parallel.security` 的拒绝边界与独立 `node_id` 防碰撞校验；`ragents parallel init|list|status|start|stop|logs` 可直接脚手架生成并管理各实验节点。

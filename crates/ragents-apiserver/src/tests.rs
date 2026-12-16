@@ -50,6 +50,7 @@ fn test_pinned_session_never_migrates_across_nodes() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("edit main.rs")),
         })
@@ -102,6 +103,7 @@ fn test_floating_session_failover_and_fencing_token() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("analyze algorithm")),
         })
@@ -135,6 +137,7 @@ fn test_floating_session_failover_and_fencing_token() {
             BatchCompanionEvent::TurnCompleted {
                 response_id: Some("resp_stale".to_string()),
                 usage: None,
+                duration_ms: None,
             },
         )
         .expect_err("stale lease_epoch must fail");
@@ -168,6 +171,7 @@ fn test_floating_session_failover_and_fencing_token() {
             BatchCompanionEvent::TurnCompleted {
                 response_id: Some("resp_ok".to_string()),
                 usage: None,
+                duration_ms: None,
             },
         )
         .expect("node_b commit batch");
@@ -205,6 +209,7 @@ fn test_cross_session_source_lineage_context_resolution() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("turn 1 user")),
         })
@@ -224,6 +229,7 @@ fn test_cross_session_source_lineage_context_resolution() {
             BatchCompanionEvent::TurnCompleted {
                 response_id: Some("r1".to_string()),
                 usage: None,
+                duration_ms: None,
             },
         )
         .expect("commit parent output");
@@ -249,6 +255,7 @@ fn test_cross_session_source_lineage_context_resolution() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("child follow-up")),
         })
@@ -281,6 +288,7 @@ fn test_deferred_queued_activation_batch_and_atomic_withdrawal() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("turn 1 running")),
         })
@@ -356,12 +364,7 @@ fn test_deferred_queued_activation_batch_and_atomic_withdrawal() {
     assert_eq!(rt_withdrawn.realtime_count, 0);
 
     let (drained, _) = store
-        .drain_realtime_messages(
-            &SessionId::new("sess_withdraw_1"),
-            &act1_id,
-            epoch1,
-            None,
-        )
+        .drain_realtime_messages(&SessionId::new("sess_withdraw_1"), &act1_id, epoch1, None)
         .expect("drain realtime");
     assert!(drained.items.is_empty());
 
@@ -434,6 +437,7 @@ fn test_running_activation_grace_period_and_reconnect_reconciliation() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("long running task")),
         })
@@ -458,10 +462,7 @@ fn test_running_activation_grace_period_and_reconnect_reconciliation() {
     store
         .patrol_expired_leases(t_blip)
         .expect("patrol at 20s blip");
-    let node = store
-        .get_node(&NodeId::new("node_wan"))
-        .unwrap()
-        .unwrap();
+    let node = store.get_node(&NodeId::new("node_wan")).unwrap().unwrap();
     assert_eq!(node.status.phase, NodePhase::NotReady);
     let act = store.get_activation(&act_id).unwrap().unwrap();
     assert_eq!(act.status.phase, ActivationPhase::Running);
@@ -512,10 +513,7 @@ fn test_running_activation_grace_period_and_reconnect_reconciliation() {
         )
         .expect("reconnect after daemon restart");
     let act_after_restart = store.get_activation(&act_id).unwrap().unwrap();
-    assert_eq!(
-        act_after_restart.status.phase,
-        ActivationPhase::Interrupted
-    );
+    assert_eq!(act_after_restart.status.phase, ActivationPhase::Interrupted);
 }
 
 #[test]
@@ -541,6 +539,7 @@ fn test_context_and_events_full_vs_view_mode_placeholders() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("inspect image")),
         })
@@ -681,7 +680,10 @@ async fn test_cluster_model_catalog_discovery_node_merge_and_refresh() {
     };
     let catalog = Arc::new(ClusterModelCatalog::from_config(apiserver_cfg));
     let store = SqliteStore::open_in_memory().unwrap();
-    catalog.refresh(Some(&store)).await.expect("initial refresh");
+    catalog
+        .refresh(Some(&store))
+        .await
+        .expect("initial refresh");
 
     // Node 1 inherits cluster models; Node 2 keeps only local models (plus overrides cluster-alpha? No, isolate Node 2).
     store
@@ -738,7 +740,10 @@ async fn test_cluster_model_catalog_discovery_node_merge_and_refresh() {
         .get_node(&NodeId::new("node_isolated_local"))
         .unwrap()
         .unwrap();
-    assert_eq!(node2.status.supported_models, vec!["local-rocm".to_string()]);
+    assert_eq!(
+        node2.status.supported_models,
+        vec!["local-rocm".to_string()]
+    );
     assert_eq!(node2.status.default_model.as_deref(), Some("local-rocm"));
 
     let state = ApiServerState::new_with_catalog(store.clone(), 10_000, catalog.clone());
@@ -765,11 +770,21 @@ async fn test_cluster_model_catalog_discovery_node_merge_and_refresh() {
         .find(|m| m.id == "cluster-alpha")
         .unwrap();
     assert_eq!(alpha.source, ClusterModelSource::Cluster);
-    assert_eq!(alpha.available_on_nodes, vec![NodeId::new("node_cluster_inherit")]);
+    assert_eq!(
+        alpha.available_on_nodes,
+        vec![NodeId::new("node_cluster_inherit")]
+    );
     assert!(alpha.is_default);
-    let local_m = initial.models.iter().find(|m| m.id == "local-rocm").unwrap();
+    let local_m = initial
+        .models
+        .iter()
+        .find(|m| m.id == "local-rocm")
+        .unwrap();
     assert_eq!(local_m.source, ClusterModelSource::NodeLocal);
-    assert_eq!(local_m.available_on_nodes, vec![NodeId::new("node_isolated_local")]);
+    assert_eq!(
+        local_m.available_on_nodes,
+        vec![NodeId::new("node_isolated_local")]
+    );
 
     // Trigger refresh -> discovers cluster-gamma and propagates to node1!
     let refreshed: ClusterModelsResponse = http
@@ -854,6 +869,7 @@ async fn test_delete_disconnected_node_guards() {
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: None,
         })
@@ -892,7 +908,10 @@ async fn test_delete_disconnected_node_guards() {
         .await
         .unwrap();
     assert_eq!(ok_del.status(), reqwest::StatusCode::OK);
-    assert!(store.get_node(&NodeId::new("node_evict")).unwrap().is_none());
+    assert!(store
+        .get_node(&NodeId::new("node_evict"))
+        .unwrap()
+        .is_none());
 
     cancel.cancel();
 }
@@ -929,6 +948,7 @@ fn test_automatic_permission_pruning_across_scopes() {
                 extensions: vec![],
                 permissions: anima_sess_perms,
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("run")),
         })
@@ -958,6 +978,7 @@ fn test_automatic_permission_pruning_across_scopes() {
                 extensions: vec![],
                 permissions: moss_sess_perms,
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: None,
         })
@@ -984,6 +1005,7 @@ fn test_automatic_permission_pruning_across_scopes() {
                 extensions: vec![],
                 permissions: float_perms,
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: None,
         })
@@ -1184,6 +1206,7 @@ fn test_write_grant_prunes_lower_read_respecting_write_deny() {
                 extensions: vec![],
                 permissions: sess_perms,
                 extra_tmp_dirs: vec![],
+                tolerations: vec![],
             },
             initial_message: None,
         })
@@ -1241,6 +1264,7 @@ fn test_session_loads_recent_three_ancestor_session_ids() {
         extensions: vec![],
         permissions: PermissionPolicyLayer::default(),
         extra_tmp_dirs: vec![],
+        tolerations: vec![],
     };
 
     // s0 (root) -> s1 (ContinuedFrom s0)
@@ -1324,13 +1348,208 @@ fn test_session_loads_recent_three_ancestor_session_ids() {
     let s4_id = SessionId::new(roll_s4.continued_session.metadata.id);
 
     // s4 must carry ONLY the most recent 3 working ancestors [s3, s2, s1], omitting s0 & compaction workers!
-    let expected = vec![SessionId::new("sess_anc_3"), s2_id, SessionId::new("sess_anc_1")];
-    assert_eq!(roll_s4.continued_session.status.ancestor_session_ids, expected);
+    let expected = vec![
+        SessionId::new("sess_anc_3"),
+        s2_id,
+        SessionId::new("sess_anc_1"),
+    ];
+    assert_eq!(
+        roll_s4.continued_session.status.ancestor_session_ids,
+        expected
+    );
     let reloaded = store.get_session(&s4_id).unwrap().unwrap();
     assert_eq!(reloaded.status.ancestor_session_ids, expected);
     let listed = store.list_sessions().unwrap();
-    let s4_listed = listed.into_iter().find(|s| s.metadata.id == s4_id.as_str()).unwrap();
+    let s4_listed = listed
+        .into_iter()
+        .find(|s| s.metadata.id == s4_id.as_str())
+        .unwrap();
     assert_eq!(s4_listed.status.ancestor_session_ids, expected);
 }
 
+#[test]
+fn test_taints_and_tolerations_scheduling_and_no_execute_eviction() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let mut reconcile_rx = store.subscribe_reconciles();
 
+    // 1. Register main clean node & parallel tainted node (NoSchedule) + soft-tainted node (PreferNoSchedule)
+    let mut exp_labels = BTreeMap::new();
+    exp_labels.insert(
+        "ragents.io/parallel-profile".to_string(),
+        "exp-1".to_string(),
+    );
+    store
+        .register_node_with_models_taints_and_running_activations(
+            NodeId::new("node_exp_1"),
+            "host".into(),
+            "linux".into(),
+            "x86_64".into(),
+            exp_labels,
+            vec![Taint::new(
+                "ragents.io/parallel",
+                Some("exp-1".into()),
+                TaintEffect::NoSchedule,
+            )],
+            vec!["gpt-4.1".into()],
+            false,
+            Some("gpt-4.1".into()),
+            None,
+            PermissionPolicyLayer::default(),
+            vec![],
+            vec!["/tmp".into()],
+            4,
+            30_000,
+            None,
+        )
+        .unwrap();
+
+    store
+        .register_node_with_models_taints_and_running_activations(
+            NodeId::new("node_prefer_avoid"),
+            "host".into(),
+            "linux".into(),
+            "x86_64".into(),
+            BTreeMap::new(),
+            vec![Taint::new(
+                "ragents.io/cost",
+                Some("high".into()),
+                TaintEffect::PreferNoSchedule,
+            )],
+            vec!["gpt-4.1".into()],
+            false,
+            Some("gpt-4.1".into()),
+            None,
+            PermissionPolicyLayer::default(),
+            vec![],
+            vec!["/tmp".into()],
+            4,
+            30_000,
+            None,
+        )
+        .unwrap();
+
+    // Untolerated Floating session skips node_exp_1 (NoSchedule) and falls onto node_prefer_avoid
+    let (s_normal, disp_normal) = store
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_taint_normal")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Floating {
+                    node_selector: BTreeMap::new(),
+                },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: None,
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![],
+                permissions: PermissionPolicyLayer::default(),
+                extra_tmp_dirs: vec![],
+                tolerations: vec![],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("hello")),
+        })
+        .unwrap();
+    assert_eq!(disp_normal.len(), 1);
+    assert_eq!(disp_normal[0].node_id, NodeId::new("node_prefer_avoid"));
+
+    // Clean node registers -> new untolerated session prefers clean node over PreferNoSchedule node
+    register_test_node(&store, "node_clean", vec!["gpt-4.1"], 30_000);
+    let (_s_clean, disp_clean) = store
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_taint_clean")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Floating {
+                    node_selector: BTreeMap::new(),
+                },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: None,
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![],
+                permissions: PermissionPolicyLayer::default(),
+                extra_tmp_dirs: vec![],
+                tolerations: vec![],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("prefer clean")),
+        })
+        .unwrap();
+    assert_eq!(disp_clean.len(), 1);
+    assert_eq!(disp_clean[0].node_id, NodeId::new("node_clean"));
+
+    // Experimental session with matching node_selector + toleration lands on node_exp_1
+    let mut sel = BTreeMap::new();
+    sel.insert(
+        "ragents.io/parallel-profile".to_string(),
+        "exp-1".to_string(),
+    );
+    let (s_exp, disp_exp) = store
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_taint_exp")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Floating { node_selector: sel },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: None,
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![],
+                permissions: PermissionPolicyLayer::default(),
+                extra_tmp_dirs: vec![],
+                tolerations: vec![
+                    parse_toleration_str("ragents.io/parallel=exp-1:no_schedule").unwrap(),
+                ],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("run exp")),
+        })
+        .unwrap();
+    assert_eq!(disp_exp.len(), 1);
+    assert_eq!(disp_exp[0].node_id, NodeId::new("node_exp_1"));
+
+    // Compaction preserves tolerations on both compaction_session and continued_session
+    let (roll, _) = store
+        .rollover_compacted_session(RolloverCompactedSessionRequest {
+            from_session_id: SessionId::new(s_exp.session.metadata.id.clone()),
+            from_activation_id: s_exp.spawned_activation_id.unwrap(),
+            turn_id: None,
+            lease_epoch: disp_exp[0].lease_epoch,
+            summarized_through_pos: ContextPos::new(0),
+            kept_from_pos: None,
+            kept_through_pos: None,
+            tokens_before: 1000,
+            compaction_prompt: "compact".into(),
+            summary_text: "summary".into(),
+            compaction_usage: None,
+        })
+        .unwrap();
+    assert_eq!(
+        roll.continued_session.spec.tolerations,
+        s_exp.session.spec.tolerations
+    );
+
+    // Untolerated NoExecute taint evicts running/scheduled activation on node_prefer_avoid
+    let norm_act_id = s_normal.spawned_activation_id.unwrap();
+    store
+        .patch_node(
+            &NodeId::new("node_prefer_avoid"),
+            PatchNodeSpecRequest {
+                taints: Some(vec![Taint::new("drain", None, TaintEffect::NoExecute)]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    let act_after = store.get_activation(&norm_act_id).unwrap().unwrap();
+    assert_eq!(act_after.status.phase, ActivationPhase::Cancelling);
+    assert_eq!(
+        act_after.spec.desired_phase,
+        DesiredActivationPhase::Cancelled
+    );
+    let notice = reconcile_rx
+        .try_recv()
+        .expect("expected NoExecute reconcile notice");
+    assert_eq!(notice.activation_id, norm_act_id);
+    assert_eq!(notice.desired_phase, DesiredActivationPhase::Cancelled);
+}

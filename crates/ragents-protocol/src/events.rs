@@ -187,6 +187,8 @@ pub enum SessionEvent {
         appended_batch_seq: Option<BatchSeq>,
         #[serde(skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         items: Vec<Item>,
     },

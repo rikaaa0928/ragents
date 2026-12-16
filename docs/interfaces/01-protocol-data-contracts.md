@@ -29,14 +29,18 @@
 
 ### 2.1 `Node`（计算节点）
 - **`NodeSpec`（静态基础与控制面增量分层）**：
-  - Daemon 注册上报（每次 `RegisterNode` 刷新）：`node_prompt`、`base_permissions: PermissionPolicyLayer`
-  - 控制面持久增量（跨 Daemon 重启保留）：`unschedulable`、`node_prompt_override`、`granted_permissions`（`AllowNode` 写入）、`workspace_permissions: BTreeMap<String, PermissionPolicyLayer>`（`AllowWorkspace` 写入）
-  - 计算方法：`effective_node_prompt()`（override 优先）与 `effective_permissions()`（`base_permissions` 合并 `granted_permissions` 并去重）
+  - Daemon 注册上报（每次 `RegisterNode` 刷新）：`labels: BTreeMap<String, String>`、`base_taints: Vec<Taint>`、`node_prompt`、`base_permissions: PermissionPolicyLayer`
+  - 控制面持久增量（跨 Daemon 重启保留）：`unschedulable`、`taints: Vec<Taint>`、`node_prompt_override`、`granted_permissions`（`AllowNode` 写入）、`workspace_permissions: BTreeMap<String, PermissionPolicyLayer>`（`AllowWorkspace` 写入）
+  - 计算方法：`effective_taints()`（`base_taints` 合并 `taints` 去重）、`effective_node_prompt()`（override 优先）与 `effective_permissions()`（`base_permissions` 合并 `granted_permissions` 并去重）
+- **`Taint` & `Toleration`（K8s 风格节点污点与容忍度调度）**：
+  - `Taint { key, value?, effect: TaintEffect }`，其中 `TaintEffect` 为 `no_schedule` | `prefer_no_schedule` | `no_execute`
+  - `Toleration { key?, operator: Equal | Exists, value?, effect? }`（全空或 `*` 匹配全部污点）
+  - 调度约束：`NoSchedule` 与 `NoExecute` 阻断未容忍的调度（含 `Pinned` 与 `Floating`）；`PreferNoSchedule` 作为优选降权排序依据（未容忍数最少优先）；控制面新增或修改 `NoExecute` 污点时立即驱逐不满足容忍度的节点上活跃激活（撤销租约并清空 `Floating.bound_node_id` 重调度）
 - **`NodeStatus`**：
   - `phase: NodePhase`（`ready` | `not_ready`）
   - `local_models`、`local_default_model`、`use_cluster_models`、`supported_models`、`default_model`
   - `installed_extensions`、`allowed_workspace_dirs`
-  - `effective_node_prompt`、`effective_permissions`
+  - `effective_taints`、`effective_node_prompt`、`effective_permissions`
   - `max_concurrent_runners`、`active_runners`、`last_heartbeat_at`、`lease_expires_at`
 - **工作区路径校验**：`is_workspace_path_allowed(workspace_path, allowed_dirs)` 结合 `normalize_and_resolve_workspace_path` 解决软链接（含 macOS `/private/tmp` $\leftrightarrow$ `/tmp` 等价性）及未创建子目录校验。
 
@@ -44,7 +48,7 @@
 - **`SchedulingMode`**（tagged `"mode"`）：
   - `Pinned { node_id: NodeId, workspace_path: PathBuf }`：严格绑定机器与绝对工作目录，永不漂移。
   - `Floating { node_selector: BTreeMap<String, String> }`：由 `api-server` 调度到健康节点；首轮以 `extra_tmp_dirs[0]`（若空则 `session_tmp_dir`）为 `workspace_root`，支持故障漂移。
-- **`SessionSpec`**：`scheduling`、`sources: Vec<SessionSource>`（`forked_from` / `derived_from` / `summary_of` / `continued_from`）、`producer: Option<ProducerRef>`、`desired_phase: DesiredSessionPhase`（`open` | `closed` | `archived`）、`system_prompt`、`model: Option<ModelRequestSpec>`、`extensions: Vec<ExtensionSpec>`、`permissions: PermissionPolicyLayer`、`extra_tmp_dirs: Vec<PathBuf>`。
+- **`SessionSpec`**：`scheduling`、`sources: Vec<SessionSource>`（`forked_from` / `derived_from` / `summary_of` / `continued_from`）、`producer: Option<ProducerRef>`、`desired_phase: DesiredSessionPhase`（`open` | `closed` | `archived`）、`system_prompt`、`model: Option<ModelRequestSpec>`、`extensions: Vec<ExtensionSpec>`、`permissions: PermissionPolicyLayer`、`extra_tmp_dirs: Vec<PathBuf>`、`tolerations: Vec<Toleration>`。
 - **`ModelRequestSpec`**：`name`、`temperature`、`max_output_tokens`、`reasoning: Option<ReasoningConfig>`、`built_in_tools: Vec<String>`（仅透传字符串数组给 OpenResponses 端点，核心不做特定工具名语义耦合）。
 - **`SessionCompactionInfo`**：记录 3-Session Rollover 链（`role: Working | CompactionWorker`、`generation`、`compacted_from_session_id`、`compaction_session_id`、`continued_in_session_id`）。
 - **`SessionStatus.ancestor_session_ids`**：由 `ragents-apiserver` 在读取与派发 `Working` 会话时自动沿 `compacted_from_session_id` 与 `continued_from` 回溯解析最近至多 **3 个**历史祖先工作会话 ID（跳过 `CompactionWorker`）；`ragents-daemon` 仅对其在本地实际存在的 `$TMPDIR` 目录自动继承沙箱读写/工作目录与 WASI preopen 权限（不触发父目录放宽，亦不改变 `Floating` 的 `workspace_root` 判定）。
@@ -78,7 +82,7 @@
 - **`SessionEvent`（`#[serde(tag = "type", rename_all = "snake_case")]`）**：
   - 会话：`SessionCreated`、`SessionSpecUpdated`、`SessionClosed`、`SessionArchived`、`SessionSpawned`、`SessionCompacted`
   - 激活：`ActivationSubmitted`、`ActivationScheduled`、`ActivationRescheduled`、`ActivationStarted`、`ActivationCancellationRequested`、`ActivationCompleted`、`ActivationFailed`、`ActivationCancelled`、`ActivationInterrupted`
-  - Turn 与流：`TurnStarted`、`ModelTextDelta`（瞬态，不落盘）、`ModelReasoningDelta`（瞬态，不落盘）、`TurnCompleted`
+  - Turn 与流：`TurnStarted`、`ModelTextDelta`（瞬态，不落盘）、`ModelReasoningDelta`（瞬态，不落盘）、`TurnCompleted { response_id?, appended_batch_seq?, usage?, duration_ms?, items }`
   - 工具与权限：`ToolCallStarted`、`ToolCallFinished`、`PermissionRequested`、`PermissionResolved`
   - 队列与后台进程：`RealtimeMessagesDrained`、`SessionQueueUpdated`、`BackgroundProcessStarted`、`BackgroundProcessExited`
 
@@ -98,11 +102,12 @@ pub struct PromptParts {
 `ConfigRevision` 基于规范化 JSON 计算 `cfg_sha256:{digest}`，包含 `system_prompt`、`prompt_parts`、`model`、`extensions`、`effective_tools`，**严格排除节点模型 `base_url` 与 `api_key` 等敏感凭证**。
 
 ### 3.2 `PermissionPolicyLayer` 与 `PermissionSnapshot`
-- **四维能力域（`RuleSet<String>` = `{ deny, allow, default }`）**：
+- **四维能力域（`RuleSet<String>` = `{ deny, allow, default }`）与非交互评测模式**：
   - `file_read`（路径通配/前缀匹配）
   - `file_write`（允许规则同步覆盖同路径及非 `file_read.deny` / `file_write.deny` 子树的读权限）
   - `http_hosts`（域名通配匹配）
   - `command_work_dir`（路径前缀匹配）
+  - `deny_on_ask: Option<bool>`：当合并结果在任一层为 `true` 时，任何原本进入 `Ask` 人工审批的请求直接以 `PermissionOutcome::Denied` 拒绝，绝不进入 `WaitingForInteraction`（适用于自动化无人值守批处理 / 评测流水线）。
 - **交互审批粒度（`PermissionDecision`）**：`deny` | `allow_once` | `allow_activation` | `allow_session` | `allow_workspace` | `allow_node`。
 - **审批附加语义（`PermissionResolutionSpec`）**：支持 `override_path: Option<PathBuf>`（调整授权目录）与 `message: Option<String>`（通常在 `deny` 时向 Agent 传递指导意见）。
 

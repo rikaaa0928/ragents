@@ -378,11 +378,18 @@ impl SqliteStore {
             )
             .optional()?;
         match row {
-            Some((rv, spec_json, status_json)) => Ok(Some(Node {
-                metadata: ObjectMeta::new(node_id.as_str(), ResourceVersion::new(rv as u64)),
-                spec: serde_json::from_str(&spec_json)?,
-                status: serde_json::from_str(&status_json)?,
-            })),
+            Some((rv, spec_json, status_json)) => {
+                let spec: NodeSpec = serde_json::from_str(&spec_json)?;
+                let status: NodeStatus = serde_json::from_str(&status_json)?;
+                let mut meta = ObjectMeta::new(node_id.as_str(), ResourceVersion::new(rv as u64));
+                meta.labels = spec.labels.clone();
+                meta.updated_at = status.last_heartbeat_at;
+                Ok(Some(Node {
+                    metadata: meta,
+                    spec,
+                    status,
+                }))
+            }
             None => Ok(None),
         }
     }
@@ -393,8 +400,10 @@ impl SqliteStore {
     ) -> Result<(), StoreError> {
         let rv = Self::next_resource_version(tx)?;
         node.metadata.resource_version = rv;
+        node.metadata.labels = node.spec.labels.clone();
         node.status.effective_node_prompt = node.spec.effective_node_prompt();
         node.status.effective_permissions = node.spec.effective_permissions();
+        node.status.effective_taints = node.spec.effective_taints();
         tx.execute(
             "UPDATE nodes SET resource_version = ?1, spec_json = ?2, status_json = ?3 WHERE node_id = ?4",
             params![
@@ -455,7 +464,10 @@ impl SqliteStore {
                 changed |= session
                     .spec
                     .permissions
-                    .prune_subsumed_by_with_write_denies(&n.spec.granted_permissions, &extra_write_denies);
+                    .prune_subsumed_by_with_write_denies(
+                        &n.spec.granted_permissions,
+                        &extra_write_denies,
+                    );
                 if let Some(ws_pol) = ws_pol_norm {
                     changed |= session
                         .spec
@@ -645,7 +657,8 @@ impl SqliteStore {
                                visited: &mut HashSet<String>,
                                queue: &mut VecDeque<String>|
          -> Result<(), StoreError> {
-            if let Some(comp_from) = st.and_then(|s| s.compaction.compacted_from_session_id.as_ref())
+            if let Some(comp_from) =
+                st.and_then(|s| s.compaction.compacted_from_session_id.as_ref())
             {
                 let pid = comp_from.as_str().to_string();
                 if visited.insert(pid.clone()) {

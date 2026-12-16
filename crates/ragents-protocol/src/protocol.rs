@@ -40,6 +40,8 @@ pub struct PatchNodeSpecRequest {
     pub granted_permissions: Option<PermissionPolicyLayer>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace_permissions: Option<BTreeMap<String, PermissionPolicyLayer>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taints: Option<Vec<Taint>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -57,7 +59,9 @@ pub struct PatchSessionSpecRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bound_node_id: Option<Option<NodeId>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub extra_tmp_dirs: Option<Vec< std::path::PathBuf>>,
+    pub extra_tmp_dirs: Option<Vec<std::path::PathBuf>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tolerations: Option<Vec<Toleration>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +177,8 @@ pub enum DaemonToServerMessage {
         arch: String,
         #[serde(default)]
         labels: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        taints: Vec<Taint>,
         #[serde(default)]
         local_models: Vec<String>,
         #[serde(default = "default_true_flag")]
@@ -369,6 +375,8 @@ pub enum BatchCompanionEvent {
         response_id: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        duration_ms: Option<u64>,
     },
     ToolCallFinished {
         call_id: String,

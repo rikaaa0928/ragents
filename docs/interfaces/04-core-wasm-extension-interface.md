@@ -59,7 +59,7 @@ world plugin {
 | Hook 常量 | `HookKind` | 触发时机 | 契约与边界约束 |
 | :--- | :--- | :--- | :--- |
 | `agent.prepare` | `Transform` | Activation 初始化阶段 | **收窄边界**：`payload` 为空 `{}`；插件仅允许返回 `ExtensionPrepareOutput { append_system_prompt?, tools: Vec<ToolEntry> }`。**严禁**读取或覆写 `system_prompt`、`model` 或篡改已有上下文。 |
-| `context.project.prepare` | `Transform` | 模型请求构建前 | 仅作用于上下文投影或压缩触发判定（如 `compaction` 扩展），不修改控制面持久化输入。 |
+| `context.project.prepare` | `Transform` | 模型请求构建前 | 支持 `action = "continue"` 返回重写后的 `Vec<Item>` 用于当轮模型请求上下文投影（不修改控制面持久化输入），或 `action = "stop"` 返回 `CompactionPlan` 触发上下文压缩。 |
 | `model.response.observe` | `Observer` | 模型单轮返回后 | 只读观察模型响应内容与 `Usage`。 |
 | `tool.call.prepare` | `Transform` | 工具执行前 | 接收 `ToolCallRequest { call_id, tool_id, name, arguments, concurrency_safe? }`，允许参数校验、改写或覆写单次调用的 `concurrency_safe` 标记。 |
 | `permission.requirements` | `Action` | 工具调用前（可选声明权限需求） | 插件可提前声明本次调用所需的 `CapabilityRequest` 列表，由宿主串行预审批。 |

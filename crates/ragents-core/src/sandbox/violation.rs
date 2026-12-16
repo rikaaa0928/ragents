@@ -38,9 +38,12 @@ pub fn is_setuid_or_setgid_binary(path: &Path) -> bool {
 /// `/usr/sbin`, `/usr/local/bin`, `/usr/local/sbin`) where executables must be authorized
 /// individually per command rather than collapsed to the entire directory.
 pub fn is_system_executable_dir(dir: &Path) -> bool {
-    for candidate in [Some(dir.to_path_buf()), canonicalize_with_nonexistent_tail(dir)]
-        .into_iter()
-        .flatten()
+    for candidate in [
+        Some(dir.to_path_buf()),
+        canonicalize_with_nonexistent_tail(dir),
+    ]
+    .into_iter()
+    .flatten()
     {
         let s = candidate.to_string_lossy();
         let trimmed = s.trim_end_matches('/');
@@ -141,8 +144,8 @@ pub(crate) fn is_broad_top_or_home_dir(dir: &Path) -> bool {
     let norm_dir = canonicalize_with_nonexistent_tail(dir).unwrap_or_else(|| dir.to_path_buf());
     if let Ok(home) = std::env::var("HOME") {
         let home_path = Path::new(&home);
-        let norm_home =
-            canonicalize_with_nonexistent_tail(home_path).unwrap_or_else(|| home_path.to_path_buf());
+        let norm_home = canonicalize_with_nonexistent_tail(home_path)
+            .unwrap_or_else(|| home_path.to_path_buf());
         if dir == home_path || norm_dir == home_path || norm_dir == norm_home {
             return true;
         }
@@ -255,9 +258,7 @@ fn split_path_candidates(line: &str) -> Vec<&str> {
             let Some(end) = after_open.find(close_q) else {
                 break;
             };
-            let inside = after_open[..end]
-                .trim()
-                .trim_end_matches(&[':', '：'][..]);
+            let inside = after_open[..end].trim().trim_end_matches(&[':', '：'][..]);
             if inside.starts_with('/')
                 && inside.len() > 1
                 && !inside.starts_with("//")

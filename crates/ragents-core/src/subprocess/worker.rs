@@ -177,6 +177,26 @@ impl CoreHost for IpcCoreHostProxy {
         usage: Option<Usage>,
         drain_realtime: bool,
     ) -> Result<CommitModelOutputResult, CoreError> {
+        self.commit_model_output_with_drain_timed(
+            turn_id,
+            response_id,
+            items,
+            usage,
+            drain_realtime,
+            None,
+        )
+        .await
+    }
+
+    async fn commit_model_output_with_drain_timed(
+        &self,
+        turn_id: &TurnId,
+        response_id: Option<String>,
+        items: Vec<Item>,
+        usage: Option<Usage>,
+        drain_realtime: bool,
+        duration_ms: Option<u64>,
+    ) -> Result<CommitModelOutputResult, CoreError> {
         let mut ch = self.channel.lock().await;
         match ch
             .call(&WorkerToParentMessage::CommitModelOutput {
@@ -185,6 +205,7 @@ impl CoreHost for IpcCoreHostProxy {
                 items,
                 usage,
                 drain_realtime,
+                duration_ms,
             })
             .await?
         {
@@ -207,7 +228,13 @@ impl CoreHost for IpcCoreHostProxy {
         items: Vec<Item>,
     ) -> Result<BatchSeq, CoreError> {
         self.commit_tool_output_with_placeholder(
-            turn_id, call_id, tool_name, success, duration_ms, None, items,
+            turn_id,
+            call_id,
+            tool_name,
+            success,
+            duration_ms,
+            None,
+            items,
         )
         .await
     }
