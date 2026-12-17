@@ -53,6 +53,7 @@ pub struct SandboxState {
     workspace_root: PathBuf,
     session_tmp_dir: PathBuf,
     restrict_reads: bool,
+    interactive_filesystem_ask: bool,
     writable_paths: Mutex<Vec<PathBuf>>,
     denied_write_paths: Mutex<Vec<PathBuf>>,
     denied_read_paths: Mutex<Vec<PathBuf>>,
@@ -228,12 +229,17 @@ impl SandboxState {
             workspace_root: workspace_root.to_path_buf(),
             session_tmp_dir: session_tmp_dir.to_path_buf(),
             restrict_reads,
+            interactive_filesystem_ask: !policy.is_filesystem_without_ask(),
             writable_paths: Mutex::new(writable_paths),
             denied_write_paths: Mutex::new(denied_write_paths),
             denied_read_paths: Mutex::new(denied_read_paths),
             allowed_read_paths: Mutex::new(allowed_read_paths),
             filtered_env: Mutex::new(Vec::new()),
         }
+    }
+
+    pub fn interactive_filesystem_ask(&self) -> bool {
+        self.interactive_filesystem_ask
     }
 
     pub fn add_filtered_env(&self, patterns: &[String]) {

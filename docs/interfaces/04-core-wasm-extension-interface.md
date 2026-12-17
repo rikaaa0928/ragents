@@ -17,6 +17,7 @@ interface host {
     manage-process: func(request-json: string) -> string;
     query-session-history: func(request-json: string) -> string;
     request-permission: func(request-json: string) -> string;
+    query-permission-policy: func() -> string;
 }
 
 interface lifecycle {
@@ -43,14 +44,17 @@ world plugin {
    - 出参 `HookResult`：`{ action: "continue" | "unchanged" | "reject" | "skip" | "stop", payload?, reason? }`
 4. **`shutdown()`**：释放插件内部资源。
 
-### 1.2 `import host`（宿主向 WASM 插件提供的 3 个能力函数）
+### 1.2 `import host`（宿主向 WASM 插件提供的 4 个能力函数）
 1. **`manage-process(request-json) -> string`**：接收 `ProcessActionRequest` JSON（`start` / `status` / `logs` / `stop`），经 `CoreHost::manage_process` 代理到节点 `ProcessManager`（受工作区与 OS 沙箱约束），返回 `ProcessActionResponse` JSON。
 2. **`query-session-history(request-json) -> string`**：接收 `SessionHistoryQueryRequest`（按同工作区隔离范围查询兄弟/祖先 Session 列表或分页检索上下文 Item），返回 `SessionHistoryQueryResponse` JSON。
 3. **`request-permission(request-json) -> string`**：
-   - 入参：`{ capability: "file_read" | "file_write" | "command_work_dir" | "http_hosts", target: string, reason: string, method?: string }`
+   - 入参：`{ capability: "file_read" | "file_write" | "command_work_dir", target: string, reason: string }`（仅支持文件系统/工作目录显式预授权；网络访问仅在扩展实际发起 `wasi:http` / `wasi:sockets` 调用时由宿主被动拦截，或通过策略白名单预置）。
    - 自动将相对路径基于 `workspace_root` 标准化，将目录缺失的新写目标归约至最近已存在父目录后，交由 `CoreHost` 策略评估或人工交互审批。
    - 出参：`{ ok, allowed, denied, persisted, granted_target?, reason?, error? }`。
    - **硬约束**：插件显式调用 `request-permission` 时，控制面与 `CoreHost` 禁止使用 `allow_once` 粒度（要求持久到本次 `invoke` 或更高作用域）。
+4. **`query-permission-policy() -> string`**：
+   - 出参：`{ interactive_filesystem_ask: bool }`。
+   - 当配置已将 `file_read` / `file_write` / `command_work_dir` 全部放开（`default = "allow"` 或 `allow = ["*"]` 且无通配拒绝）时，`interactive_filesystem_ask` 为 `false`；`permissions` 扩展在 `agent.prepare` 中检测到 `false` 时返回 `action = "unchanged"`，不再向模型暴露 `request_permission` 工具或 `<permission_guidance>`。
 
 ---
 

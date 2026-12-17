@@ -52,7 +52,7 @@
 | :--- | :--- | :--- |
 | [02-apiserver-extension-interfaces.md](./02-apiserver-extension-interfaces.md) | `ragents-apiserver` | `AuthnPlugin` Trait（内置 `StaticTokenAuthnPlugin`）、`ControlHookInvocation` / `ControlHookResult` 驱动信封，以及 `Authz` / `Admission` / `ScheduleExtender` 协议契约 |
 | [03-daemon-extension-interfaces.md](./03-daemon-extension-interfaces.md) | `ragents-daemon` | `DaemonInterceptor`（`before_model_request` / `after_model_response` / `evaluate_permission`）、`ConfiguredDaemonInterceptor`（WASM / HTTP / UDS Webhook）、`ExtensionSpec` 与无状态节点按需调用 `node.call` |
-| [04-core-wasm-extension-interface.md](./04-core-wasm-extension-interface.md) | `ragents-core` | `wit/ragent-extension.wit`（`ragent:extension@1.0.0`：`lifecycle` 导出、`host` 导入 `manage-process` / `query-session-history` / `request-permission`）、10 类 Hook 调度模型与 WASI 0.2 沙箱拦截 |
+| [04-core-wasm-extension-interface.md](./04-core-wasm-extension-interface.md) | `ragents-core` | `wit/ragent-extension.wit`（`ragent:extension@1.0.0`：`lifecycle` 导出、`host` 导入 `manage-process` / `query-session-history` / `request-permission` / `query-permission-policy`）、10 类 Hook 调度模型与 WASI 0.2 沙箱拦截 |
 
 ### 第三部分：模块间交互接口
 | 文件 | 交互双方 | 交互协议与核心链路 |

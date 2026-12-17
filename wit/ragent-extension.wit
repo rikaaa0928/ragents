@@ -4,6 +4,7 @@ interface host {
     manage-process: func(request-json: string) -> string;
     query-session-history: func(request-json: string) -> string;
     request-permission: func(request-json: string) -> string;
+    query-permission-policy: func() -> string;
 }
 
 interface lifecycle {

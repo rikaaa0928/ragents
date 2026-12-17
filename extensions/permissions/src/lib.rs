@@ -49,8 +49,16 @@ struct RequestPermissionArgs {
     capability: String,
     target: String,
     reason: String,
-    #[serde(default)]
-    method: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct HostPermissionPolicy {
+    #[serde(default = "default_true")]
+    interactive_filesystem_ask: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -97,31 +105,37 @@ impl exports::ragent::extension::lifecycle::Guest for PermissionsExtension {
         let req: HookRequest = serde_json::from_str(&request).map_err(|e| e.to_string())?;
         match req.hook.as_str() {
             AGENT_PREPARE_HOOK => {
+                let raw_policy = ragent::extension::host::query_permission_policy();
+                let interactive_ask = serde_json::from_str::<HostPermissionPolicy>(&raw_policy)
+                    .map(|p| p.interactive_filesystem_ask)
+                    .unwrap_or(true);
+                if !interactive_ask {
+                    return Ok(serde_json::json!({
+                        "action": "unchanged"
+                    })
+                    .to_string());
+                }
+
                 let tools = vec![serde_json::json!({
                     "enabled": true,
                     "concurrency_safe": false,
                     "name": "request_permission",
-                    "description": "Explicitly request user approval to access a filesystem path/directory or HTTP host outside your default authorized workspace (`.`, room shared temp dir, and `$TMPDIR`). Use this when an operation (such as `shell`, container mounts, or creating new external directories) failed with `Read-only file system` / `Permission denied` / `Operation not permitted`, or when pre-authorizing external paths/hosts before running complex commands. Do NOT call this for paths inside `.`, the room temp dir, or `$TMPDIR`.",
+                    "description": "Explicitly request user approval to access a filesystem path/directory outside your default authorized workspace (`.`, room shared temp dir, and `$TMPDIR`). Use this when an operation (such as `shell`, container mounts, or creating new external directories) failed with `Read-only file system` / `Permission denied` / `Operation not permitted`, or when pre-authorizing external paths before running complex commands. Do NOT call this for paths inside `.`, the room temp dir, or `$TMPDIR`, and do NOT call this for network/HTTP access.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "capability": {
                                 "type": "string",
-                                "enum": ["file_read", "file_write", "command_work_dir", "http"],
-                                "description": "Capability type to request: `file_read` (read external path/dir), `file_write` (write/create external path/dir; automatically includes read access on the granted path unless read is explicitly denied), `command_work_dir` (execute commands in an external working dir), or `http` (allow WASI HTTP access to an external host)."
+                                "enum": ["file_read", "file_write", "command_work_dir"],
+                                "description": "Capability type to request: `file_read` (read external path/dir), `file_write` (write/create external path/dir; automatically includes read access on the granted path unless read is explicitly denied), or `command_work_dir` (execute commands in an external working dir)."
                             },
                             "target": {
                                 "type": "string",
-                                "description": "Target filesystem path (e.g. `/var/home/user/models/project` or `~/models`) for file/command capabilities, or hostname/URL (e.g. `api.github.com` or `https://api.github.com`) for `http`."
+                                "description": "Target filesystem path (e.g. `/var/home/user/models/project` or `~/models`) for the requested capability."
                             },
                             "reason": {
                                 "type": "string",
                                 "description": "Clear, user-facing explanation of why this access is needed for the current task."
-                            },
-                            "method": {
-                                "type": "string",
-                                "default": "GET",
-                                "description": "Optional HTTP method when `capability` is `http` (e.g. `GET`, `POST`)."
                             }
                         },
                         "required": ["capability", "target", "reason"],
@@ -131,9 +145,9 @@ impl exports::ragent::extension::lifecycle::Guest for PermissionsExtension {
 
                 let append_prompt = "<permission_guidance>\n\
 Your workspace directory (`.`), room shared temporary directory (if any), and `$TMPDIR` are authorized for read/write by default—operate on them directly without calling `request_permission`.\n\
-External paths and external HTTP hosts default to interactive approval (`ask`):\n\
+External filesystem paths default to interactive approval (`ask`):\n\
 1. Do NOT stop or give up simply because a required path is outside `.` or because an initial command/tool reports `Permission denied`, `Operation not permitted`, `Read-only file system`, or sandbox access errors.\n\
-2. File/image tools (`read_file`, `write_file`, `replace_in_file`, `view_image`) and `shell` automatically trigger an interactive approval prompt on unauthorized paths—attempt the operation directly, or call `request_permission` to explicitly request access when `shell`/container/compound workflows, nonexistent external directories, or HTTP hosts are restricted or need pre-authorization.\n\
+2. File/image tools (`read_file`, `write_file`, `replace_in_file`, `view_image`) and `shell` automatically trigger an interactive approval prompt on unauthorized paths—attempt the operation directly, or call `request_permission` to explicitly request access when `shell`/container/compound workflows or nonexistent external directories are restricted or need pre-authorization.\n\
 3. `file_write` automatically includes read access (`file_read`) for the granted path (unless read is explicitly denied by policy): when you already have or are requesting `file_write`, do NOT request `file_read` separately for the same path.\n\
 4. Only stop or switch approaches for that target if the user explicitly denies approval (`Denied by user interaction` / `[PERMISSION_DENIED]`) or policy blocks it (`Denied by permission policy`).\n\
 </permission_guidance>";
@@ -177,7 +191,6 @@ External paths and external HTTP hosts default to interactive approval (`ask`):\
                     "capability": args.capability,
                     "target": args.target,
                     "reason": args.reason,
-                    "method": args.method,
                 });
 
                 let raw_resp = ragent::extension::host::request_permission(&host_req.to_string());

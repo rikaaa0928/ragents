@@ -1850,9 +1850,11 @@ async fn test_permissions_extension_prompt_and_end_to_end_allow_and_deny() {
     let tmp = tempfile::tempdir().expect("tempdir");
     let ws_root = tmp.path().join("ws");
     let ext_dir = tmp.path().join("external_models");
+    let ext_work_dir = tmp.path().join("external_cmd_dir");
     let denied_dir = tmp.path().join("forbidden_zone");
     std::fs::create_dir_all(&ws_root).unwrap();
     std::fs::create_dir_all(&ext_dir).unwrap();
+    std::fs::create_dir_all(&ext_work_dir).unwrap();
     std::fs::create_dir_all(&denied_dir).unwrap();
 
     let host = Arc::new(DenyAwareHost {
@@ -1886,9 +1888,21 @@ async fn test_permissions_extension_prompt_and_end_to_end_allow_and_deny() {
                 call_id: "call_p2".to_string(),
                 name: "request_permission".to_string(),
                 arguments: serde_json::json!({
+                    "capability": "command_work_dir",
+                    "target": ext_work_dir.to_string_lossy(),
+                    "reason": "Need command work dir outside workspace"
+                })
+                .to_string(),
+                status: None,
+            },
+            Item::FunctionCall {
+                id: Some("fc_p2_http".to_string()),
+                call_id: "call_p2_http".to_string(),
+                name: "request_permission".to_string(),
+                arguments: serde_json::json!({
                     "capability": "http",
                     "target": "https://huggingface.co/models",
-                    "reason": "Need to download model weights"
+                    "reason": "Should be rejected since HTTP is passive-only"
                 })
                 .to_string(),
                 status: None,
@@ -2006,41 +2020,264 @@ async fn test_permissions_extension_prompt_and_end_to_end_allow_and_deny() {
         .expect("subprocess executor should succeed");
     assert_eq!(summary.final_text, "Done.");
 
-    // 1. `<permission_guidance>` must be present in the instructions sent to the model
+    // 1. `<permission_guidance>` must be present in the instructions sent to the model,
+    // without promoting proactive HTTP requests.
     let reqs = captured_requests.lock().unwrap();
     let instr = reqs[0].instructions.as_deref().unwrap_or("");
     assert!(
         instr.contains("<permission_guidance>") && instr.contains("request_permission"),
         "expected <permission_guidance> in instructions: {instr}"
     );
+    assert!(
+        !instr.contains("HTTP hosts"),
+        "permission_guidance should not advertise proactive HTTP host requests: {instr}"
+    );
 
     // 2. Host received exactly 3 permission checks (all from `permissions` extension);
-    // `file_editor` did NOT trigger a duplicate check because `sandbox_state` synced in worker!
+    // `file_editor` did NOT trigger a duplicate check because `sandbox_state` synced in worker,
+    // and `capability: "http"` was rejected at the host boundary without prompting CoreHost!
     let checks = host.checked.lock().unwrap();
     assert_eq!(checks.len(), 3, "checks: {checks:?}");
     assert_eq!(checks[0].0.as_deref(), Some("permissions"));
     assert_eq!(
         checks[1].1,
-        CapabilityRequest::Http {
-            scheme: "https".to_string(),
-            host: "huggingface.co".to_string(),
-            port: None,
-            method: "GET".to_string(),
+        CapabilityRequest::CommandWorkDir {
+            work_dir: crate::sandbox::canonicalize_or_normalize(&ext_work_dir),
         }
     );
-    assert!(
-        checks[1].2.is_none(),
-        "Http check should not set original_path"
+    assert_eq!(
+        checks[1].2,
+        Some(crate::sandbox::canonicalize_or_normalize(&ext_work_dir))
     );
 
-    // 3. Verify tool outputs include GRANTED, [PERMISSION_DENIED], and written file exists
+    // 3. Verify tool outputs include GRANTED, unsupported capability rejection for http,
+    // [PERMISSION_DENIED], and written file exists
     let items_json = serde_json::to_string(&*host.items.lock().unwrap()).unwrap();
     assert!(items_json.contains("Permission GRANTED"), "{items_json}");
+    assert!(
+        items_json.contains("unsupported capability 'http'"),
+        "{items_json}"
+    );
     assert!(items_json.contains("[PERMISSION_DENIED]"), "{items_json}");
     assert_eq!(
         std::fs::read_to_string(&target_file).unwrap(),
         "unlocked via request_permission"
     );
+}
+
+#[tokio::test]
+async fn test_permissions_extension_omits_tool_and_guidance_when_unrestricted() {
+    let perms_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../extensions/permissions/target/wasm32-wasip2/release/ragent_permissions_extension.wasm",
+    );
+    let file_editor_wasm = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../extensions/file_editor/target/wasm32-wasip2/release/ragent_file_editor_extension.wasm",
+    );
+    if !perms_wasm.exists() || !file_editor_wasm.exists() {
+        return;
+    }
+
+    struct CaptureHost {
+        items: Mutex<Vec<Item>>,
+        reported_tools: Mutex<Vec<Vec<String>>>,
+        reported_prompts: Mutex<Vec<std::collections::BTreeMap<String, String>>>,
+    }
+
+    #[async_trait]
+    impl CoreHost for CaptureHost {
+        async fn load_effective_context(&self) -> Result<Vec<Item>, CoreError> {
+            Ok(self.items.lock().unwrap().clone())
+        }
+
+        async fn report_prepared_config(
+            &self,
+            extension_prompts: std::collections::BTreeMap<String, String>,
+            effective_tools: Vec<String>,
+        ) -> Result<(), CoreError> {
+            self.reported_prompts
+                .lock()
+                .unwrap()
+                .push(extension_prompts);
+            self.reported_tools.lock().unwrap().push(effective_tools);
+            Ok(())
+        }
+
+        async fn commit_model_output(
+            &self,
+            _turn_id: &TurnId,
+            _response_id: Option<String>,
+            items: Vec<Item>,
+            _usage: Option<Usage>,
+        ) -> Result<BatchSeq, CoreError> {
+            self.items.lock().unwrap().extend(items);
+            Ok(BatchSeq::new(1))
+        }
+
+        async fn commit_tool_output(
+            &self,
+            _turn_id: &TurnId,
+            _call_id: &str,
+            _tool_name: &str,
+            _success: bool,
+            _duration_ms: u64,
+            items: Vec<Item>,
+        ) -> Result<BatchSeq, CoreError> {
+            self.items.lock().unwrap().extend(items);
+            Ok(BatchSeq::new(2))
+        }
+
+        async fn emit_event(
+            &self,
+            _turn_id: Option<TurnId>,
+            _event: SessionEvent,
+        ) -> Result<(), CoreError> {
+            Ok(())
+        }
+
+        async fn check_permission(
+            &self,
+            _extension_id: Option<&str>,
+            _capability: CapabilityRequest,
+            _reason: Option<String>,
+        ) -> Result<PermissionOutcome, CoreError> {
+            Ok(PermissionOutcome::allowed())
+        }
+    }
+
+    struct StaticBackend {
+        captured: Arc<Mutex<Vec<CreateResponseBody>>>,
+    }
+
+    #[async_trait]
+    impl ModelBackend for StaticBackend {
+        async fn create_response(
+            &self,
+            _endpoint: &ModelEndpointConfig,
+            request: CreateResponseBody,
+        ) -> Result<ResponseResource, CoreError> {
+            self.captured.lock().unwrap().push(request);
+            Ok(make_openresponses_resource(
+                "resp_unrestricted",
+                "gpt-4.1",
+                vec![Item::assistant_message("All open.")],
+                None,
+            ))
+        }
+    }
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let ws_root = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws_root).unwrap();
+
+    let host = Arc::new(CaptureHost {
+        items: Mutex::new(vec![Item::user_message("Hello")]),
+        reported_tools: Mutex::new(vec![]),
+        reported_prompts: Mutex::new(vec![]),
+    });
+    let captured_requests = Arc::new(Mutex::new(Vec::<CreateResponseBody>::new()));
+    let model_backend = Arc::new(StaticBackend {
+        captured: captured_requests.clone(),
+    });
+
+    let unrestricted_policy = PermissionPolicyLayer {
+        file_read: Some(RuleSet {
+            deny: None,
+            allow: Some(vec![".".to_string()]),
+            default: Some(DefaultPermissionDecision::Allow),
+        }),
+        file_write: Some(RuleSet {
+            deny: None,
+            allow: Some(vec![".".to_string()]),
+            default: Some(DefaultPermissionDecision::Allow),
+        }),
+        command_work_dir: Some(RuleSet {
+            deny: None,
+            allow: Some(vec![".".to_string()]),
+            default: Some(DefaultPermissionDecision::Allow),
+        }),
+        http_hosts: Some(RuleSet {
+            deny: None,
+            allow: None,
+            default: Some(DefaultPermissionDecision::Allow),
+        }),
+        deny_on_ask: None,
+    };
+
+    let cfg = ConfigRevision::new_merged(
+        "Base prompt.".to_string(),
+        ModelRequestSpec::new("gpt-4.1"),
+        vec![
+            ExtensionSpec {
+                name: "permissions".to_string(),
+                path: perms_wasm.to_string_lossy().to_string(),
+                enabled: true,
+                config: serde_json::json!({}),
+                allowed_dirs: vec![],
+                filter_env: vec![],
+            },
+            ExtensionSpec {
+                name: "file_editor".to_string(),
+                path: file_editor_wasm.to_string_lossy().to_string(),
+                enabled: true,
+                config: serde_json::json!({}),
+                allowed_dirs: vec![],
+                filter_env: vec![],
+            },
+        ],
+    );
+
+    let run_spec = CoreRunSpec {
+        session_id: SessionId::new("sess_perm_open"),
+        activation_id: ActivationId::new("act_perm_open"),
+        workspace_root: ws_root,
+        session_tmp_dir: tmp.path().join("tmp"),
+        extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
+        effective_config: cfg,
+        effective_permissions: unrestricted_policy,
+        tool_policy: QueueToolPolicy::default(),
+        model_endpoint: ModelEndpointConfig {
+            base_url: "http://127.0.0.1:9999/v1".to_string(),
+            api_key: "sk-test".to_string(),
+            ..Default::default()
+        },
+        max_turns: Some(3),
+    };
+
+    let summary = SubprocessExecutor::default()
+        .execute(
+            run_spec,
+            host.clone(),
+            model_backend,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("subprocess executor should succeed");
+    assert_eq!(summary.final_text, "All open.");
+
+    let reqs = captured_requests.lock().unwrap();
+    let instr = reqs[0].instructions.as_deref().unwrap_or("");
+    assert!(
+        !instr.contains("<permission_guidance>") && !instr.contains("request_permission"),
+        "expected no permission guidance when unrestricted: {instr}"
+    );
+    let sent_tools = reqs[0].tools.as_deref().unwrap_or(&[]);
+    let sent_tool_names: Vec<&str> = sent_tools
+        .iter()
+        .filter_map(|t| match t {
+            openresponses_rust::Tool::Function { name, .. } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !sent_tool_names.contains(&"request_permission"),
+        "expected no request_permission tool in model request: {sent_tool_names:?}"
+    );
+    assert!(sent_tool_names.contains(&"read_file"));
+
+    let reported = host.reported_tools.lock().unwrap();
+    assert!(!reported[0].iter().any(|t| t == "request_permission"));
+    assert!(!host.reported_prompts.lock().unwrap()[0].contains_key("permissions"));
 }
 
 #[test]

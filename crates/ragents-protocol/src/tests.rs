@@ -471,3 +471,65 @@ fn test_permission_policy_deny_on_ask_merge_and_prune() {
     base.merge_from(&override_false);
     assert_eq!(base.deny_on_ask, Some(false));
 }
+
+#[test]
+fn test_permission_policy_is_filesystem_without_ask() {
+    let default_ask = PermissionPolicyLayer::default();
+    assert!(!default_ask.is_filesystem_without_ask());
+
+    let allow_all_defaults = PermissionPolicyLayer {
+        file_read: Some(RuleSet {
+            deny: None,
+            allow: Some(vec![".".to_string()]),
+            default: Some(DefaultPermissionDecision::Allow),
+        }),
+        file_write: Some(RuleSet {
+            deny: None,
+            allow: Some(vec![".".to_string()]),
+            default: Some(DefaultPermissionDecision::Allow),
+        }),
+        command_work_dir: Some(RuleSet {
+            deny: None,
+            allow: Some(vec![".".to_string()]),
+            default: Some(DefaultPermissionDecision::Allow),
+        }),
+        http_hosts: Some(RuleSet {
+            deny: None,
+            allow: None,
+            default: Some(DefaultPermissionDecision::Ask),
+        }),
+        deny_on_ask: None,
+    };
+    assert!(allow_all_defaults.is_filesystem_without_ask());
+
+    let wildcard_allows = PermissionPolicyLayer {
+        file_read: Some(RuleSet {
+            deny: None,
+            allow: Some(vec!["*".to_string()]),
+            default: Some(DefaultPermissionDecision::Ask),
+        }),
+        file_write: Some(RuleSet {
+            deny: None,
+            allow: Some(vec!["*".to_string()]),
+            default: None,
+        }),
+        command_work_dir: Some(RuleSet {
+            deny: None,
+            allow: Some(vec!["*".to_string()]),
+            default: None,
+        }),
+        http_hosts: None,
+        deny_on_ask: None,
+    };
+    assert!(wildcard_allows.is_filesystem_without_ask());
+
+    let partial_ask = PermissionPolicyLayer {
+        file_write: Some(RuleSet {
+            deny: None,
+            allow: Some(vec![".".to_string()]),
+            default: Some(DefaultPermissionDecision::Ask),
+        }),
+        ..allow_all_defaults
+    };
+    assert!(!partial_ask.is_filesystem_without_ask());
+}

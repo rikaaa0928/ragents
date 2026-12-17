@@ -205,14 +205,19 @@ impl ragent::extension::host::Host for HostState {
         .unwrap_or_default()
     }
 
+    async fn query_permission_policy(&mut self) -> String {
+        serde_json::json!({
+            "interactive_filesystem_ask": self.sandbox_state.interactive_filesystem_ask(),
+        })
+        .to_string()
+    }
+
     async fn request_permission(&mut self, request_json: String) -> String {
         #[derive(serde::Deserialize)]
         struct HostPermissionRequest {
             capability: String,
             target: String,
             reason: String,
-            #[serde(default)]
-            method: Option<String>,
         }
 
         #[derive(serde::Serialize)]
@@ -260,65 +265,6 @@ impl ragent::extension::host::Host for HostState {
 
         let cap_kind = req.capability.trim().to_ascii_lowercase();
         let (cap, original_path) = match cap_kind.as_str() {
-            "http" | "http_hosts" | "network" => {
-                let (scheme, after_scheme) = if let Some((s, rest)) = target_raw.split_once("://") {
-                    (
-                        if s.trim().is_empty() {
-                            "https".to_string()
-                        } else {
-                            s.trim().to_ascii_lowercase()
-                        },
-                        rest,
-                    )
-                } else {
-                    ("https".to_string(), target_raw)
-                };
-                let authority = after_scheme
-                    .split(&['/', '?', '#'][..])
-                    .next()
-                    .unwrap_or("")
-                    .trim();
-                if authority.is_empty() {
-                    return err_resp(format!("invalid HTTP host/URL target: '{target_raw}'"));
-                }
-                let (host, port) = if let Some(rest) = authority.strip_prefix('[') {
-                    if let Some((ipv6, after_bracket)) = rest.split_once(']') {
-                        let parsed_port = after_bracket
-                            .strip_prefix(':')
-                            .and_then(|p| p.parse::<u16>().ok());
-                        (ipv6.to_ascii_lowercase(), parsed_port)
-                    } else {
-                        (authority.to_ascii_lowercase(), None)
-                    }
-                } else if let Some((h, p_str)) = authority.rsplit_once(':') {
-                    if let Ok(p_num) = p_str.parse::<u16>() {
-                        (h.to_ascii_lowercase(), Some(p_num))
-                    } else {
-                        (authority.to_ascii_lowercase(), None)
-                    }
-                } else {
-                    (authority.to_ascii_lowercase(), None)
-                };
-                if host.is_empty() {
-                    return err_resp(format!("invalid HTTP host target: '{target_raw}'"));
-                }
-                let method = req
-                    .method
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("GET")
-                    .to_ascii_uppercase();
-                (
-                    CapabilityRequest::Http {
-                        scheme,
-                        host,
-                        port,
-                        method,
-                    },
-                    None,
-                )
-            }
             "file_read" | "file-read" | "read" | "file_write" | "file-write" | "write"
             | "command_work_dir" | "command-work-dir" | "work_dir" => {
                 let expanded = if target_raw == "~" || target_raw.starts_with("~/") {
@@ -374,7 +320,7 @@ impl ragent::extension::host::Host for HostState {
             }
             other => {
                 return err_resp(format!(
-                    "unsupported capability '{other}'; expected one of: file_read, file_write, command_work_dir, http"
+                    "unsupported capability '{other}'; expected one of: file_read, file_write, command_work_dir"
                 ));
             }
         };

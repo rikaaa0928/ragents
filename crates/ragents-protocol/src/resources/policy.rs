@@ -116,6 +116,25 @@ impl PermissionPolicyLayer {
             && self.deny_on_ask.is_none()
     }
 
+    /// Returns `true` when every filesystem permission category (`file_read`, `file_write`,
+    /// `command_work_dir`) evaluates without interactive `ask` prompts—i.e. each has either
+    /// `default == Allow` or `"*"` in `allow` (and no wildcard `deny = ["*"]`).
+    pub fn is_filesystem_without_ask(&self) -> bool {
+        fn rs_open(rs: Option<&RuleSet<String>>) -> bool {
+            let Some(r) = rs else {
+                return false;
+            };
+            if r.deny.as_ref().is_some_and(|v| v.iter().any(|p| p == "*")) {
+                return false;
+            }
+            r.default == Some(DefaultPermissionDecision::Allow)
+                || r.allow.as_ref().is_some_and(|v| v.iter().any(|p| p == "*"))
+        }
+        rs_open(self.file_read.as_ref())
+            && rs_open(self.file_write.as_ref())
+            && rs_open(self.command_work_dir.as_ref())
+    }
+
     pub fn grant_capability(&mut self, cap: &CapabilityRequest) {
         fn push_allow(slot: &mut Option<RuleSet<String>>, rule: String) {
             let rs = slot.get_or_insert_with(RuleSet::default);
