@@ -280,6 +280,15 @@ pub struct CompactionPlan {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionUsageAnchor {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub total_tokens: u64,
+    /// Number of effective context items present in the request whose API Usage was recorded.
+    pub anchor_item_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionStatus {
     pub phase: SessionPhase,
     pub observed_generation: Generation,
@@ -301,6 +310,8 @@ pub struct SessionStatus {
     pub latest_prompt_parts: Option<PromptParts>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effective_tools: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_usage: Option<SessionUsageAnchor>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
 }
@@ -322,6 +333,7 @@ impl SessionStatus {
             ancestor_session_ids: Vec::new(),
             latest_prompt_parts: None,
             effective_tools: Vec::new(),
+            latest_usage: None,
             last_error: None,
         }
     }

@@ -404,18 +404,22 @@ fn handle_daemon_message(
                 turn_id,
                 include_context,
             ) {
-                Ok((drained_realtime, effective_items)) => ServerToDaemonMessage::BeginTurnReply {
-                    request_id: request_id.clone(),
-                    ok: true,
-                    drained_realtime,
-                    effective_items,
-                    error: None,
-                },
+                Ok((drained_realtime, effective_items, latest_usage)) => {
+                    ServerToDaemonMessage::BeginTurnReply {
+                        request_id: request_id.clone(),
+                        ok: true,
+                        drained_realtime,
+                        effective_items,
+                        latest_usage,
+                        error: None,
+                    }
+                }
                 Err(e) => ServerToDaemonMessage::BeginTurnReply {
                     request_id: request_id.clone(),
                     ok: false,
                     drained_realtime: DrainedRealtimeBatch::default(),
                     effective_items: None,
+                    latest_usage: None,
                     error: Some(e.to_string()),
                 },
             };

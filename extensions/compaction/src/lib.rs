@@ -1,3 +1,4 @@
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -11,6 +12,7 @@ wit_bindgen::generate!({
 const COMPACTION_SUMMARY_PREFIX: &str = "[Compaction Summary]";
 const TOOL_RESULT_MAX_CHARS: usize = 2000;
 const MAX_TRACKED_FILES_PER_LIST: usize = 60;
+const DEFAULT_UNKNOWN_IMAGE_TOKENS: u64 = 1_600;
 
 const SUMMARIZATION_SYSTEM_PROMPT: &str = "You are a context summarization assistant. Your task is to read a conversation between a user and an AI coding assistant, then produce a structured summary following the exact format specified. Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
 
@@ -66,8 +68,9 @@ impl Default for CompactionConfig {
 #[derive(Debug, Default)]
 struct CompactionRuntimeState {
     config: CompactionConfig,
-    last_observed_total_tokens: Option<u64>,
+    last_observed_input_tokens: Option<u64>,
     last_observed_item_count: usize,
+    last_prepared_item_count: usize,
 }
 
 static STATE: Mutex<Option<CompactionRuntimeState>> = Mutex::new(None);
@@ -106,8 +109,68 @@ struct CutPointResult {
     is_split_turn: bool,
 }
 
+pub fn estimate_image_tokens_from_dimensions(width: u32, height: u32) -> u64 {
+    if width == 0 || height == 0 {
+        return DEFAULT_UNKNOWN_IMAGE_TOKENS;
+    }
+
+    // 1. OpenAI High-Detail tile model: fit 2048x2048, scale shortest side <= 768, 512x512 tiles
+    let (mut ow, mut oh) = (width as f64, height as f64);
+    let max_side = ow.max(oh);
+    if max_side > 2048.0 {
+        let scale = 2048.0 / max_side;
+        ow *= scale;
+        oh *= scale;
+    }
+    let min_side = ow.min(oh);
+    if min_side > 768.0 {
+        let scale = 768.0 / min_side;
+        ow *= scale;
+        oh *= scale;
+    }
+    let tiles_x = (ow / 512.0).ceil().max(1.0) as u64;
+    let tiles_y = (oh / 512.0).ceil().max(1.0) as u64;
+    let openai_tokens = 85 + 170 * tiles_x * tiles_y;
+
+    // 2. Anthropic Claude 28px patch model (capped at 4784 high-res ceiling)
+    let patch_x = (width as u64).div_ceil(28).max(1);
+    let patch_y = (height as u64).div_ceil(28).max(1);
+    let claude_tokens = (patch_x * patch_y).min(4_784);
+
+    // 3. Google Gemini 768x768 tile model (<=384px both sides -> 258; else 258 per 768x768 tile)
+    let gemini_tokens = if width <= 384 && height <= 384 {
+        258
+    } else {
+        let gx = (width as u64).div_ceil(768).max(1);
+        let gy = (height as u64).div_ceil(768).max(1);
+        258 * gx * gy
+    };
+
+    openai_tokens.max(claude_tokens).max(gemini_tokens)
+}
+
+fn estimate_image_block_tokens(block: &Value) -> u64 {
+    if let Some(url) = block.get("image_url").and_then(Value::as_str) {
+        if let Some((_header, b64)) = url
+            .strip_prefix("data:")
+            .and_then(|rest| rest.split_once(";base64,"))
+        {
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+                if let Ok(dim) = imagesize::blob_size(&bytes) {
+                    return estimate_image_tokens_from_dimensions(
+                        dim.width as u32,
+                        dim.height as u32,
+                    );
+                }
+            }
+        }
+    }
+    DEFAULT_UNKNOWN_IMAGE_TOKENS
+}
+
 pub fn estimate_item_tokens(item: &Value) -> u64 {
     let mut chars: usize = 0;
+    let mut image_tokens: u64 = 0;
     match item.get("type").and_then(Value::as_str).unwrap_or("") {
         "message" => {
             if let Some(arr) = item.get("content").and_then(Value::as_array) {
@@ -124,7 +187,7 @@ pub fn estimate_item_tokens(item: &Value) -> u64 {
                             }
                         }
                         "input_image" => {
-                            chars += 4800;
+                            image_tokens += estimate_image_block_tokens(block);
                         }
                         _ => {}
                     }
@@ -158,8 +221,15 @@ pub fn estimate_item_tokens(item: &Value) -> u64 {
             Some(Value::String(s)) => chars += s.len(),
             Some(Value::Array(arr)) => {
                 for block in arr {
-                    if let Some(t) = block.get("text").and_then(Value::as_str) {
-                        chars += t.len();
+                    match block.get("type").and_then(Value::as_str).unwrap_or("") {
+                        "input_image" => {
+                            image_tokens += estimate_image_block_tokens(block);
+                        }
+                        _ => {
+                            if let Some(t) = block.get("text").and_then(Value::as_str) {
+                                chars += t.len();
+                            }
+                        }
                     }
                 }
             }
@@ -167,7 +237,7 @@ pub fn estimate_item_tokens(item: &Value) -> u64 {
         },
         _ => {}
     }
-    (chars as u64).div_ceil(4)
+    (chars as u64).div_ceil(4) + image_tokens
 }
 
 fn extract_message_text(item: &Value) -> String {
@@ -229,7 +299,9 @@ fn parse_previous_compaction_summary(item: &Value) -> Option<(String, FileOps)> 
         return None;
     }
 
-    let mut body = trimmed[COMPACTION_SUMMARY_PREFIX.len()..].trim().to_string();
+    let mut body = trimmed[COMPACTION_SUMMARY_PREFIX.len()..]
+        .trim()
+        .to_string();
     let mut ops = FileOps::default();
 
     if let Some((before, after)) = extract_xml_tag(&body, "modified-files") {
@@ -265,12 +337,9 @@ fn extract_xml_tag(text: &str, tag: &str) -> Option<(String, String)> {
 }
 
 fn find_turn_start_index(items: &[Value], entry_index: usize, start_index: usize) -> Option<usize> {
-    for i in (start_index..=entry_index).rev() {
-        if is_user_message(&items[i]) {
-            return Some(i);
-        }
-    }
-    None
+    (start_index..=entry_index)
+        .rev()
+        .find(|&i| is_user_message(&items[i]))
 }
 
 fn find_cut_point(
@@ -298,7 +367,7 @@ fn find_cut_point(
 
     for i in (start_index..end_index).rev() {
         accumulated_tokens += estimate_item_tokens(&items[i]);
-        if let Some(&cp) = cut_points.iter().rev().find(|&& idx| idx <= i) {
+        if let Some(&cp) = cut_points.iter().rev().find(|&&idx| idx <= i) {
             cut_index = cp;
         }
         if accumulated_tokens >= keep_recent_tokens {
@@ -324,17 +393,20 @@ fn extract_file_ops_from_items(items: &[Value], ops: &mut FileOps) {
     for item in items {
         if item.get("type").and_then(Value::as_str) == Some("function_call") {
             let name = item.get("name").and_then(Value::as_str).unwrap_or("");
-            let args_str = item.get("arguments").and_then(Value::as_str).unwrap_or("{}");
+            let args_str = item
+                .get("arguments")
+                .and_then(Value::as_str)
+                .unwrap_or("{}");
             if let Ok(args) = serde_json::from_str::<Value>(args_str) {
                 if let Some(path) = args.get("path").and_then(Value::as_str) {
                     match name {
-                        "read_file" | "read" => {
+                        "read" => {
                             ops.read.insert(path.to_string());
                         }
-                        "write_file" | "write" => {
+                        "write" => {
                             ops.written.insert(path.to_string());
                         }
-                        "replace_in_file" | "edit" => {
+                        "edit" => {
                             ops.edited.insert(path.to_string());
                         }
                         _ => {}
@@ -376,7 +448,24 @@ fn serialize_conversation(items: &[Value]) -> String {
         match item.get("type").and_then(Value::as_str).unwrap_or("") {
             "message" => {
                 let role = item.get("role").and_then(Value::as_str).unwrap_or("user");
-                let text = extract_message_text(item);
+                let mut text = extract_message_text(item);
+                let img_count = item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter(|b| {
+                                b.get("type").and_then(Value::as_str) == Some("input_image")
+                            })
+                            .count()
+                    })
+                    .unwrap_or(0);
+                if img_count > 0 {
+                    if !text.is_empty() {
+                        text.push('\n');
+                    }
+                    text.push_str(&format!("[{img_count} image attachment(s)]"));
+                }
                 if !text.is_empty() {
                     let label = match role {
                         "user" => "[User]",
@@ -404,17 +493,35 @@ fn serialize_conversation(items: &[Value]) -> String {
             }
             "function_call" => {
                 let name = item.get("name").and_then(Value::as_str).unwrap_or("tool");
-                let args = item.get("arguments").and_then(Value::as_str).unwrap_or("{}");
+                let args = item
+                    .get("arguments")
+                    .and_then(Value::as_str)
+                    .unwrap_or("{}");
                 parts.push(format!("[Assistant tool calls]: {name}({args})"));
             }
             "function_call_output" => {
                 let raw = match item.get("output") {
                     Some(Value::String(s)) => s.clone(),
-                    Some(Value::Array(arr)) => arr
-                        .iter()
-                        .filter_map(|b| b.get("text").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join("\n"),
+                    Some(Value::Array(arr)) => {
+                        let mut text = arr
+                            .iter()
+                            .filter_map(|b| b.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        let img_count = arr
+                            .iter()
+                            .filter(|b| {
+                                b.get("type").and_then(Value::as_str) == Some("input_image")
+                            })
+                            .count();
+                        if img_count > 0 {
+                            if !text.is_empty() {
+                                text.push('\n');
+                            }
+                            text.push_str(&format!("[{img_count} image attachment(s)]"));
+                        }
+                        text
+                    }
                     _ => String::new(),
                 };
                 if !raw.is_empty() {
@@ -529,8 +636,9 @@ impl exports::ragent::extension::lifecycle::Guest for CompactionExtension {
         let mut guard = STATE.lock().map_err(|e| e.to_string())?;
         *guard = Some(CompactionRuntimeState {
             config: cfg,
-            last_observed_total_tokens: None,
+            last_observed_input_tokens: None,
             last_observed_item_count: 0,
+            last_prepared_item_count: 0,
         });
         Ok(())
     }
@@ -540,15 +648,26 @@ impl exports::ragent::extension::lifecycle::Guest for CompactionExtension {
             serde_json::from_str(&request_json).map_err(|e| e.to_string())?;
         match invocation.hook.as_str() {
             "model.response.observe" => {
-                if let Some(total) = invocation
-                    .payload
-                    .get("usage")
-                    .and_then(|u| u.get("total_tokens"))
+                let usage_val = invocation.payload.get("usage");
+                let observed_tokens = usage_val
+                    .and_then(|u| u.get("input_tokens"))
                     .and_then(Value::as_u64)
-                {
+                    .or_else(|| {
+                        usage_val
+                            .and_then(|u| u.get("total_tokens"))
+                            .and_then(Value::as_u64)
+                    });
+                if let Some(tokens) = observed_tokens {
                     if let Ok(mut guard) = STATE.lock() {
                         if let Some(ref mut st) = *guard {
-                            st.last_observed_total_tokens = Some(total);
+                            let observed_count = invocation
+                                .payload
+                                .get("input_item_count")
+                                .and_then(Value::as_u64)
+                                .map(|n| n as usize)
+                                .unwrap_or(st.last_prepared_item_count);
+                            st.last_observed_input_tokens = Some(tokens);
+                            st.last_observed_item_count = observed_count;
                         }
                     }
                 }
@@ -572,12 +691,10 @@ impl exports::ragent::extension::lifecycle::Guest for CompactionExtension {
                     return Ok(json!({ "action": "unchanged" }).to_string());
                 }
 
+                st.last_prepared_item_count = items.len();
                 let estimated_all: u64 = items.iter().map(estimate_item_tokens).sum();
-                let tokens_before = match st.last_observed_total_tokens {
-                    Some(obs)
-                        if st.last_observed_item_count > 0
-                            && items.len() >= st.last_observed_item_count =>
-                    {
+                let tokens_before = match st.last_observed_input_tokens {
+                    Some(obs) if items.len() >= st.last_observed_item_count => {
                         let trailing: u64 = items[st.last_observed_item_count..]
                             .iter()
                             .map(estimate_item_tokens)
@@ -586,7 +703,6 @@ impl exports::ragent::extension::lifecycle::Guest for CompactionExtension {
                     }
                     _ => estimated_all,
                 };
-                st.last_observed_item_count = items.len();
 
                 if tokens_before < st.config.trigger_tokens {
                     return Ok(json!({ "action": "unchanged" }).to_string());
@@ -692,3 +808,122 @@ impl exports::ragent::extension::lifecycle::Guest for CompactionExtension {
 }
 
 export!(CompactionExtension);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exports::ragent::extension::lifecycle::Guest;
+
+    fn fake_png_with_dimensions(w: u32, h: u32) -> String {
+        // Minimal PNG signature + IHDR chunk (enough for imagesize::blob_size)
+        let mut bytes = Vec::with_capacity(24);
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&w.to_be_bytes());
+        bytes.extend_from_slice(&h.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        )
+    }
+
+    #[test]
+    fn test_image_token_estimation_and_serialization() {
+        assert_eq!(estimate_image_tokens_from_dimensions(0, 0), 1600);
+        assert_eq!(estimate_image_tokens_from_dimensions(384, 384), 258);
+        assert_eq!(estimate_image_tokens_from_dimensions(1280, 720), 1196);
+        assert_eq!(estimate_image_tokens_from_dimensions(2048, 2048), 4784);
+        assert_eq!(estimate_image_tokens_from_dimensions(4000, 3000), 6192);
+
+        let url_1280 = fake_png_with_dimensions(1280, 720);
+        let msg_item = json!({
+            "type": "message",
+            "role": "user",
+            "content": [
+                { "type": "input_text", "text": "inspect this" },
+                { "type": "input_image", "image_url": url_1280 }
+            ]
+        });
+        assert_eq!(estimate_item_tokens(&msg_item), 3 + 1196);
+
+        let tool_out_item = json!({
+            "type": "function_call_output",
+            "call_id": "call_v1",
+            "output": [
+                { "type": "input_text", "text": "Image Metadata: 1280x720" },
+                { "type": "input_image", "image_url": url_1280 }
+            ]
+        });
+        assert_eq!(estimate_item_tokens(&tool_out_item), 6 + 1196);
+
+        let serialized = serialize_conversation(&[msg_item, tool_out_item]);
+        assert!(serialized.contains("[User]: inspect this\n[1 image attachment(s)]"));
+        assert!(
+            serialized.contains("[Tool result]: Image Metadata: 1280x720\n[1 image attachment(s)]")
+        );
+
+        let mut ops = FileOps::default();
+        extract_file_ops_from_items(
+            &[
+                json!({"type": "function_call", "name": "read", "arguments": "{\"path\":\"a.rs\"}"}),
+                json!({"type": "function_call", "name": "write", "arguments": "{\"path\":\"b.rs\"}"}),
+                json!({"type": "function_call", "name": "edit", "arguments": "{\"path\":\"c.rs\"}"}),
+            ],
+            &mut ops,
+        );
+        let (reads, mods) = compute_file_lists(&ops);
+        assert_eq!(reads, vec!["a.rs".to_string()]);
+        assert_eq!(mods, vec!["b.rs".to_string(), "c.rs".to_string()]);
+    }
+
+    #[test]
+    fn test_compaction_usage_anchor_and_trailing_delta() {
+        CompactionExtension::initialize(
+            json!({
+                "enabled": true,
+                "trigger_tokens": 500,
+                "keep_recent_tokens": 10
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Seed from previous activation: 2 items produced 480 real API input_tokens
+        CompactionExtension::invoke(
+            json!({
+                "hook": "model.response.observe",
+                "payload": {
+                    "seed": true,
+                    "input_item_count": 2,
+                    "usage": { "input_tokens": 480, "output_tokens": 10, "total_tokens": 490 }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // Now 3 items exist (2 anchored items + 1 user message of 100 chars = 25 tokens) -> 480 + 25 = 505 >= 500 triggers!
+        let items = vec![
+            json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}),
+            json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}),
+            json!({
+                "type": "message",
+                "role": "user",
+                "content": [{"type": "input_text", "text": "Please summarize everything in this session now! Padding text to reach exactly 100 chars total.."}]
+            }),
+        ];
+        let out_raw = CompactionExtension::invoke(
+            json!({
+                "hook": "context.project.prepare",
+                "payload": items
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(&out_raw).unwrap();
+        assert_eq!(out["action"], "stop");
+        assert!(out["payload"]["tokens_before"].as_u64().unwrap() >= 500);
+    }
+}

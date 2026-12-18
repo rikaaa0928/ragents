@@ -458,6 +458,28 @@ async fn run_react_loop(
             cached.clone()
         };
 
+        if include_context {
+            if let Some(ref anchor) = begin_out.latest_usage {
+                hook_manager
+                    .observe(
+                        HOOK_MODEL_RESPONSE_OBSERVE,
+                        Some(0),
+                        serde_json::json!({
+                            "session_id": run_spec.session_id,
+                            "activation_id": run_spec.activation_id,
+                            "seed": true,
+                            "input_item_count": anchor.anchor_item_count,
+                            "usage": {
+                                "input_tokens": anchor.input_tokens,
+                                "output_tokens": anchor.output_tokens,
+                                "total_tokens": anchor.total_tokens,
+                            },
+                        }),
+                    )
+                    .await?;
+            }
+        }
+
         let projected_items =
             match apply_context_projection_hook(hook_manager, iteration, raw_items).await? {
                 ContextProjectionOutcome::Projected(items) => items,
@@ -498,6 +520,7 @@ async fn run_react_loop(
                 }
             };
 
+        let request_input_item_count = projected_items.len();
         let projection = ContextProjection::new(projected_items);
 
         let mut turn_metadata = std::collections::HashMap::new();
@@ -551,6 +574,7 @@ async fn run_react_loop(
                     "activation_id": run_spec.activation_id,
                     "turn_id": turn_id,
                     "iteration": iteration,
+                    "input_item_count": request_input_item_count,
                     "response_id": raw_step.response_id,
                     "usage": raw_step.usage,
                     "accumulated_usage": accumulated_usage,

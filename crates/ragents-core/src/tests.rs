@@ -188,7 +188,7 @@ async fn test_in_process_executor_with_wasm_file_editor_extension() {
     let fc_item = Item::FunctionCall {
         id: Some("fc_1".to_string()),
         call_id: "call_write_1".to_string(),
-        name: "write_file".to_string(),
+        name: "write".to_string(),
         arguments: serde_json::json!({
             "path": "hello.txt",
             "content": "hello from ragents-core wasm!"
@@ -279,7 +279,7 @@ async fn test_subprocess_executor_with_wasm_file_editor_extension() {
     let fc_item = Item::FunctionCall {
         id: Some("fc_sub_1".to_string()),
         call_id: "call_sub_1".to_string(),
-        name: "write_file".to_string(),
+        name: "write".to_string(),
         arguments: serde_json::json!({
             "path": "subproc.txt",
             "content": "hello from isolated subprocess executor!"
@@ -673,7 +673,7 @@ async fn test_wasm_external_file_dynamic_mount_and_http_fetch_permission_unifica
         vec![Item::FunctionCall {
             id: Some("fc_w1".to_string()),
             call_id: "call_w1".to_string(),
-            name: "write_file".to_string(),
+            name: "write".to_string(),
             arguments: serde_json::json!({
                 "path": ext_file.to_string_lossy(),
                 "content": "hello from dynamically mounted WASI!"
@@ -689,7 +689,7 @@ async fn test_wasm_external_file_dynamic_mount_and_http_fetch_permission_unifica
         vec![Item::FunctionCall {
             id: Some("fc_r1".to_string()),
             call_id: "call_r1".to_string(),
-            name: "read_file".to_string(),
+            name: "read".to_string(),
             arguments: serde_json::json!({
                 "path": ext_file.to_string_lossy(),
             })
@@ -864,7 +864,7 @@ async fn test_control_plane_wasm_plugin_allows_network_and_configured_dirs_while
                 hook_name: "tools.call".to_string(),
                 plugin_config: serde_json::json!({}),
                 payload: serde_json::json!({
-                    "name": "write_file",
+                    "name": "write",
                     "arguments": {
                         "path": allowed_file.to_string_lossy(),
                         "content": "audit entry 1"
@@ -892,7 +892,7 @@ async fn test_control_plane_wasm_plugin_allows_network_and_configured_dirs_while
                 hook_name: "tools.call".to_string(),
                 plugin_config: serde_json::json!({}),
                 payload: serde_json::json!({
-                    "name": "read_file",
+                    "name": "read",
                     "arguments": {
                         "path": forbidden_file.to_string_lossy()
                     }
@@ -1092,21 +1092,21 @@ async fn test_file_editor_pagination_non_overlapping_edits_and_shell_output_trun
     let fc1 = Item::FunctionCall {
         id: Some("fc_1".into()),
         call_id: "call_read_full".into(),
-        name: "read_file".into(),
+        name: "read".into(),
         arguments: serde_json::json!({ "path": "big.txt" }).to_string(),
         status: None,
     };
     let fc2 = Item::FunctionCall {
         id: Some("fc_2".into()),
         call_id: "call_read_page".into(),
-        name: "read_file".into(),
+        name: "read".into(),
         arguments: serde_json::json!({ "path": "big.txt", "offset": 2490, "limit": 5 }).to_string(),
         status: None,
     };
     let fc3 = Item::FunctionCall {
         id: Some("fc_3".into()),
         call_id: "call_edit_ok".into(),
-        name: "replace_in_file".into(),
+        name: "edit".into(),
         arguments: serde_json::json!({
             "path": "code.rs",
             "edits": [
@@ -1120,7 +1120,7 @@ async fn test_file_editor_pagination_non_overlapping_edits_and_shell_output_trun
     let fc4 = Item::FunctionCall {
         id: Some("fc_4".into()),
         call_id: "call_edit_overlap".into(),
-        name: "replace_in_file".into(),
+        name: "edit".into(),
         arguments: serde_json::json!({
             "path": "code.rs",
             "edits": [
@@ -1928,7 +1928,7 @@ async fn test_permissions_extension_prompt_and_end_to_end_allow_and_deny() {
         vec![Item::FunctionCall {
             id: Some("fc_w1".to_string()),
             call_id: "call_w1".to_string(),
-            name: "write_file".to_string(),
+            name: "write".to_string(),
             arguments: serde_json::json!({
                 "path": target_file.to_string_lossy(),
                 "content": "unlocked via request_permission"
@@ -2273,7 +2273,7 @@ async fn test_permissions_extension_omits_tool_and_guidance_when_unrestricted() 
         !sent_tool_names.contains(&"request_permission"),
         "expected no request_permission tool in model request: {sent_tool_names:?}"
     );
-    assert!(sent_tool_names.contains(&"read_file"));
+    assert!(sent_tool_names.contains(&"read"));
 
     let reported = host.reported_tools.lock().unwrap();
     assert!(!reported[0].iter().any(|t| t == "request_permission"));
@@ -2549,7 +2549,7 @@ async fn test_in_process_executor_batches_read_read_write_read_in_order() {
             Item::FunctionCall {
                 id: None,
                 call_id: "c2_write".into(),
-                name: "write_file".into(),
+                name: "write".into(),
                 arguments: serde_json::json!({
                     "path": target_file.to_string_lossy(),
                     "content": "written_in_batch_2"
@@ -2560,7 +2560,7 @@ async fn test_in_process_executor_batches_read_read_write_read_in_order() {
             Item::FunctionCall {
                 id: None,
                 call_id: "c3_read3".into(),
-                name: "read_file".into(),
+                name: "read".into(),
                 arguments: serde_json::json!({
                     "path": target_file.to_string_lossy()
                 })
@@ -2638,11 +2638,11 @@ async fn test_in_process_executor_batches_read_read_write_read_in_order() {
             "commit:c0_read1:session_history_list",
             "commit:c1_read2:session_history_list",
             // Batch 2 (sequential write)
-            "start:c2_write:write_file",
-            "commit:c2_write:write_file",
+            "start:c2_write:write",
+            "commit:c2_write:write",
             // Batch 3 (read after write)
-            "start:c3_read3:read_file",
-            "commit:c3_read3:read_file",
+            "start:c3_read3:read",
+            "commit:c3_read3:read",
         ],
         "unexpected batch execution timeline: {timeline:?}"
     );
@@ -3010,7 +3010,7 @@ async fn test_dynamic_tool_policy_reenable_mid_activation_on_realtime_drain() {
                     vec![Item::FunctionCall {
                         id: Some("fc1".into()),
                         call_id: "c1".into(),
-                        name: "read_file".into(),
+                        name: "read".into(),
                         arguments: r#"{"path":"note.txt"}"#.into(),
                         status: Some(openresponses_rust::FunctionCallStatus::Completed),
                     }],
@@ -3022,7 +3022,7 @@ async fn test_dynamic_tool_policy_reenable_mid_activation_on_realtime_drain() {
                     vec![Item::FunctionCall {
                         id: Some("fc2".into()),
                         call_id: "c2".into(),
-                        name: "write_file".into(),
+                        name: "write".into(),
                         arguments: r#"{"path":"out.txt","content":"unlocked!"}"#.into(),
                         status: Some(openresponses_rust::FunctionCallStatus::Completed),
                     }],
@@ -3049,13 +3049,13 @@ async fn test_dynamic_tool_policy_reenable_mid_activation_on_realtime_drain() {
         pending_realtime: Mutex::new(vec![
             // Drained at begin_turn of Turn 2: re-enables write_file!
             DrainedRealtimeBatch {
-                items: vec![Item::user_message("Realtime: enable write_file now!")],
-                tool_policies: vec![QueueToolPolicy::with_enabled(["write_file".to_string()])],
+                items: vec![Item::user_message("Realtime: enable write now!")],
+                tool_policies: vec![QueueToolPolicy::with_enabled(["write".to_string()])],
             },
-            // Drained at commit_model_output_with_drain of Turn 3: disables write_file again!
+            // Drained at commit_model_output_with_drain of Turn 3: disables write again!
             DrainedRealtimeBatch {
-                items: vec![Item::user_message("Realtime: disable write_file again")],
-                tool_policies: vec![QueueToolPolicy::with_disabled(["write_file".to_string()])],
+                items: vec![Item::user_message("Realtime: disable write again")],
+                tool_policies: vec![QueueToolPolicy::with_disabled(["write".to_string()])],
             },
         ]),
         reported_tools: Mutex::new(vec![]),
@@ -3084,7 +3084,7 @@ async fn test_dynamic_tool_policy_reenable_mid_activation_on_realtime_drain() {
         ancestor_tmp_dirs: vec![],
         effective_config: cfg,
         effective_permissions: PermissionPolicyLayer::default(),
-        tool_policy: QueueToolPolicy::with_disabled(["write_file".to_string()]),
+        tool_policy: QueueToolPolicy::with_disabled(["write".to_string()]),
         model_endpoint: ModelEndpointConfig {
             base_url: "http://127.0.0.1:9999/v1".into(),
             api_key: "sk-test".into(),
@@ -3116,27 +3116,27 @@ async fn test_dynamic_tool_policy_reenable_mid_activation_on_realtime_drain() {
     let seen = model.seen_tool_lists.lock().unwrap().clone();
     assert_eq!(seen.len(), 4);
     assert!(
-        !seen[0].contains(&"write_file".to_string()),
-        "Turn 1 must disable write_file"
+        !seen[0].contains(&"write".to_string()),
+        "Turn 1 must disable write"
     );
     assert!(
-        seen[1].contains(&"write_file".to_string()),
-        "Turn 2 must re-enable write_file mid-activation"
+        seen[1].contains(&"write".to_string()),
+        "Turn 2 must re-enable write mid-activation"
     );
     assert!(
-        seen[2].contains(&"write_file".to_string()),
-        "Turn 3 keeps write_file enabled"
+        seen[2].contains(&"write".to_string()),
+        "Turn 3 keeps write enabled"
     );
     assert!(
-        !seen[3].contains(&"write_file".to_string()),
-        "Turn 4 disables write_file after commit drain"
+        !seen[3].contains(&"write".to_string()),
+        "Turn 4 disables write after commit drain"
     );
 
     let reported = host.reported_tools.lock().unwrap().clone();
     assert_eq!(reported.len(), 3);
-    assert!(!reported[0].contains(&"write_file".to_string()));
-    assert!(reported[1].contains(&"write_file".to_string()));
-    assert!(!reported[2].contains(&"write_file".to_string()));
+    assert!(!reported[0].contains(&"write".to_string()));
+    assert!(reported[1].contains(&"write".to_string()));
+    assert!(!reported[2].contains(&"write".to_string()));
 }
 
 #[test]
@@ -3439,4 +3439,229 @@ fn test_linux_bwrap_command_restrict_reads_mount_order_and_denied_file_mask() {
     assert!(bind_ws_idx < ro_dw_idx, "args: {args:?}");
     assert!(ro_dw_idx < tmpfs_dd_idx, "args: {args:?}");
     assert!(ro_dw_idx < null_df_idx, "args: {args:?}");
+}
+
+fn write_test_rgb_png(path: &std::path::Path, w: u32, h: u32) {
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= b as u32;
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+    fn adler32(data: &[u8]) -> u32 {
+        let mut a = 1u32;
+        let mut b = 0u32;
+        for &byte in data {
+            a = (a + byte as u32) % 65521;
+            b = (b + a) % 65521;
+        }
+        (b << 16) | a
+    }
+    fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], data: &[u8]) {
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        let mut crc_in = Vec::with_capacity(4 + data.len());
+        crc_in.extend_from_slice(tag);
+        crc_in.extend_from_slice(data);
+        out.extend_from_slice(&crc32(&crc_in).to_be_bytes());
+    }
+
+    let mut raw = Vec::with_capacity((h as usize) * (1 + (w as usize) * 3));
+    for y in 0..h {
+        raw.push(0);
+        for x in 0..w {
+            raw.push(((x * 13 + y * 5) % 255) as u8);
+            raw.push(((x * 7 + y * 29) % 255) as u8);
+            raw.push(((x + y) * 19 % 255) as u8);
+        }
+    }
+    assert!(raw.len() <= u16::MAX as usize);
+    let len = raw.len() as u16;
+    let mut zlib = Vec::with_capacity(raw.len() + 11);
+    zlib.extend_from_slice(&[0x78, 0x01, 0x01]);
+    zlib.extend_from_slice(&len.to_le_bytes());
+    zlib.extend_from_slice(&(!len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::new();
+    png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&w.to_be_bytes());
+    ihdr.extend_from_slice(&h.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 2, 0, 0, 0]);
+    push_chunk(&mut png, b"IHDR", &ihdr);
+    push_chunk(&mut png, b"IDAT", &zlib);
+    push_chunk(&mut png, b"IEND", &[]);
+    std::fs::write(path, png).unwrap();
+}
+
+#[tokio::test]
+async fn test_wasm_image_viewer_compression_and_per_turn_cap() {
+    let wasm_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(
+        "../../extensions/image_viewer/target/wasm32-wasip2/release/ragent_image_viewer_extension.wasm",
+    );
+    if !wasm_path.exists() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    write_test_rgb_png(&ws.join("photo.png"), 32, 32);
+
+    let host = Arc::new(MockCoreHost {
+        items: Mutex::new(vec![Item::user_message("inspect photo.png")]),
+        events: Mutex::new(vec![]),
+        ..Default::default()
+    });
+
+    // Turn 1: 3 calls with include_base64=true (limit=2 -> 3rd fails) + 1 call with include_base64=false (succeeds)
+    let resp1 = make_openresponses_resource(
+        "resp_img_1",
+        "gpt-4.1",
+        vec![
+            Item::FunctionCall {
+                id: Some("fc1".into()),
+                call_id: "c1".into(),
+                name: "view_image".into(),
+                arguments: serde_json::json!({ "path": "photo.png", "detail": "thumbnail" })
+                    .to_string(),
+                status: None,
+            },
+            Item::FunctionCall {
+                id: Some("fc2".into()),
+                call_id: "c2".into(),
+                name: "view_image".into(),
+                arguments: serde_json::json!({ "path": "photo.png" }).to_string(),
+                status: None,
+            },
+            Item::FunctionCall {
+                id: Some("fc3".into()),
+                call_id: "c3".into(),
+                name: "view_image".into(),
+                arguments: serde_json::json!({ "path": "photo.png" }).to_string(),
+                status: None,
+            },
+            Item::FunctionCall {
+                id: Some("fc4".into()),
+                call_id: "c4".into(),
+                name: "view_image".into(),
+                arguments: serde_json::json!({ "path": "photo.png", "include_base64": false })
+                    .to_string(),
+                status: None,
+            },
+        ],
+        None,
+    );
+    // Turn 2: counter resets -> next include_base64=true succeeds!
+    let resp2 = make_openresponses_resource(
+        "resp_img_2",
+        "gpt-4.1",
+        vec![Item::FunctionCall {
+            id: Some("fc5".into()),
+            call_id: "c5".into(),
+            name: "view_image".into(),
+            arguments: serde_json::json!({ "path": "photo.png" }).to_string(),
+            status: None,
+        }],
+        None,
+    );
+    let resp3 = make_openresponses_resource(
+        "resp_img_3",
+        "gpt-4.1",
+        vec![Item::assistant_message("Images checked.")],
+        None,
+    );
+
+    let model_backend = Arc::new(MockModelBackend {
+        responses: Mutex::new(vec![resp1, resp2, resp3]),
+    });
+
+    let cfg = ConfigRevision::new_merged(
+        "You can inspect images.".into(),
+        ModelRequestSpec::new("gpt-4.1"),
+        vec![ExtensionSpec {
+            name: "image_viewer".into(),
+            path: wasm_path.to_string_lossy().into(),
+            enabled: true,
+            config: serde_json::json!({ "max_images_per_turn": 2 }),
+            allowed_dirs: vec![],
+            filter_env: vec![],
+        }],
+    );
+
+    let run_spec = CoreRunSpec {
+        session_id: SessionId::new("sess_img_wasm"),
+        activation_id: ActivationId::new("act_img_wasm"),
+        workspace_root: ws,
+        session_tmp_dir: tmp.path().join("tmp"),
+        extra_tmp_dirs: vec![],
+        ancestor_tmp_dirs: vec![],
+        effective_config: cfg,
+        effective_permissions: PermissionPolicyLayer::default(),
+        tool_policy: QueueToolPolicy::default(),
+        model_endpoint: ModelEndpointConfig {
+            base_url: "http://127.0.0.1:9999/v1".into(),
+            api_key: "sk-local".into(),
+            ..Default::default()
+        },
+        max_turns: Some(6),
+    };
+
+    let summary = InProcessExecutor
+        .execute(
+            run_spec,
+            host.clone(),
+            model_backend,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("execute image_viewer wasm");
+    assert_eq!(summary.final_text, "Images checked.");
+
+    let items = host.items.lock().unwrap();
+    let find_out = |cid: &str| -> String {
+        items
+            .iter()
+            .find_map(|it| match it {
+                Item::FunctionCallOutput {
+                    call_id, output, ..
+                } if call_id == cid => Some(serde_json::to_string(output).unwrap()),
+                _ => None,
+            })
+            .unwrap()
+    };
+
+    assert!(
+        find_out("c1").contains("data:image/webp;base64,"),
+        "c1: {}",
+        find_out("c1")
+    );
+    assert!(
+        find_out("c2").contains("data:image/webp;base64,"),
+        "c2: {}",
+        find_out("c2")
+    );
+    assert!(
+        find_out("c3").contains("too many view_image calls in a single turn (3 > max 2"),
+        "c3: {}",
+        find_out("c3")
+    );
+    assert!(
+        find_out("c4").contains("metadata only"),
+        "c4: {}",
+        find_out("c4")
+    );
+    assert!(
+        find_out("c5").contains("data:image/webp;base64,"),
+        "c5: {}",
+        find_out("c5")
+    );
 }

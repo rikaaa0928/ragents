@@ -145,7 +145,7 @@ fn handle_agent_prepare() -> Result<String, String> {
     }
 
     let mut prompt_additions = String::from(
-        "<skills>\nThe following skills provide specialized instructions for specific tasks.\nUse `load_skill` (or `read_file`) to load a skill's file when the task matches its description.\nWhen a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.\n\n<available_skills>\n",
+        "<skills>\nThe following skills provide specialized instructions for specific tasks.\nUse `load_skill` (or `read`) to load a skill's file when the task matches its description.\nWhen a skill file references a relative path, resolve it against the skill directory (parent of SKILL.md / dirname of the path) and use that absolute path in tool commands.\n\n<available_skills>\n",
     );
     for skill in skills.values() {
         prompt_additions.push_str(&format!(

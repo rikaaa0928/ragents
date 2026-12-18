@@ -8,7 +8,7 @@ wit_bindgen::generate!({
 
 const AGENT_PREPARE_HOOK: &str = "agent.prepare";
 const TOOLS_CALL_HOOK: &str = "tools.call";
-const FALLBACK_TIMEOUT_SECONDS: u64 = 0;
+const FALLBACK_TIMEOUT_SECONDS: u64 = 600;
 const MAX_TIMEOUT_MS: u64 = 2_147_483_647;
 const DEFAULT_MAX_LINES: usize = 2000;
 const DEFAULT_MAX_BYTES: usize = 50 * 1024; // 50KB
@@ -126,7 +126,7 @@ impl exports::ragent::extension::lifecycle::Guest for ShellExtension {
                     "enabled": true,
                     "concurrency_safe": false,
                     "name": "shell",
-                    "description": "Execute a shell command on the host system. Supports synchronous blocking execution (wait=true, default) or asynchronous background execution returning process_id and pid (wait=false). For long-running tasks (training, builds, downloads, benchmarks), prefer wait=false with lifecycle='session' and keep the command itself running in the foreground (do NOT detach with `nohup ... &` or `podman/docker run -d`); when it exits naturally, the host pushes `[System Notification: Background Process Exited]` and wakes your session if idle—so avoid sleep-polling or external timer checks. For blocking commands, output is truncated to the last 2000 lines or 50KB (whichever is hit first); if truncated, full output is saved to a temp file.",
+                    "description": "Execute a shell command on the host system. Supports synchronous blocking execution (wait=true, default; defaults to a 10-minute / 600s timeout unless overridden) or asynchronous background execution returning process_id and pid (wait=false, no default timeout). For long-running tasks (>10 minutes, such as training, builds, downloads, benchmarks), prefer wait=false with lifecycle='session' and keep the command itself running in the foreground (do NOT detach with `nohup ... &` or `podman/docker run -d`); when it exits naturally, the host pushes `[System Notification: Background Process Exited]` and wakes your session if idle—so avoid sleep-polling or external timer checks. For blocking commands, output is truncated to the last 2000 lines or 50KB (whichever is hit first); if truncated, full output is saved to a temp file.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -137,7 +137,7 @@ impl exports::ragent::extension::lifecycle::Guest for ShellExtension {
                             "wait": {
                                 "type": "boolean",
                                 "default": true,
-                                "description": "是否等待命令执行结束。默认为 true（阻塞等待并返回 stdout/stderr/exit_code）；若为 false 则由宿主机托管后台运行并立即返回 process_id 和 pid（耗时任务建议搭配 lifecycle='session'，且命令内不要再用 `&`/`-d` 脱离托管）。"
+                                "description": "是否等待命令执行结束。默认为 true（阻塞等待并返回 stdout/stderr/exit_code，默认超时 10 分钟 / 600 秒）；若为 false 则由宿主机托管后台运行并立即返回 process_id 和 pid（默认不超时，耗时任务建议搭配 lifecycle='session'，且命令内不要再用 `&`/`-d` 脱离托管）。"
                             },
                             "lifecycle": {
                                 "type": "string",
@@ -148,12 +148,12 @@ impl exports::ragent::extension::lifecycle::Guest for ShellExtension {
                             "timeout": {
                                 "type": "number",
                                 "minimum": 0,
-                                "description": "Timeout in seconds (optional, no default timeout)"
+                                "description": "Timeout in seconds (optional; defaults to 600s / 10 minutes when wait=true, and no timeout when wait=false; pass 0 to disable timeout)"
                             },
                             "timeout_seconds": {
                                 "type": "number",
                                 "minimum": 0,
-                                "description": "Timeout in seconds (optional, no default timeout; alias of timeout)"
+                                "description": "Timeout in seconds (optional; defaults to 600s / 10 minutes when wait=true, and no timeout when wait=false; pass 0 to disable timeout)"
                             }
                         },
                         "required": ["command"]
@@ -227,7 +227,10 @@ impl exports::ragent::extension::lifecycle::Guest for ShellExtension {
                     }
                 }));
 
-                Ok(serde_json::json!({"action": "continue", "payload": {"tools": tools}}).to_string())
+                Ok(
+                    serde_json::json!({"action": "continue", "payload": {"tools": tools}})
+                        .to_string(),
+                )
             }
             TOOLS_CALL_HOOK => call_tool(request.payload),
             hook => Err(format!("unsupported hook: {hook}")),
@@ -251,6 +254,35 @@ fn call_tool(payload: serde_json::Value) -> Result<String, String> {
         .map_err(|e| e.to_string())
 }
 
+fn resolve_timeout_ms(args: &serde_json::Value, wait: bool) -> Result<u64, String> {
+    match args.get("timeout").or_else(|| args.get("timeout_seconds")) {
+        Some(value) if !value.is_null() => {
+            let secs = value
+                .as_f64()
+                .ok_or("Invalid timeout: must be a finite number of seconds")?;
+            if !secs.is_finite() || secs < 0.0 {
+                return Err(
+                    "Invalid timeout: must be a finite non-negative number of seconds".into(),
+                );
+            }
+            if secs == 0.0 {
+                Ok(0)
+            } else {
+                let ms = (secs * 1000.0).round() as u64;
+                if ms > MAX_TIMEOUT_MS {
+                    return Err(format!(
+                        "Invalid timeout: maximum is {} seconds",
+                        MAX_TIMEOUT_MS / 1000
+                    ));
+                }
+                Ok(ms.max(1))
+            }
+        }
+        _ if wait => timeout_millis(default_timeout_seconds()),
+        _ => Ok(0),
+    }
+}
+
 fn handle_shell(args: &serde_json::Value) -> Result<ToolResult, String> {
     let command = args
         .get("command")
@@ -264,29 +296,7 @@ fn handle_shell(args: &serde_json::Value) -> Result<ToolResult, String> {
         .get("lifecycle")
         .and_then(serde_json::Value::as_str)
         .unwrap_or("activation");
-    let timeout_ms = match args.get("timeout").or_else(|| args.get("timeout_seconds")) {
-        Some(value) if !value.is_null() => {
-            let secs = value
-                .as_f64()
-                .ok_or("Invalid timeout: must be a finite number of seconds")?;
-            if !secs.is_finite() || secs < 0.0 {
-                return Err("Invalid timeout: must be a finite non-negative number of seconds".into());
-            }
-            if secs == 0.0 {
-                0
-            } else {
-                let ms = (secs * 1000.0).round() as u64;
-                if ms > MAX_TIMEOUT_MS {
-                    return Err(format!(
-                        "Invalid timeout: maximum is {} seconds",
-                        MAX_TIMEOUT_MS / 1000
-                    ));
-                }
-                ms.max(1)
-            }
-        }
-        _ => timeout_millis(default_timeout_seconds())?,
-    };
+    let timeout_ms = resolve_timeout_ms(args, wait)?;
 
     let req_json = serde_json::json!({
         "action": "start",
@@ -585,4 +595,48 @@ fn truncate_tail_stream(content: &str, stream_label: &str) -> String {
     }
 
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exports::ragent::extension::lifecycle::Guest;
+
+    #[test]
+    fn test_default_sync_and_async_timeouts_and_schema() {
+        ShellExtension::initialize("{}".to_string()).unwrap();
+        assert_eq!(FALLBACK_TIMEOUT_SECONDS, 600);
+        assert_eq!(
+            resolve_timeout_ms(&serde_json::json!({}), true).unwrap(),
+            600_000
+        );
+        assert_eq!(
+            resolve_timeout_ms(&serde_json::json!({}), false).unwrap(),
+            0
+        );
+        assert_eq!(
+            resolve_timeout_ms(&serde_json::json!({"timeout": 0}), true).unwrap(),
+            0
+        );
+        assert_eq!(
+            resolve_timeout_ms(&serde_json::json!({"timeout_seconds": 15}), false).unwrap(),
+            15_000
+        );
+        assert!(resolve_timeout_ms(&serde_json::json!({"timeout": -1}), true).is_err());
+
+        let prep_raw = ShellExtension::invoke(
+            serde_json::json!({ "hook": "agent.prepare", "payload": {} }).to_string(),
+        )
+        .unwrap();
+        let prep: serde_json::Value = serde_json::from_str(&prep_raw).unwrap();
+        let shell_tool = prep["payload"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "shell")
+            .unwrap();
+        let desc = shell_tool["description"].as_str().unwrap();
+        assert!(desc.contains("600s"), "desc: {desc}");
+        assert!(desc.contains("no default timeout"), "desc: {desc}");
+    }
 }

@@ -444,6 +444,8 @@ pub enum ServerToDaemonMessage {
         drained_realtime: DrainedRealtimeBatch,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         effective_items: Option<Vec<Item>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        latest_usage: Option<SessionUsageAnchor>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },

@@ -112,7 +112,7 @@ async fn test_e2e_openresponses_http_wasm_tool_and_interactive_permission_approv
     let fc_item = Item::FunctionCall {
         id: Some("fc_e2e_1".to_string()),
         call_id: "call_e2e_1".to_string(),
-        name: "write_file".to_string(),
+        name: "write".to_string(),
         arguments: serde_json::json!({
             "path": outside_file.to_string_lossy(),
             "content": "approved via declarative api-server!"

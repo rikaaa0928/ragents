@@ -32,7 +32,7 @@
 | `resolve_model_provider` | 执行需要集群模型时 | `request_id`, `model?` | `ModelProviderReply`（安全下发 `ResolvedModelProvider { model_id, base_url, api_key, extra_headers, ... }`） |
 | `heartbeat` | 周期心跳（通常 `< lease_ttl_ms / 3`） | `request_id`, `node_id`, `active_runners`, `running_activation_ids?` | `Ack`（或异常恢复指令） |
 | `accept_activation` | 收到调度并准备执行前 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `effective_config: ConfigRevision`, `effective_permission: PermissionSnapshot` | `Ack` |
-| `begin_turn` | 每轮 Turn 开始前 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `turn_id`, `include_context` | `BeginTurnReply`（原子返回：Turn 1 完整上下文 + 当前实时排队消息 `drained_realtime` 并写入 `TurnStarted`） |
+| `begin_turn` | 每轮 Turn 开始前 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `turn_id`, `include_context` | `BeginTurnReply`（原子返回：Turn 1 完整上下文、`latest_usage: Option<SessionUsageAnchor>` 与当前实时排队消息 `drained_realtime` 并写入 `TurnStarted`） |
 | `commit_batch` | 提交 Input / 模型输出 / 工具输出 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `kind`, `turn_id?`, `response_id?`, `items`, `companion_event`, `drain_realtime` | `Ack`（含 `batch_seq` 与当 `drain_realtime=true` 时同事务排空的 `drained_realtime`） |
 | `emit_event` | 发送独立生命周期事件 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `turn_id?`, `event: SessionEvent` | `Ack`（含 `resource_version`） |
 | `fetch_effective_context` | 按需单独拉取完整上下文 | `request_id`, `session_id` | `EffectiveContextReply { items }` |

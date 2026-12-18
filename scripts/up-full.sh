@@ -14,7 +14,7 @@ DEFAULT_PREPARED_IMAGE="ragents-full-runtime:bookworm-1"
 DEFAULT_CONTAINER_NAME="ragents-full"
 DEFAULT_COMPACTION_TRIGGER=400000
 DEFAULT_COMPACTION_KEEP=64000
-DEFAULT_SHELL_TIMEOUT=0
+DEFAULT_SHELL_TIMEOUT=600
 DEFAULT_PERMISSION_MODE="allow"
 
 RUNTIME_EXTENSIONS=(
@@ -832,7 +832,7 @@ write_daemon_toml() {
     printf 'name = "image_viewer"\n'
     printf 'path = "%s"\n' "$(toml_escape "${extensions_dir}/ragent_image_viewer_extension.wasm")"
     printf 'enabled = true\n'
-    printf 'config = { max_file_size_bytes = 20971520 }\n'
+    printf 'config = { max_file_size_bytes = 20971520, max_decode_pixels = 64000000, max_output_bytes = 5242880, max_images_per_turn = 16 }\n'
 
     printf '\n[[extensions]]\n'
     printf 'name = "agents_md"\n'

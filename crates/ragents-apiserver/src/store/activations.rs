@@ -216,6 +216,7 @@ impl SqliteStore {
                 _ => None,
             };
 
+            let anchor_item_count = session.status.effective_context_item_count as usize;
             let committed_items = items.clone();
             let appended_batch_seq = if !items.is_empty() {
                 let b_seq = BatchSeq::new(session.status.batch_count);
@@ -273,13 +274,23 @@ impl SqliteStore {
                     response_id: resp_id,
                     usage,
                     duration_ms,
-                } => SessionEvent::TurnCompleted {
-                    response_id: resp_id,
-                    appended_batch_seq,
-                    usage,
-                    duration_ms,
-                    items: committed_items,
-                },
+                } => {
+                    if let Some(ref u) = usage {
+                        session.status.latest_usage = Some(SessionUsageAnchor {
+                            input_tokens: u.input_tokens.max(0) as u64,
+                            output_tokens: u.output_tokens.max(0) as u64,
+                            total_tokens: u.total_tokens.max(0) as u64,
+                            anchor_item_count,
+                        });
+                    }
+                    SessionEvent::TurnCompleted {
+                        response_id: resp_id,
+                        appended_batch_seq,
+                        usage,
+                        duration_ms,
+                        items: committed_items,
+                    }
+                }
                 BatchCompanionEvent::ToolCallFinished {
                     call_id,
                     name,
@@ -336,6 +347,7 @@ impl SqliteStore {
         Ok((batch_seq, rv, drained_batch))
     }
 
+    #[allow(clippy::type_complexity)]
     pub fn begin_turn(
         &self,
         session_id: &SessionId,
@@ -343,9 +355,16 @@ impl SqliteStore {
         lease_epoch: LeaseEpoch,
         turn_id: TurnId,
         include_context: bool,
-    ) -> Result<(DrainedRealtimeBatch, Option<Vec<Item>>), StoreError> {
+    ) -> Result<
+        (
+            DrainedRealtimeBatch,
+            Option<Vec<Item>>,
+            Option<SessionUsageAnchor>,
+        ),
+        StoreError,
+    > {
         let mut events_to_publish = Vec::new();
-        let (drained_batch, effective_items) = {
+        let (drained_batch, effective_items, latest_usage) = {
             let mut conn = self.conn.lock().expect("store mutex poisoned");
             let tx = conn.transaction()?;
 
@@ -378,18 +397,21 @@ impl SqliteStore {
 
             Self::save_session_in_tx(&tx, &mut session)?;
 
-            let effective = if include_context {
-                Some(Self::resolve_effective_items_from_conn(&tx, session_id)?)
+            let (effective, latest_usage) = if include_context {
+                (
+                    Some(Self::resolve_effective_items_from_conn(&tx, session_id)?),
+                    session.status.latest_usage.clone(),
+                )
             } else {
-                None
+                (None, None)
             };
 
             tx.commit()?;
-            (drained, effective)
+            (drained, effective, latest_usage)
         };
 
         self.publish_events(events_to_publish);
-        Ok((drained_batch, effective_items))
+        Ok((drained_batch, effective_items, latest_usage))
     }
 
     pub fn emit_daemon_event(

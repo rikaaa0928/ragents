@@ -1553,3 +1553,200 @@ fn test_taints_and_tolerations_scheduling_and_no_execute_eviction() {
     assert_eq!(notice.activation_id, norm_act_id);
     assert_eq!(notice.desired_phase, DesiredActivationPhase::Cancelled);
 }
+
+#[test]
+fn test_full_context_preserves_historical_images_and_usage_anchor() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    register_test_node(&store, "node_img", vec!["gpt-4.1"], 60_000);
+
+    let img_user = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let img_tool = "data:image/webp;base64,UklGRh4AAABXRUJQVlA4TBEAAAAvAAAAAAfQ//73v/+BiOh/AAA=";
+
+    let (created, dispatches) = store
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_img_hist")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Pinned {
+                    node_id: NodeId::new("node_img"),
+                    workspace_path: PathBuf::from("/tmp/ws_img"),
+                },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: Some("prompt".to_string()),
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![],
+                permissions: PermissionPolicyLayer::default(),
+                extra_tmp_dirs: vec![],
+                tolerations: vec![],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest {
+                content: vec![
+                    openresponses_rust::MessageContent::InputText {
+                        text: "Turn 1 image".to_string(),
+                    },
+                    openresponses_rust::MessageContent::InputImage {
+                        image_url: Some(img_user.to_string()),
+                        detail: openresponses_rust::ImageDetail::Auto,
+                    },
+                ],
+                tool_policy: QueueToolPolicy::default(),
+                metadata: BTreeMap::new(),
+                model_override: None,
+            }),
+        })
+        .expect("create session");
+
+    let sess_id = SessionId::new(created.session.metadata.id);
+    let act_1 = created.spawned_activation_id.unwrap();
+    let epoch_1 = dispatches[0].lease_epoch;
+    store
+        .accept_activation(
+            &sess_id,
+            &act_1,
+            epoch_1,
+            ConfigRevision::new_merged("p".into(), ModelRequestSpec::new("gpt-4.1"), vec![]),
+            PermissionSnapshot::from_effective_policy(PermissionPolicyLayer::default()),
+        )
+        .unwrap();
+
+    // Commit tool call + tool output containing an image + final TurnCompleted with Usage
+    store
+        .commit_batch(
+            &sess_id,
+            &act_1,
+            epoch_1,
+            ItemBatchKind::ModelOutput,
+            Some(TurnId::new("t1")),
+            Some("r1".into()),
+            vec![Item::FunctionCall {
+                id: Some("fc1".into()),
+                call_id: "c1".into(),
+                name: "view_image".into(),
+                arguments: r#"{"path":"a.png"}"#.into(),
+                status: None,
+            }],
+            BatchCompanionEvent::TurnCompleted {
+                response_id: Some("r1".into()),
+                usage: None,
+                duration_ms: Some(10),
+            },
+        )
+        .unwrap();
+
+    store
+        .commit_batch(
+            &sess_id,
+            &act_1,
+            epoch_1,
+            ItemBatchKind::ToolOutput,
+            Some(TurnId::new("t1")),
+            None,
+            vec![Item::FunctionCallOutput {
+                id: None,
+                call_id: "c1".into(),
+                output: openresponses_rust::FunctionOutput::Content(vec![
+                    openresponses_rust::MessageContent::InputText {
+                        text: "Image loaded".into(),
+                    },
+                    openresponses_rust::MessageContent::InputImage {
+                        image_url: Some(img_tool.to_string()),
+                        detail: openresponses_rust::ImageDetail::Auto,
+                    },
+                ]),
+                status: None,
+            }],
+            BatchCompanionEvent::ToolCallFinished {
+                call_id: "c1".into(),
+                name: "view_image".into(),
+                success: true,
+                duration_ms: 5,
+                view_mode_placeholder: Some("[omitted]".into()),
+            },
+        )
+        .unwrap();
+
+    // Turn 2 of Activation 1 finishes with real API Usage after 3 items (user + fc + tool_out)
+    store
+        .commit_batch(
+            &sess_id,
+            &act_1,
+            epoch_1,
+            ItemBatchKind::ModelOutput,
+            Some(TurnId::new("t2")),
+            Some("r2".into()),
+            vec![Item::assistant_message("Seen both images.")],
+            BatchCompanionEvent::TurnCompleted {
+                response_id: Some("r2".into()),
+                usage: Some(openresponses_rust::Usage {
+                    input_tokens: 1234,
+                    output_tokens: 56,
+                    total_tokens: 1290,
+                    input_tokens_details: openresponses_rust::InputTokensDetails {
+                        cached_tokens: 0,
+                    },
+                    output_tokens_details: openresponses_rust::OutputTokensDetails {
+                        reasoning_tokens: 0,
+                    },
+                }),
+                duration_ms: Some(15),
+            },
+        )
+        .unwrap();
+
+    store
+        .complete_activation(
+            &sess_id,
+            &act_1,
+            epoch_1,
+            Some(TurnId::new("t2")),
+            ActivationTerminalOutcome::Succeeded { usage: None },
+        )
+        .unwrap();
+
+    let sess_after_act1 = store.get_session(&sess_id).unwrap().unwrap();
+    let anchor = sess_after_act1
+        .status
+        .latest_usage
+        .expect("latest_usage must be persisted");
+    assert_eq!(anchor.input_tokens, 1234);
+    assert_eq!(anchor.output_tokens, 56);
+    assert_eq!(anchor.total_tokens, 1290);
+    assert_eq!(anchor.anchor_item_count, 3);
+
+    // Enqueue Activation 2 with a new user message; verify Full context keeps ALL historical images
+    // (preserving KV prefix) AND begin_turn returns the persisted SessionUsageAnchor!
+    let (enq2, disp2) = store
+        .enqueue_session_message(
+            &sess_id,
+            QueueKind::Pending,
+            EnqueueSessionMessageRequest::from_text("Follow-up question on the same image"),
+        )
+        .unwrap();
+    let act_2 = enq2.spawned_activation_id.unwrap();
+    let epoch_2 = disp2[0].lease_epoch;
+    store
+        .accept_activation(
+            &sess_id,
+            &act_2,
+            epoch_2,
+            ConfigRevision::new_merged("p".into(), ModelRequestSpec::new("gpt-4.1"), vec![]),
+            PermissionSnapshot::from_effective_policy(PermissionPolicyLayer::default()),
+        )
+        .unwrap();
+
+    let (_drained, effective_items, returned_anchor) = store
+        .begin_turn(&sess_id, &act_2, epoch_2, TurnId::new("t_a2_1"), true)
+        .unwrap();
+    assert_eq!(returned_anchor, Some(anchor));
+    let items_json = serde_json::to_string(&effective_items.unwrap()).unwrap();
+    assert!(
+        items_json.contains(img_user),
+        "historical user InputImage must NOT be stripped in Full context"
+    );
+    assert!(
+        items_json.contains(img_tool),
+        "historical tool_output InputImage must NOT be stripped in Full context"
+    );
+}

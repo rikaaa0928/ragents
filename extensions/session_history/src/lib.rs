@@ -394,7 +394,7 @@ impl exports::ragent::extension::lifecycle::Guest for SessionHistoryExtension {
                                 },
                                 "tool_name": {
                                     "type": "string",
-                                    "description": "Optional filter for `function_call` / `function_call_output` items by tool name (e.g. 'shell', 'replace_in_file', 'chatroom_speak')."
+                                    "description": "Optional filter for `function_call` / `function_call_output` items by tool name (e.g. 'shell', 'edit', 'chatroom_speak')."
                                 },
                                 "include_current_session": {
                                     "type": "boolean",

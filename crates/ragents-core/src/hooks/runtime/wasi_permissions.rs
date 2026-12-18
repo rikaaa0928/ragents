@@ -475,7 +475,10 @@ impl wasi_fs_types::HostDescriptor for HostState {
         path_flags: wasi_fs_types::PathFlags,
         path: String,
     ) -> FsResult<wasi_fs_types::DescriptorStat> {
-        let (fd, _full_path) = self.remap_fd_and_resolve_path(fd, &path);
+        let (fd, full_path) = self.remap_fd_and_resolve_path(fd, &path);
+        if self.sandbox_state.is_read_denied(&full_path) {
+            return Err(wasi_fs_types::ErrorCode::NotPermitted.into());
+        }
         wasi_fs_types::HostDescriptor::stat_at(&mut self.filesystem(), fd, path_flags, path).await
     }
 
@@ -677,6 +680,10 @@ impl wasi_fs_types::HostDescriptor for HostState {
         path_flags: wasi_fs_types::PathFlags,
         path: String,
     ) -> FsResult<wasi_fs_types::MetadataHashValue> {
+        let (fd, full_path) = self.remap_fd_and_resolve_path(fd, &path);
+        if self.sandbox_state.is_read_denied(&full_path) {
+            return Err(wasi_fs_types::ErrorCode::NotPermitted.into());
+        }
         wasi_fs_types::HostDescriptor::metadata_hash_at(
             &mut self.filesystem(),
             fd,

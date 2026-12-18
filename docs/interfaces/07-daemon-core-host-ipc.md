@@ -37,7 +37,7 @@ pub trait CoreExecutor: Send + Sync {
 `ragents-core` 在 ReAct 循环内部通过 `CoreHost` 向 `ragents-daemon`（即 `DaemonCoreHost`）请求控制面协同与宿主机能力：
 - **上下文与 Turn 生命周期**：
   - `load_effective_context()`
-  - `begin_turn(turn_id, include_context) -> BeginTurnOutput { drained_realtime, effective_items? }`
+  - `begin_turn(turn_id, include_context) -> BeginTurnOutput { drained_realtime, effective_items?, latest_usage? }`
   - `report_prepared_config(extension_prompts, effective_tools)`（`agent.prepare` 结束后立即将最终 4 段式提示词和过滤后工具清单回写控制面）
   - `commit_model_output(...)` / `commit_model_output_with_drain(..., drain_realtime)` / `commit_model_output_with_drain_timed(..., drain_realtime, duration_ms?)`
   - `commit_tool_output(...)` / `commit_tool_output_with_placeholder(..., view_mode_placeholder, items)`

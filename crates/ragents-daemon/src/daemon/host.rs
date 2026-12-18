@@ -275,7 +275,7 @@ impl CoreHost for DaemonCoreHost {
         turn_id: &TurnId,
         include_context: bool,
     ) -> Result<BeginTurnOutput, CoreError> {
-        let (drained_realtime, effective_items) = self
+        let (drained_realtime, effective_items, latest_usage) = self
             .tunnel
             .begin_turn(
                 self.session_id.clone(),
@@ -289,6 +289,7 @@ impl CoreHost for DaemonCoreHost {
         Ok(BeginTurnOutput {
             drained_realtime,
             effective_items,
+            latest_usage,
         })
     }
 

@@ -88,6 +88,8 @@ pub struct BeginTurnOutput {
     pub drained_realtime: DrainedRealtimeBatch,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effective_items: Option<Vec<Item>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_usage: Option<SessionUsageAnchor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -119,6 +121,7 @@ pub trait CoreHost: Send + Sync {
         Ok(BeginTurnOutput {
             drained_realtime,
             effective_items,
+            latest_usage: None,
         })
     }
 

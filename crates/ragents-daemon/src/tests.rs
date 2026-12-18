@@ -924,14 +924,14 @@ async fn test_three_session_context_compaction_and_multi_generation_chain() {
                     Item::FunctionCall {
                         id: None,
                         call_id: "call_read_1".into(),
-                        name: "read_file".into(),
+                        name: "read".into(),
                         arguments: serde_json::json!({ "path": "config.toml" }).to_string(),
                         status: None,
                     },
                     Item::FunctionCall {
                         id: None,
                         call_id: "call_write_1".into(),
-                        name: "write_file".into(),
+                        name: "write".into(),
                         arguments: serde_json::json!({
                             "path": "output_v1.txt",
                             "content": "initial content payload that adds enough tokens to the conversation history for compaction testing."
@@ -943,7 +943,7 @@ async fn test_three_session_context_compaction_and_multi_generation_chain() {
                 2 => vec![Item::FunctionCall {
                     id: None,
                     call_id: "call_read_verify_1".into(),
-                    name: "read_file".into(),
+                    name: "read".into(),
                     arguments: serde_json::json!({ "path": "output_v1.txt" }).to_string(),
                     status: None,
                 }],
@@ -970,19 +970,19 @@ async fn test_three_session_context_compaction_and_multi_generation_chain() {
                     Item::FunctionCall {
                         id: None,
                         call_id: "call_read_2".into(),
-                        name: "read_file".into(),
+                        name: "read".into(),
                         arguments: serde_json::json!({ "path": "schema.sql" }).to_string(),
                         status: None,
                     },
                     Item::FunctionCall {
                         id: None,
                         call_id: "call_edit_2".into(),
-                        name: "replace_in_file".into(),
+                        name: "edit".into(),
                         arguments: serde_json::json!({
                             "path": "output_v1.txt",
                             "edits": [{
-                                "oldText": "initial content payload",
-                                "newText": "updated generation 2 payload"
+                                "old_text": "initial content payload",
+                                "new_text": "updated generation 2 payload"
                             }]
                         })
                         .to_string(),
@@ -992,7 +992,7 @@ async fn test_three_session_context_compaction_and_multi_generation_chain() {
                 5 => vec![Item::FunctionCall {
                     id: None,
                     call_id: "call_read_verify_2".into(),
-                    name: "read_file".into(),
+                    name: "read".into(),
                     arguments: serde_json::json!({ "path": "output_v1.txt" }).to_string(),
                     status: None,
                 }],
@@ -1936,7 +1936,7 @@ async fn test_four_segment_system_prompt_ssot_permissions_and_disabled_tools() {
                 content: vec![openresponses_rust::MessageContent::InputText {
                     text: "hello".to_string(),
                 }],
-                tool_policy: QueueToolPolicy::with_disabled(["write_file".to_string()]),
+                tool_policy: QueueToolPolicy::with_disabled(["write".to_string()]),
                 metadata: BTreeMap::new(),
                 model_override: None,
             }),
@@ -1977,10 +1977,10 @@ async fn test_four_segment_system_prompt_ssot_permissions_and_disabled_tools() {
     assert_eq!(seen_inst[0], parts.assemble());
 
     let seen_t = backend.seen_tools.lock().unwrap();
-    assert!(seen_t[0].contains(&"read_file".to_string()));
+    assert!(seen_t[0].contains(&"read".to_string()));
     assert!(
-        !seen_t[0].contains(&"write_file".to_string()),
-        "write_file was in disabled_tools and must be stripped"
+        !seen_t[0].contains(&"write".to_string()),
+        "write was in disabled_tools and must be stripped"
     );
     assert_eq!(sess.status.effective_tools, seen_t[0]);
     drop(seen_t);
@@ -2638,14 +2638,14 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
             }],
             None,
         ),
-        // Activation 1, Turn 2: write_file (covered by AllowActivation without prompting again)
+        // Activation 1, Turn 2: write (covered by AllowActivation without prompting again)
         make_openresponses_resource(
             "resp_act_2",
             "gpt-4.1",
             vec![Item::FunctionCall {
                 id: Some("fc_2".into()),
                 call_id: "call_2".into(),
-                name: "write_file".into(),
+                name: "write".into(),
                 arguments: serde_json::json!({
                     "path": target_file.to_string_lossy(),
                     "content": "first write via allow_activation"
@@ -2661,14 +2661,14 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
             vec![Item::assistant_message("Activation 1 done.")],
             None,
         ),
-        // Activation 2, Turn 1: passive write_file (AllowActivation expired -> prompts -> AllowOnce!)
+        // Activation 2, Turn 1: passive write (AllowActivation expired -> prompts -> AllowOnce!)
         make_openresponses_resource(
             "resp_once_1",
             "gpt-4.1",
             vec![Item::FunctionCall {
                 id: Some("fc_3".into()),
                 call_id: "call_3".into(),
-                name: "write_file".into(),
+                name: "write".into(),
                 arguments: serde_json::json!({
                     "path": target_file.to_string_lossy(),
                     "content": "second write via passive allow_once"
@@ -2684,14 +2684,14 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
             vec![Item::assistant_message("Activation 2 done.")],
             None,
         ),
-        // Activation 3, Turn 1: passive write_file again (AllowOnce did not persist -> AllowSession!)
+        // Activation 3, Turn 1: passive write again (AllowOnce did not persist -> AllowSession!)
         make_openresponses_resource(
             "resp_sess_1",
             "gpt-4.1",
             vec![Item::FunctionCall {
                 id: Some("fc_4".into()),
                 call_id: "call_4".into(),
-                name: "write_file".into(),
+                name: "write".into(),
                 arguments: serde_json::json!({
                     "path": target_file.to_string_lossy(),
                     "content": "third write via allow_session"
@@ -2707,14 +2707,14 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
             vec![Item::assistant_message("Activation 3 done.")],
             None,
         ),
-        // Activation 4, Turn 1: write_file again (AllowSession persisted, so zero prompts!)
+        // Activation 4, Turn 1: write again (AllowSession persisted, so zero prompts!)
         make_openresponses_resource(
             "resp_sess_3",
             "gpt-4.1",
             vec![Item::FunctionCall {
                 id: Some("fc_5".into()),
                 call_id: "call_5".into(),
-                name: "write_file".into(),
+                name: "write".into(),
                 arguments: serde_json::json!({
                     "path": target_file.to_string_lossy(),
                     "content": "fourth write persisted"
@@ -2852,14 +2852,14 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
     }
     assert_eq!(
         act1_perm_prompts, 1,
-        "request_permission AllowActivation must satisfy write_file in act1 with zero duplicate prompts"
+        "request_permission AllowActivation must satisfy write in act1 with zero duplicate prompts"
     );
     assert_eq!(
         std::fs::read_to_string(&target_file).unwrap(),
         "first write via allow_activation"
     );
 
-    // Activation 2: AllowActivation expired; passive write_file triggers prompt -> AllowOnce succeeds!
+    // Activation 2: AllowActivation expired; passive write triggers prompt -> AllowOnce succeeds!
     let act2 = client
         .enqueue_session_message(
             &sess_id,
@@ -3039,14 +3039,14 @@ async fn test_concurrent_reads_same_external_dir_deduplicates_permission_ask() {
                 Item::FunctionCall {
                     id: Some("fc_a".into()),
                     call_id: "call_read_a".into(),
-                    name: "read_file".into(),
+                    name: "read".into(),
                     arguments: serde_json::json!({ "path": file_a.to_string_lossy() }).to_string(),
                     status: None,
                 },
                 Item::FunctionCall {
                     id: Some("fc_b".into()),
                     call_id: "call_read_b".into(),
-                    name: "read_file".into(),
+                    name: "read".into(),
                     arguments: serde_json::json!({ "path": file_b.to_string_lossy() }).to_string(),
                     status: None,
                 },
@@ -3360,7 +3360,7 @@ async fn test_allow_session_write_covers_subsequent_read_without_extra_prompt() 
     let call1 = Item::FunctionCall {
         id: Some("fc_w".into()),
         call_id: "call_w".into(),
-        name: "write_file".into(),
+        name: "write".into(),
         arguments: serde_json::json!({
             "path": target_file.to_string_lossy(),
             "content": "hello_write_read"
@@ -3371,7 +3371,7 @@ async fn test_allow_session_write_covers_subsequent_read_without_extra_prompt() 
     let call2 = Item::FunctionCall {
         id: Some("fc_r".into()),
         call_id: "call_r".into(),
-        name: "read_file".into(),
+        name: "read".into(),
         arguments: serde_json::json!({
             "path": target_file.to_string_lossy()
         })
@@ -3573,7 +3573,7 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
                 .push((tool_names.clone(), input_json.clone()));
 
             if idx == 0 {
-                // Activation 1, Turn 1 (`write_file` disabled): enqueue 2 Pending (1 withdrawn) + 1 Realtime re-enabling `write_file`!
+                // Activation 1, Turn 1 (`write` disabled): enqueue 2 Pending (1 withdrawn) + 1 Realtime re-enabling `write`!
                 let sess_id = self.session_id.lock().unwrap().clone().unwrap();
                 let p_drop = self
                     .client
@@ -3604,9 +3604,9 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
                         QueueKind::Realtime,
                         EnqueueSessionMessageRequest {
                             content: vec![openresponses_rust::MessageContent::InputText {
-                                text: "urgent unlock write_file".to_string(),
+                                text: "urgent unlock write".to_string(),
                             }],
-                            tool_policy: QueueToolPolicy::with_enabled(["write_file".to_string()]),
+                            tool_policy: QueueToolPolicy::with_enabled(["write".to_string()]),
                             metadata: BTreeMap::new(),
                             model_override: None,
                         },
@@ -3619,7 +3619,7 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
                     vec![Item::FunctionCall {
                         id: Some("fc_dq_1".into()),
                         call_id: "call_dq_1".into(),
-                        name: "read_file".into(),
+                        name: "read".into(),
                         arguments: serde_json::json!({ "path": "missing.txt" }).to_string(),
                         status: None,
                     }],
@@ -3628,10 +3628,10 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
             }
 
             if idx == 1 {
-                // Activation 1, Turn 2: `write_file` MUST now be re-enabled in request.tools!
+                // Activation 1, Turn 2: `write` MUST now be re-enabled in request.tools!
                 assert!(
-                    tool_names.contains(&"write_file".to_string()),
-                    "Turn 2 must dynamically re-enable write_file: {tool_names:?}"
+                    tool_names.contains(&"write".to_string()),
+                    "Turn 2 must dynamically re-enable write: {tool_names:?}"
                 );
                 return Ok(make_openresponses_resource(
                     "resp_dq_2",
@@ -3639,7 +3639,7 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
                     vec![Item::FunctionCall {
                         id: Some("fc_dq_2".into()),
                         call_id: "call_dq_2".into(),
-                        name: "write_file".into(),
+                        name: "write".into(),
                         arguments: serde_json::json!({
                             "path": "unlocked.txt",
                             "content": "ok_mid_turn"
@@ -3681,7 +3681,7 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
     let daemon_cancel = CancellationToken::new();
     daemon.start(daemon_cancel.clone()).await.unwrap();
 
-    // Create idle session first, subscribe SSE, then enqueue initial Pending with `write_file` disabled
+    // Create idle session first, subscribe SSE, then enqueue initial Pending with `write` disabled
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_dual_q")),
@@ -3731,7 +3731,7 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
                 content: vec![openresponses_rust::MessageContent::InputText {
                     text: "start muted act 1".to_string(),
                 }],
-                tool_policy: QueueToolPolicy::with_disabled(["write_file".to_string()]),
+                tool_policy: QueueToolPolicy::with_disabled(["write".to_string()]),
                 metadata: BTreeMap::new(),
                 model_override: None,
             },
@@ -3770,16 +3770,12 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
     );
     let recorded = turn_tools.lock().unwrap();
     assert!(
-        !recorded[0].0.contains(&"write_file".to_string()),
-        "Activation 1 Turn 1 must start without write_file: {:?}",
+        !recorded[0].0.contains(&"write".to_string()),
+        "Activation 1 Turn 1 must start without write: {:?}",
         recorded[0].0
     );
     assert!(
-        recorded
-            .last()
-            .unwrap()
-            .0
-            .contains(&"write_file".to_string()),
+        recorded.last().unwrap().0.contains(&"write".to_string()),
         "Activation 2 (kept pending task) must NOT inherit Activation 1 disabled_tools: {:?}",
         recorded.last().unwrap().0
     );
@@ -4043,14 +4039,14 @@ async fn permission_deny_with_optional_message_reaches_events_and_tools() {
     let server_url = format!("http://{addr}");
 
     let script = Arc::new(Mutex::new(vec![
-        // Turn 1: passive WASI FS permission trigger via read_file
+        // Turn 1: passive WASI FS permission trigger via read
         make_openresponses_resource(
             "resp_deny_1",
             "gpt-4.1",
             vec![Item::FunctionCall {
                 id: Some("fc_read".into()),
                 call_id: "call_read_denied".into(),
-                name: "read_file".into(),
+                name: "read".into(),
                 arguments: serde_json::json!({
                     "path": secret_file.to_string_lossy(),
                 })
@@ -4195,14 +4191,14 @@ async fn permission_deny_with_optional_message_reaches_events_and_tools() {
         .iter()
         .find(|(id, _)| id == "call_read_denied")
         .map(|(_, text)| text.clone())
-        .expect("read_file output captured");
+        .expect("read output captured");
     assert!(
         read_out.contains("请到房间共享目录读取素材，不要访问别人的私有目录"),
-        "expected WASI read_file denial output to include user message, got: {read_out}"
+        "expected WASI read denial output to include user message, got: {read_out}"
     );
     assert!(
         read_out.contains("[PERMISSION_DENIED]"),
-        "expected WASI read_file denial output to include [PERMISSION_DENIED], got: {read_out}"
+        "expected WASI read denial output to include [PERMISSION_DENIED], got: {read_out}"
     );
 
     let reqperm_out = outputs
@@ -4387,28 +4383,28 @@ async fn test_recent_three_ancestor_session_tmp_dirs_e2e() {
                 Item::FunctionCall {
                     id: Some("fc_s3".into()),
                     call_id: "call_read_s3".into(),
-                    name: "read_file".into(),
+                    name: "read".into(),
                     arguments: serde_json::json!({ "path": file_s3.to_string_lossy() }).to_string(),
                     status: None,
                 },
                 Item::FunctionCall {
                     id: Some("fc_s2".into()),
                     call_id: "call_read_s2".into(),
-                    name: "read_file".into(),
+                    name: "read".into(),
                     arguments: serde_json::json!({ "path": file_s2.to_string_lossy() }).to_string(),
                     status: None,
                 },
                 Item::FunctionCall {
                     id: Some("fc_s1".into()),
                     call_id: "call_read_s1".into(),
-                    name: "read_file".into(),
+                    name: "read".into(),
                     arguments: serde_json::json!({ "path": file_s1.to_string_lossy() }).to_string(),
                     status: None,
                 },
                 Item::FunctionCall {
                     id: Some("fc_s0".into()),
                     call_id: "call_read_s0".into(),
-                    name: "read_file".into(),
+                    name: "read".into(),
                     arguments: serde_json::json!({ "path": file_s0.to_string_lossy() }).to_string(),
                     status: None,
                 },
@@ -4561,7 +4557,7 @@ async fn test_deny_on_ask_prevents_interactive_wait() {
                     vec![Item::FunctionCall {
                         id: Some("fc_doa".into()),
                         call_id: "call_doa".into(),
-                        name: "read_file".into(),
+                        name: "read".into(),
                         arguments: serde_json::json!({
                             "path": self.outside_file.to_string_lossy()
                         })
@@ -5053,4 +5049,209 @@ fail_policy = "fail_open"
     let reparsed: DaemonConfig = toml::from_str(&effective_toml).unwrap();
     assert_eq!(reparsed.interceptors.len(), 1);
     assert_eq!(reparsed.extensions.len(), 1);
+}
+
+#[tokio::test]
+async fn test_cross_activation_usage_anchor_and_image_compaction_rollover() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let compaction_wasm = manifest_dir.join(
+        "../../extensions/compaction/target/wasm32-wasip2/release/ragent_compaction_extension.wasm",
+    );
+    if !compaction_wasm.exists() {
+        return;
+    }
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let state = ApiServerState::new(store, 5_000);
+    let s_cancel = CancellationToken::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = serve_tcp(listener, state, s_cancel.clone()).await.unwrap();
+    let server_url = format!("http://{addr}");
+    let client = RagentsClient::new(server_url.clone());
+
+    struct AnchorCompactionBackend {
+        step: Mutex<usize>,
+    }
+    #[async_trait]
+    impl ModelBackend for AnchorCompactionBackend {
+        async fn create_response(
+            &self,
+            _endpoint: &ModelEndpointConfig,
+            request: CreateResponseBody,
+        ) -> Result<ResponseResource, CoreError> {
+            let input_json = serde_json::to_string(&request.input).unwrap_or_default();
+            if request
+                .instructions
+                .as_deref()
+                .unwrap_or_default()
+                .contains("context summarization assistant")
+            {
+                assert!(
+                    input_json.contains("[1 image attachment(s)]"),
+                    "compaction summary prompt must reflect historical image attachment: {input_json}"
+                );
+                return Ok(make_openresponses_resource(
+                    "resp_anchor_sum",
+                    "gpt-4.1",
+                    vec![Item::assistant_message(
+                        "## Goal\nContinue after anchored image turn.",
+                    )],
+                    None,
+                ));
+            }
+
+            let cur = {
+                let mut g = self.step.lock().unwrap();
+                *g += 1;
+                *g
+            };
+            match cur {
+                1 => Ok(make_openresponses_resource(
+                    "resp_anchor_1",
+                    "gpt-4.1",
+                    vec![Item::assistant_message("ok1")],
+                    // Input was tiny locally, but API billed 390 input_tokens (< 400 trigger)
+                    Some(openresponses_rust::Usage {
+                        input_tokens: 390,
+                        output_tokens: 10,
+                        total_tokens: 400,
+                        input_tokens_details: openresponses_rust::InputTokensDetails {
+                            cached_tokens: 0,
+                        },
+                        output_tokens_details: openresponses_rust::OutputTokensDetails {
+                            reasoning_tokens: 0,
+                        },
+                    }),
+                )),
+                _ => {
+                    assert!(
+                        input_json.contains("[Compaction Summary]"),
+                        "Activation 2 must compact immediately using SessionUsageAnchor before model turn: {input_json}"
+                    );
+                    Ok(make_openresponses_resource(
+                        "resp_anchor_2",
+                        "gpt-4.1",
+                        vec![Item::assistant_message(
+                            "Continued after anchored compaction.",
+                        )],
+                        None,
+                    ))
+                }
+            }
+        }
+    }
+
+    let tmp = tempfile::Builder::new()
+        .prefix("ragents-anchor-compact-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let ws_dir = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let mut cfg = DaemonConfig::default_local("node_anchor_compact", &server_url);
+    cfg.temp_root_dir = tmp.path().join("tmp");
+    cfg.extensions = vec![ExtensionSpec {
+        name: "compaction".into(),
+        path: compaction_wasm.to_string_lossy().to_string(),
+        enabled: true,
+        config: serde_json::json!({
+            "enabled": true,
+            "trigger_tokens": 400,
+            "keep_recent_tokens": 20
+        }),
+        allowed_dirs: vec![],
+        filter_env: vec![],
+    }];
+
+    let daemon = AgentDaemon::new(cfg).with_model_backend(Arc::new(AnchorCompactionBackend {
+        step: Mutex::new(0),
+    }));
+    let d_cancel = CancellationToken::new();
+    daemon.start(d_cancel.clone()).await.unwrap();
+
+    let mut watch = client.watch_events(None, 0).await.unwrap();
+    let img_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_anchor_0")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Pinned {
+                    node_id: NodeId::new("node_anchor_compact"),
+                    workspace_path: ws_dir,
+                },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: Some("Helper".into()),
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![],
+                permissions: PermissionPolicyLayer::default(),
+                extra_tmp_dirs: vec![],
+                tolerations: vec![],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest {
+                content: vec![
+                    openresponses_rust::MessageContent::InputText { text: "hi".into() },
+                    openresponses_rust::MessageContent::InputImage {
+                        image_url: Some(img_url.into()),
+                        detail: openresponses_rust::ImageDetail::Auto,
+                    },
+                ],
+                tool_policy: QueueToolPolicy::default(),
+                metadata: BTreeMap::new(),
+                model_override: None,
+            }),
+        })
+        .await
+        .unwrap();
+    let sess_1_id = SessionId::new(created.session.metadata.id);
+    let act_1_id = created.spawned_activation_id.unwrap();
+
+    while let Some(Ok(env)) = watch.next().await {
+        if env.activation_id.as_ref() == Some(&act_1_id)
+            && matches!(env.event, SessionEvent::ActivationCompleted { .. })
+        {
+            break;
+        }
+    }
+
+    // Activation 2 adds a short user prompt (>20 tokens): 390 anchored + ~28 trailing >= 400 triggers compaction BEFORE calling model!
+    let _enq2 = client
+        .enqueue_session_message(
+            &sess_1_id,
+            QueueKind::Pending,
+            EnqueueSessionMessageRequest::from_text(
+                "Please follow up with a concise summary of the current task and next steps for our test.",
+            ),
+        )
+        .await
+        .unwrap();
+
+    let mut cont_act_id: Option<ActivationId> = None;
+    let mut compacted = false;
+    while let Some(Ok(env)) = watch.next().await {
+        if let SessionEvent::SessionCompacted {
+            ref continued_activation_id,
+            ..
+        } = env.event
+        {
+            compacted = true;
+            cont_act_id = Some(continued_activation_id.clone());
+        }
+        if let Some(ref target_act) = cont_act_id {
+            if env.activation_id.as_ref() == Some(target_act)
+                && matches!(env.event, SessionEvent::ActivationCompleted { .. })
+            {
+                break;
+            }
+        }
+    }
+    assert!(
+        compacted,
+        "Activation 2 must trigger anchored compaction immediately"
+    );
+
+    d_cancel.cancel();
+    s_cancel.cancel();
 }

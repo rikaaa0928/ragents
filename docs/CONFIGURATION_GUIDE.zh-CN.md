@@ -101,7 +101,7 @@ default_max_output_tokens = 8192
 [[extensions]]
 name = "shell"
 enabled = true
-config = { default_timeout_seconds = 0, max_output_lines = 2000, max_output_bytes = 51200 }
+config = { default_timeout_seconds = 600, max_output_lines = 2000, max_output_bytes = 51200 }
 
 [[extensions]]
 name = "file_editor"

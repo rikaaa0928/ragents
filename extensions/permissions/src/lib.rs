@@ -147,7 +147,7 @@ impl exports::ragent::extension::lifecycle::Guest for PermissionsExtension {
 Your workspace directory (`.`), room shared temporary directory (if any), and `$TMPDIR` are authorized for read/write by default—operate on them directly without calling `request_permission`.\n\
 External filesystem paths default to interactive approval (`ask`):\n\
 1. Do NOT stop or give up simply because a required path is outside `.` or because an initial command/tool reports `Permission denied`, `Operation not permitted`, `Read-only file system`, or sandbox access errors.\n\
-2. File/image tools (`read_file`, `write_file`, `replace_in_file`, `view_image`) and `shell` automatically trigger an interactive approval prompt on unauthorized paths—attempt the operation directly, or call `request_permission` to explicitly request access when `shell`/container/compound workflows or nonexistent external directories are restricted or need pre-authorization.\n\
+2. Text/image tools (`read`, `write`, `edit`, `view_image`) and `shell` automatically trigger an interactive approval prompt on unauthorized paths—attempt the operation directly, or call `request_permission` to explicitly request access when `shell`/container/compound workflows or nonexistent external directories are restricted or need pre-authorization.\n\
 3. `file_write` automatically includes read access (`file_read`) for the granted path (unless read is explicitly denied by policy): when you already have or are requesting `file_write`, do NOT request `file_read` separately for the same path.\n\
 4. Only stop or switch approaches for that target if the user explicitly denies approval (`Denied by user interaction` / `[PERMISSION_DENIED]`) or policy blocks it (`Denied by permission policy`).\n\
 </permission_guidance>";

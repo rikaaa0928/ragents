@@ -63,16 +63,13 @@ struct WriteFileArgs {
 
 #[derive(Deserialize)]
 struct EditItem {
-    #[serde(alias = "oldText", alias = "old_str")]
     old_text: String,
-    #[serde(alias = "newText", alias = "new_str")]
     new_text: String,
 }
 
 #[derive(Deserialize)]
 struct ReplaceInFileArgs {
     path: String,
-    #[serde(alias = "replacements")]
     edits: Vec<EditItem>,
 }
 
@@ -112,14 +109,14 @@ impl exports::ragent::extension::lifecycle::Guest for FileEditorExtension {
                 tools.push(serde_json::json!({
                     "enabled": true,
                     "concurrency_safe": true,
-                    "name": "read_file",
-                    "description": "Read the contents of a text file. Output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
+                    "name": "read",
+                    "description": "Read the UTF-8 contents of a text file (source code, configs, Markdown, logs, JSON, etc.). Do NOT use for images or binary files—use view_image for PNG/JPEG/WEBP images. Output is truncated to 2000 lines or 50KB (whichever is hit first). Use offset/limit for large files. When you need the full file, continue with offset until complete.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "path": {
                                 "type": "string",
-                                "description": "Path to the file to read (relative or absolute)"
+                                "description": "Path to the text file to read (relative or absolute)"
                             },
                             "offset": {
                                 "type": "integer",
@@ -139,18 +136,18 @@ impl exports::ragent::extension::lifecycle::Guest for FileEditorExtension {
                 tools.push(serde_json::json!({
                     "enabled": true,
                     "concurrency_safe": false,
-                    "name": "write_file",
-                    "description": "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
+                    "name": "write",
+                    "description": "Write UTF-8 text content to a text file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories. Intended only for text/source files, not binary files.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "path": {
                                 "type": "string",
-                                "description": "Path to the file to write (relative or absolute)"
+                                "description": "Path to the text file to write (relative or absolute)"
                             },
                             "content": {
                                 "type": "string",
-                                "description": "Content to write to the file"
+                                "description": "UTF-8 text content to write to the file"
                             }
                         },
                         "required": ["path", "content"]
@@ -160,14 +157,14 @@ impl exports::ragent::extension::lifecycle::Guest for FileEditorExtension {
                 tools.push(serde_json::json!({
                     "enabled": true,
                     "concurrency_safe": false,
-                    "name": "replace_in_file",
-                    "description": "Edit a single file using exact text replacement. Every edits[].old_text must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
+                    "name": "edit",
+                    "description": "Edit a single UTF-8 text file using exact text replacement. Every edits[].old_text must match a unique, non-overlapping region of the original file. If two changes affect the same block or nearby lines, merge them into one edit instead of emitting overlapping edits. Do not include large unchanged regions just to connect distant changes.",
                     "parameters": {
                         "type": "object",
                         "properties": {
                             "path": {
                                 "type": "string",
-                                "description": "Path to the file to edit (relative or absolute)"
+                                "description": "Path to the text file to edit (relative or absolute)"
                             },
                             "edits": {
                                 "type": "array",
@@ -192,7 +189,10 @@ impl exports::ragent::extension::lifecycle::Guest for FileEditorExtension {
                     }
                 }));
 
-                Ok(serde_json::json!({"action": "continue", "payload": {"tools": tools}}).to_string())
+                Ok(
+                    serde_json::json!({"action": "continue", "payload": {"tools": tools}})
+                        .to_string(),
+                )
             }
             TOOLS_CALL_HOOK => call_tool(request.payload),
             hook => Err(format!("unsupported hook: {hook}")),
@@ -205,27 +205,27 @@ impl exports::ragent::extension::lifecycle::Guest for FileEditorExtension {
 fn call_tool(payload: serde_json::Value) -> Result<String, String> {
     let call: ToolCallRequest = serde_json::from_value(payload).map_err(|e| e.to_string())?;
     let result = match call.name.as_str() {
-        "read_file" => match serde_json::from_value::<ReadFileArgs>(call.arguments) {
+        "read" => match serde_json::from_value::<ReadFileArgs>(call.arguments) {
             Ok(args) => handle_read_file(&args.path, args.offset, args.limit),
             Err(e) => ToolResult {
                 success: false,
-                output: format!("invalid arguments for read_file: {e}"),
+                output: format!("invalid arguments for read: {e}"),
                 error: Some(e.to_string()),
             },
         },
-        "write_file" => match serde_json::from_value::<WriteFileArgs>(call.arguments) {
+        "write" => match serde_json::from_value::<WriteFileArgs>(call.arguments) {
             Ok(args) => handle_write_file(&args.path, &args.content),
             Err(e) => ToolResult {
                 success: false,
-                output: format!("invalid arguments for write_file: {e}"),
+                output: format!("invalid arguments for write: {e}"),
                 error: Some(e.to_string()),
             },
         },
-        "replace_in_file" => match serde_json::from_value::<ReplaceInFileArgs>(call.arguments) {
+        "edit" => match serde_json::from_value::<ReplaceInFileArgs>(call.arguments) {
             Ok(args) => handle_replace_in_file(&args.path, &args.edits),
             Err(e) => ToolResult {
                 success: false,
-                output: format!("invalid arguments for replace_in_file: {e}"),
+                output: format!("invalid arguments for edit: {e}"),
                 error: Some(e.to_string()),
             },
         },
@@ -481,8 +481,8 @@ struct MatchedEdit {
 
 fn handle_replace_in_file(path_str: &str, edits: &[EditItem]) -> ToolResult {
     if edits.is_empty() {
-        let msg = "Edit tool input is invalid. edits must contain at least one replacement."
-            .to_string();
+        let msg =
+            "Edit tool input is invalid. edits must contain at least one replacement.".to_string();
         return ToolResult {
             success: false,
             output: msg.clone(),

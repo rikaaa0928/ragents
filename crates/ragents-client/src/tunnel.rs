@@ -772,7 +772,14 @@ impl DaemonTunnelHandle {
         lease_epoch: LeaseEpoch,
         turn_id: TurnId,
         include_context: bool,
-    ) -> Result<(DrainedRealtimeBatch, Option<Vec<Item>>), ClientError> {
+    ) -> Result<
+        (
+            DrainedRealtimeBatch,
+            Option<Vec<Item>>,
+            Option<SessionUsageAnchor>,
+        ),
+        ClientError,
+    > {
         let request_id = format!("req_{}", Uuid::now_v7());
         let resp = self
             .call(DaemonToServerMessage::BeginTurn {
@@ -789,8 +796,9 @@ impl DaemonTunnelHandle {
                 ok: true,
                 drained_realtime,
                 effective_items,
+                latest_usage,
                 ..
-            } => Ok((drained_realtime, effective_items)),
+            } => Ok((drained_realtime, effective_items, latest_usage)),
             ServerToDaemonMessage::BeginTurnReply {
                 ok: false, error, ..
             } => Err(ClientError::Tunnel(
