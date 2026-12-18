@@ -1114,6 +1114,14 @@ pub async fn connect_daemon_tunnel(
     connect_daemon_tunnel_with_token(ws_url, None).await
 }
 
+const MAX_DAEMON_TUNNEL_WS_BYTES: usize = 1024 * 1024 * 1024;
+
+fn daemon_tunnel_ws_config() -> tokio_tungstenite::tungstenite::protocol::WebSocketConfig {
+    tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default()
+        .max_message_size(Some(MAX_DAEMON_TUNNEL_WS_BYTES))
+        .max_frame_size(Some(MAX_DAEMON_TUNNEL_WS_BYTES))
+}
+
 pub async fn connect_daemon_tunnel_with_token(
     ws_url: &str,
     auth_token: Option<&str>,
@@ -1151,9 +1159,10 @@ pub async fn connect_daemon_tunnel_with_token(
     let _ = socket2::SockRef::from(&tcp_stream).set_tcp_keepalive(&keepalive);
 
     crate::ensure_rustls_crypto_provider();
-    let (ws_stream, _) = client_async_tls_with_config(req, tcp_stream, None, None)
-        .await
-        .map_err(|e| ClientError::WebSocket(Box::new(e)))?;
+    let (ws_stream, _) =
+        client_async_tls_with_config(req, tcp_stream, Some(daemon_tunnel_ws_config()), None)
+            .await
+            .map_err(|e| ClientError::WebSocket(Box::new(e)))?;
     let (mut ws_sink, mut ws_source) = ws_stream.split();
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<DaemonToServerMessage>();
@@ -1189,7 +1198,8 @@ pub async fn connect_daemon_tunnel_with_token(
                         break;
                     };
                     if let Ok(text) = serde_json::to_string(&msg) {
-                        if ws_sink.send(WsMessage::Text(text.into())).await.is_err() {
+                        if let Err(err) = ws_sink.send(WsMessage::Text(text.into())).await {
+                            eprintln!("[ragents-client] daemon tunnel write error: {err}");
                             break;
                         }
                     }
@@ -1215,7 +1225,11 @@ pub async fn connect_daemon_tunnel_with_token(
                 _ = reader_cancel.cancelled() => break,
                 next_frame = ws_source.next() => match next_frame {
                     Some(Ok(frame)) => frame,
-                    _ => break,
+                    Some(Err(err)) => {
+                        eprintln!("[ragents-client] daemon tunnel read error: {err}");
+                        break;
+                    }
+                    None => break,
                 }
             };
             let text = match frame {

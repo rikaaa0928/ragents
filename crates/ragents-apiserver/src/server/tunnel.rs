@@ -14,6 +14,8 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+const MAX_DAEMON_TUNNEL_WS_BYTES: usize = 1024 * 1024 * 1024;
+
 pub(crate) async fn handle_daemon_tunnel(
     ws: WebSocketUpgrade,
     headers: HeaderMap,
@@ -28,7 +30,10 @@ pub(crate) async fn handle_daemon_tunnel(
             &headers,
         )
         .await?;
-    Ok(ws.on_upgrade(move |socket| run_daemon_tunnel_socket(socket, state)))
+    Ok(ws
+        .max_message_size(MAX_DAEMON_TUNNEL_WS_BYTES)
+        .max_frame_size(MAX_DAEMON_TUNNEL_WS_BYTES)
+        .on_upgrade(move |socket| run_daemon_tunnel_socket(socket, state)))
 }
 
 async fn run_daemon_tunnel_socket(socket: WebSocket, state: ApiServerState) {
@@ -52,7 +57,10 @@ async fn run_daemon_tunnel_socket(socket: WebSocket, state: ApiServerState) {
                         break;
                     };
                     if let Ok(text) = serde_json::to_string(&msg) {
-                        if ws_sender.send(Message::Text(text.into())).await.is_err() {
+                        if let Err(err) = ws_sender.send(Message::Text(text.into())).await {
+                            eprintln!(
+                                "[ragents-apiserver] tunnel writer error (conn_id={conn_id}): {err}"
+                            );
                             break;
                         }
                     }
@@ -69,8 +77,16 @@ async fn run_daemon_tunnel_socket(socket: WebSocket, state: ApiServerState) {
             _ = conn_cancel.cancelled() => break,
             f = ws_receiver.next() => f,
         };
-        let Some(Ok(frame)) = next_frame else {
-            break;
+        let frame = match next_frame {
+            Some(Ok(frame)) => frame,
+            Some(Err(err)) => {
+                eprintln!(
+                    "[ragents-apiserver] tunnel read error (conn_id={conn_id}, node={:?}): {err}",
+                    registered_node_id
+                );
+                break;
+            }
+            None => break,
         };
         let text = match frame {
             Message::Text(t) => t.to_string(),

@@ -842,3 +842,126 @@ async fn list_and_stop_session_background_processes_roundtrip() {
     responder_handle.abort();
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn test_daemon_tunnel_supports_large_frames_above_default_64mib() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let state = ApiServerState::new(store, DEFAULT_LEASE_TTL_MS);
+    let cancel = CancellationToken::new();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = serve_tcp(listener, state, cancel.clone())
+        .await
+        .expect("serve");
+    let client = RagentsClient::new(format!("http://{addr}"));
+    let (tunnel, mut push_rx) = connect_daemon_tunnel(&client.ws_tunnel_url())
+        .await
+        .expect("connect daemon tunnel");
+
+    tunnel
+        .register_node(
+            NodeId::new("node_large_ws"),
+            "large-ws-host".to_string(),
+            "linux".to_string(),
+            "x86_64".to_string(),
+            BTreeMap::new(),
+            vec!["gpt-4.1".to_string()],
+            Some("gpt-4.1".to_string()),
+            vec!["shell".to_string()],
+            2,
+        )
+        .await
+        .expect("register node");
+
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_large_ws")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Pinned {
+                    node_id: NodeId::new("node_large_ws"),
+                    workspace_path: std::path::PathBuf::from("/tmp"),
+                },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: None,
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![],
+                permissions: PermissionPolicyLayer::default(),
+                extra_tmp_dirs: vec![],
+                tolerations: vec![],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("hello")),
+        })
+        .await
+        .expect("create session");
+
+    let (sess, act, lease_epoch) = loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), push_rx.recv())
+            .await
+            .expect("dispatch timeout")
+            .expect("dispatch channel")
+        {
+            DaemonPushEvent::DispatchActivation {
+                session,
+                activation,
+                lease_epoch,
+                ..
+            } => break (session, activation, lease_epoch),
+            _ => continue,
+        }
+    };
+
+    tunnel
+        .accept_activation(
+            SessionId::new(sess.metadata.id.clone()),
+            ActivationId::new(act.metadata.id.clone()),
+            lease_epoch,
+            ConfigRevision::new_merged(
+                "system".to_string(),
+                ModelRequestSpec::new("gpt-4.1"),
+                vec![],
+            ),
+            PermissionSnapshot::from_effective_policy(PermissionPolicyLayer::default()),
+        )
+        .await
+        .expect("accept");
+
+    // 70 MiB payload exceeds default tungstenite/axum 64 MiB message and 16 MiB frame caps
+    let big_text = "A".repeat(70 * 1024 * 1024);
+    let batch_seq = tunnel
+        .commit_batch(
+            SessionId::new(sess.metadata.id.clone()),
+            ActivationId::new(act.metadata.id.clone()),
+            lease_epoch,
+            ItemBatchKind::ToolOutput,
+            Some(TurnId::new("turn_big_1")),
+            None,
+            vec![Item::assistant_message(&big_text)],
+            BatchCompanionEvent::TurnCompleted {
+                response_id: None,
+                usage: None,
+                duration_ms: None,
+            },
+        )
+        .await
+        .expect("commit 70 MiB batch over ws tunnel");
+    assert_eq!(batch_seq.value(), 1);
+
+    let _ = created;
+    let (_drained, effective_items, _usage) = tunnel
+        .begin_turn(
+            SessionId::new(sess.metadata.id),
+            ActivationId::new(act.metadata.id),
+            lease_epoch,
+            TurnId::new("turn_big_2"),
+            true,
+        )
+        .await
+        .expect("begin_turn receives >70 MiB BeginTurnReply over ws tunnel");
+    let items = effective_items.expect("effective items");
+    assert_eq!(items.len(), 2);
+
+    cancel.cancel();
+}
