@@ -627,7 +627,7 @@ fn handle_view_image(path_str: &str, detail: ImageDetailTier, include_base64: bo
 
     if !include_base64 {
         let summary_text = format!(
-            "Image Metadata:\n- Path: {path_str}\n- Detail: {} (metadata only, include_base64=false)\n- Original: {orig_mime}, {orig_w} x {orig_h}, {orig_size_info}",
+            "[{path_str}] orig={orig_mime} {orig_w}x{orig_h} ({orig_size_info}), detail={} (metadata only)",
             detail.as_str()
         );
         return ToolResult {
@@ -673,23 +673,17 @@ fn handle_view_image(path_str: &str, detail: ImageDetailTier, include_base64: bo
         };
     }
 
-    let tier_desc = match detail.compression_params() {
-        Some((max_edge, quality)) => {
-            format!(
-                "{} (max_edge={max_edge}px, quality={quality})",
-                detail.as_str()
-            )
-        }
-        None => "original (unmodified)".to_string(),
-    };
     let alpha_note = match prepared.has_alpha {
         Some(a) => format!(", alpha={a}"),
         None => String::new(),
     };
     let delivered_size_info = format_file_size(prepared.bytes.len());
     let summary_text = format!(
-        "Image Metadata:\n- Path: {path_str}\n- Detail: {tier_desc}\n- Original: {orig_mime}, {orig_w} x {orig_h}, {orig_size_info}\n- Delivered: {}, {} x {}, {delivered_size_info}{alpha_note}",
-        prepared.mime_type, prepared.width, prepared.height
+        "[{path_str}] orig={orig_mime} {orig_w}x{orig_h} ({orig_size_info}), delivered={} {}x{} ({delivered_size_info}, detail={}{alpha_note})",
+        prepared.mime_type,
+        prepared.width,
+        prepared.height,
+        detail.as_str(),
     );
 
     let b64 = base64::engine::general_purpose::STANDARD.encode(&prepared.bytes);
@@ -802,11 +796,9 @@ mod tests {
         let MessageContentPart::InputText { text: meta } = &parts[0] else {
             panic!("expected text");
         };
-        assert!(
-            meta.contains("Delivered: image/webp, 1280 x"),
-            "meta: {meta}"
-        );
-        assert!(meta.contains("alpha=false"), "meta: {meta}");
+        assert!(!meta.contains('\n'), "expected 1-line meta: {meta}");
+        assert!(meta.contains("delivered=image/webp 1280x"), "meta: {meta}");
+        assert!(meta.contains("detail=preview, alpha=false"), "meta: {meta}");
         let MessageContentPart::InputImage {
             image_url: Some(data_url),
         } = &parts[1]
@@ -825,10 +817,8 @@ mod tests {
         assert!(res_thumb.success);
         if let ToolOutputPayload::Parts(p) = res_thumb.output {
             if let MessageContentPart::InputText { text } = &p[0] {
-                assert!(
-                    text.contains("Delivered: image/webp, 512 x"),
-                    "text: {text}"
-                );
+                assert!(!text.contains('\n'), "text: {text}");
+                assert!(text.contains("delivered=image/webp 512x"), "text: {text}");
             }
         }
 
@@ -836,10 +826,7 @@ mod tests {
         assert!(res_det.success);
         if let ToolOutputPayload::Parts(p) = res_det.output {
             if let MessageContentPart::InputText { text } = &p[0] {
-                assert!(
-                    text.contains("Delivered: image/webp, 2048 x"),
-                    "text: {text}"
-                );
+                assert!(text.contains("delivered=image/webp 2048x"), "text: {text}");
             }
         }
 
@@ -865,10 +852,7 @@ mod tests {
         assert!(res_orig.success, "err: {:?}", res_orig.error);
         if let ToolOutputPayload::Parts(p) = res_orig.output {
             if let MessageContentPart::InputText { text } = &p[0] {
-                assert!(
-                    text.contains("Delivered: image/png, 800 x 600"),
-                    "text: {text}"
-                );
+                assert!(text.contains("delivered=image/png 800x600"), "text: {text}");
             }
         }
 
@@ -885,7 +869,7 @@ mod tests {
             panic!("expected text");
         };
         assert!(
-            alpha_meta.contains("image/webp, 300 x 200"),
+            alpha_meta.contains("image/webp 300x200"),
             "alpha_meta: {alpha_meta}"
         );
         assert!(
@@ -915,12 +899,9 @@ mod tests {
         assert!(res_exif.success);
         if let ToolOutputPayload::Parts(p) = res_exif.output {
             if let MessageContentPart::InputText { text } = &p[0] {
+                assert!(text.contains("orig=image/jpeg 400x200"), "text: {text}");
                 assert!(
-                    text.contains("Original: image/jpeg, 400 x 200"),
-                    "text: {text}"
-                );
-                assert!(
-                    text.contains("Delivered: image/webp, 200 x 400"),
+                    text.contains("delivered=image/webp 200x400"),
                     "text: {text}"
                 );
             }
@@ -940,7 +921,7 @@ mod tests {
         assert!(res_tiny_1x1.success);
         if let ToolOutputPayload::Parts(p) = res_tiny_1x1.output {
             if let MessageContentPart::InputText { text } = &p[0] {
-                assert!(text.contains("Delivered: image/png, 1 x 1"), "text: {text}");
+                assert!(text.contains("delivered=image/png 1x1"), "text: {text}");
             }
         }
 
@@ -955,12 +936,29 @@ mod tests {
         assert!(res_tiny.success);
         if let ToolOutputPayload::Parts(p) = res_tiny.output {
             if let MessageContentPart::InputText { text } = &p[0] {
-                assert!(
-                    text.contains("Delivered: image/webp, 8 x 8"),
-                    "text: {text}"
-                );
+                assert!(text.contains("delivered=image/webp 8x8"), "text: {text}");
             }
         }
+
+        // Metadata-only check (include_base64=false) also returns 1-line summary
+        let res_meta_only =
+            handle_view_image(tiny_png.to_str().unwrap(), ImageDetailTier::Preview, false);
+        assert!(res_meta_only.success);
+        let ToolOutputPayload::Text(meta_only_text) = res_meta_only.output else {
+            panic!("expected text");
+        };
+        assert!(
+            !meta_only_text.contains('\n'),
+            "meta_only: {meta_only_text}"
+        );
+        assert!(
+            meta_only_text.contains("orig=image/png 8x8"),
+            "meta_only: {meta_only_text}"
+        );
+        assert!(
+            meta_only_text.contains("metadata only"),
+            "meta_only: {meta_only_text}"
+        );
 
         // 5. include_base64=false + max_images_per_turn limit & turn reset
         ImageViewerExtension::initialize(
