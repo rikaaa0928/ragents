@@ -965,3 +965,188 @@ async fn test_daemon_tunnel_supports_large_frames_above_default_64mib() {
 
     cancel.cancel();
 }
+
+#[tokio::test]
+async fn test_apiserver_http_compression_and_lightweight_begin_turn() {
+    let store = SqliteStore::open_in_memory().expect("open store");
+    let state = ApiServerState::new(store, DEFAULT_LEASE_TTL_MS);
+    let cancel = CancellationToken::new();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = serve_tcp(listener, state, cancel.clone())
+        .await
+        .expect("serve");
+    let base_url = format!("http://{addr}");
+    let client = RagentsClient::new(&base_url);
+
+    let (tunnel, mut push_rx) = connect_daemon_tunnel(&client.ws_tunnel_url())
+        .await
+        .expect("connect tunnel");
+
+    tunnel
+        .register_node(
+            NodeId::new("node_http_ctx"),
+            "host".to_string(),
+            "linux".to_string(),
+            "x86_64".to_string(),
+            BTreeMap::new(),
+            vec!["gpt-4.1".to_string()],
+            Some("gpt-4.1".to_string()),
+            vec!["shell".to_string()],
+            2,
+        )
+        .await
+        .expect("register node");
+
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_http_ctx")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Pinned {
+                    node_id: NodeId::new("node_http_ctx"),
+                    workspace_path: std::path::PathBuf::from("/tmp"),
+                },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: None,
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![],
+                permissions: PermissionPolicyLayer::default(),
+                extra_tmp_dirs: vec![],
+                tolerations: vec![],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("hello")),
+        })
+        .await
+        .expect("create session");
+
+    let (sess, act, lease_epoch) = loop {
+        match tokio::time::timeout(std::time::Duration::from_secs(5), push_rx.recv())
+            .await
+            .expect("dispatch timeout")
+            .expect("dispatch channel")
+        {
+            DaemonPushEvent::DispatchActivation {
+                session,
+                activation,
+                lease_epoch,
+                ..
+            } => break (session, activation, lease_epoch),
+            _ => continue,
+        }
+    };
+
+    tunnel
+        .accept_activation(
+            SessionId::new(sess.metadata.id.clone()),
+            ActivationId::new(act.metadata.id.clone()),
+            lease_epoch,
+            ConfigRevision::new_merged(
+                "system".to_string(),
+                ModelRequestSpec::new("gpt-4.1"),
+                vec![],
+            ),
+            PermissionSnapshot::from_effective_policy(PermissionPolicyLayer::default()),
+        )
+        .await
+        .expect("accept");
+
+    let repeated_text = "CompressedPayload-".repeat(4096);
+    tunnel
+        .commit_batch(
+            SessionId::new(sess.metadata.id.clone()),
+            ActivationId::new(act.metadata.id.clone()),
+            lease_epoch,
+            ItemBatchKind::ModelOutput,
+            Some(TurnId::new("turn_ctx_1")),
+            Some("resp_ctx_1".to_string()),
+            vec![Item::assistant_message(&repeated_text)],
+            BatchCompanionEvent::TurnCompleted {
+                response_id: Some("resp_ctx_1".to_string()),
+                usage: Some(openresponses_rust::Usage {
+                    input_tokens: 777,
+                    output_tokens: 88,
+                    total_tokens: 865,
+                    input_tokens_details: openresponses_rust::InputTokensDetails {
+                        cached_tokens: 0,
+                    },
+                    output_tokens_details: openresponses_rust::OutputTokensDetails {
+                        reasoning_tokens: 0,
+                    },
+                }),
+                duration_ms: Some(10),
+            },
+        )
+        .await
+        .expect("commit batch");
+
+    // Lightweight BeginTurn (include_context = false) still returns latest_usage while keeping WS tiny
+    let (_drained, effective_none, usage) = tunnel
+        .begin_turn(
+            SessionId::new(sess.metadata.id.clone()),
+            ActivationId::new(act.metadata.id.clone()),
+            lease_epoch,
+            TurnId::new("turn_ctx_2"),
+            false,
+        )
+        .await
+        .expect("lightweight begin_turn");
+    assert!(effective_none.is_none());
+    let anchor = usage.expect("latest_usage must still be returned");
+    assert_eq!(anchor.input_tokens, 777);
+
+    // HTTP context endpoint fetches full items transparently (with gzip/zstd)
+    let ctx = client
+        .get_session_context_with_options(
+            &SessionId::new(created.session.metadata.id.clone()),
+            ContentFetchMode::Full,
+            false,
+        )
+        .await
+        .expect("http get_session_context");
+    assert_eq!(ctx.effective_items.len(), 2);
+    assert!(ctx.local_batches.is_empty());
+
+    // Raw HTTP check: /context honors Accept-Encoding: gzip, while /watch SSE stays uncompressed
+    let raw_http = reqwest::Client::builder()
+        .no_gzip()
+        .no_zstd()
+        .build()
+        .expect("raw reqwest");
+    let ctx_resp = raw_http
+        .get(format!(
+            "{base_url}/api/v1/sessions/{}/context?mode=full&include_batches=false",
+            sess.metadata.id
+        ))
+        .header("Accept-Encoding", "gzip")
+        .send()
+        .await
+        .expect("raw context resp");
+    assert_eq!(ctx_resp.status().as_u16(), 200);
+    assert_eq!(
+        ctx_resp
+            .headers()
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok()),
+        Some("gzip")
+    );
+    let gz_bytes = ctx_resp.bytes().await.expect("gz bytes");
+    assert!(
+        gz_bytes.len() < 4_000,
+        "gzipped 73KB text should be <4KB, got {}",
+        gz_bytes.len()
+    );
+
+    let sse_resp = raw_http
+        .get(format!("{base_url}/api/v1/watch"))
+        .header("Accept-Encoding", "gzip")
+        .send()
+        .await
+        .expect("raw watch sse");
+    assert_eq!(sse_resp.status().as_u16(), 200);
+    assert!(sse_resp.headers().get("content-encoding").is_none());
+
+    cancel.cancel();
+}

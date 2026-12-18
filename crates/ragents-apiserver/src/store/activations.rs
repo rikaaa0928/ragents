@@ -397,13 +397,11 @@ impl SqliteStore {
 
             Self::save_session_in_tx(&tx, &mut session)?;
 
-            let (effective, latest_usage) = if include_context {
-                (
-                    Some(Self::resolve_effective_items_from_conn(&tx, session_id)?),
-                    session.status.latest_usage.clone(),
-                )
+            let latest_usage = session.status.latest_usage.clone();
+            let effective = if include_context {
+                Some(Self::resolve_effective_items_from_conn(&tx, session_id)?)
             } else {
-                (None, None)
+                None
             };
 
             tx.commit()?;

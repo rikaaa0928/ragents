@@ -6,7 +6,7 @@ use crate::permission::{
 use async_trait::async_trait;
 use chrono::Utc;
 use openresponses_rust::{Item, MessageContent, Usage};
-use ragents_client::DaemonTunnelHandle;
+use ragents_client::{ClientError, DaemonTunnelHandle, RagentsClient};
 use ragents_core::{
     BeginTurnOutput, CommitModelOutputResult, CoreError, CoreHost, PermissionOutcome,
     ProcessManager, ProcessNotificationSink, SandboxState,
@@ -109,6 +109,7 @@ pub(crate) struct DaemonCoreHost {
     pub(crate) node_grants: Arc<Mutex<Vec<CapabilityRequest>>>,
     pub(crate) sandbox_state: Arc<SandboxState>,
     pub(crate) process_manager: Arc<ProcessManager>,
+    pub(crate) http_client: RagentsClient,
     pub(crate) tunnel: DaemonTunnelHandle,
     pub(crate) permission_waiters:
         Arc<Mutex<HashMap<PermissionRequestId, oneshot::Sender<PermissionResolutionSpec>>>>,
@@ -264,10 +265,19 @@ impl CoreHost for DaemonCoreHost {
     }
 
     async fn load_effective_context(&self) -> Result<Vec<Item>, CoreError> {
-        self.tunnel
-            .fetch_effective_context(self.session_id.clone())
+        match self
+            .http_client
+            .get_session_context_with_options(&self.session_id, ContentFetchMode::Full, false)
             .await
-            .map_err(|e| CoreError::HostError(e.to_string()))
+        {
+            Ok(ctx) => Ok(ctx.effective_items),
+            Err(ClientError::Api { status, .. }) if status == 401 || status == 403 => self
+                .tunnel
+                .fetch_effective_context(self.session_id.clone())
+                .await
+                .map_err(|e| CoreError::HostError(e.to_string())),
+            Err(e) => Err(CoreError::HostError(e.to_string())),
+        }
     }
 
     async fn begin_turn(
@@ -275,17 +285,24 @@ impl CoreHost for DaemonCoreHost {
         turn_id: &TurnId,
         include_context: bool,
     ) -> Result<BeginTurnOutput, CoreError> {
-        let (drained_realtime, effective_items, latest_usage) = self
+        // Keep BeginTurn over the WebSocket control tunnel lightweight (include_context = false)
+        // so large historical image contexts travel over compressed HTTP and never block Heartbeat RPCs.
+        let (drained_realtime, _, latest_usage) = self
             .tunnel
             .begin_turn(
                 self.session_id.clone(),
                 self.activation_id.clone(),
                 self.lease_epoch,
                 turn_id.clone(),
-                include_context,
+                false,
             )
             .await
             .map_err(|e| CoreError::HostError(e.to_string()))?;
+        let effective_items = if include_context {
+            Some(self.load_effective_context().await?)
+        } else {
+            None
+        };
         Ok(BeginTurnOutput {
             drained_realtime,
             effective_items,

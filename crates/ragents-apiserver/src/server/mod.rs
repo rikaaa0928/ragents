@@ -22,6 +22,10 @@ use std::{
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
+use tower_http::compression::{
+    predicate::{DefaultPredicate, NotForContentType, Predicate},
+    CompressionLayer,
+};
 
 pub const DEFAULT_LEASE_TTL_MS: u64 = 30_000;
 const TUNNEL_REPLY_CACHE_MAX_ENTRIES: usize = 4096;
@@ -322,6 +326,9 @@ pub fn build_router(state: ApiServerState) -> Router {
         .route("/api/v1/watch", get(http::handle_watch_events))
         .route("/api/v1/daemon/tunnel", get(tunnel::handle_daemon_tunnel))
         .with_state(state)
+        .layer(CompressionLayer::new().compress_when(
+            DefaultPredicate::new().and(NotForContentType::new("text/event-stream")),
+        ))
 }
 
 pub async fn serve_tcp(
