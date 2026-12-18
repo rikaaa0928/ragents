@@ -124,6 +124,7 @@ config = { include_workspace = true, include_global = true }
 [[extensions]]
 name = "compaction"
 enabled = true
+# 除按 Token 阈值触发（trigger_tokens / keep_recent_tokens）外，亦内置按序列化字节数触发（默认 trigger_bytes = 64 MiB、keep_recent_bytes = 16 MiB，设 0 可关闭），避免大量历史附件撑爆上游 HTTP 请求体上限。
 config = { enabled = true, trigger_tokens = 400000, keep_recent_tokens = 64000 }
 
 # ============================================================================

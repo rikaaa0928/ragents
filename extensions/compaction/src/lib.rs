@@ -30,6 +30,10 @@ struct CompactionConfig {
     trigger_tokens: u64,
     #[serde(default = "default_keep_recent_tokens")]
     keep_recent_tokens: u64,
+    #[serde(default = "default_trigger_bytes")]
+    trigger_bytes: u64,
+    #[serde(default = "default_keep_recent_bytes")]
+    keep_recent_bytes: u64,
     #[serde(default = "default_reserve_tokens")]
     #[allow(dead_code)]
     reserve_tokens: u64,
@@ -49,6 +53,14 @@ fn default_keep_recent_tokens() -> u64 {
     20_000
 }
 
+fn default_trigger_bytes() -> u64 {
+    64 * 1024 * 1024
+}
+
+fn default_keep_recent_bytes() -> u64 {
+    16 * 1024 * 1024
+}
+
 fn default_reserve_tokens() -> u64 {
     8_192
 }
@@ -59,6 +71,8 @@ impl Default for CompactionConfig {
             enabled: true,
             trigger_tokens: default_trigger_tokens(),
             keep_recent_tokens: default_keep_recent_tokens(),
+            trigger_bytes: default_trigger_bytes(),
+            keep_recent_bytes: default_keep_recent_bytes(),
             reserve_tokens: default_reserve_tokens(),
             custom_instructions: None,
         }
@@ -149,13 +163,53 @@ pub fn estimate_image_tokens_from_dimensions(width: u32, height: u32) -> u64 {
     openai_tokens.max(claude_tokens).max(gemini_tokens)
 }
 
+fn estimate_json_value_bytes(val: &Value) -> u64 {
+    match val {
+        Value::Null => 4,
+        Value::Bool(b) => {
+            if *b {
+                4
+            } else {
+                5
+            }
+        }
+        Value::Number(_) => 8,
+        Value::String(s) => s.len() as u64 + 2,
+        Value::Array(arr) => {
+            2 + arr.iter().map(estimate_json_value_bytes).sum::<u64>()
+                + arr.len().saturating_sub(1) as u64
+        }
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(k, v)| k.len() as u64 + 3 + estimate_json_value_bytes(v))
+                .sum::<u64>()
+                + map.len().saturating_sub(1) as u64
+        }
+    }
+}
+
 fn estimate_image_block_tokens(block: &Value) -> u64 {
+    const HEADER_PREFIX_B64_CHARS: usize = 87_384; // 65,538 decoded bytes (multiple of 4)
     if let Some(url) = block.get("image_url").and_then(Value::as_str) {
         if let Some((_header, b64)) = url
             .strip_prefix("data:")
             .and_then(|rest| rest.split_once(";base64,"))
         {
-            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+            let trimmed = b64.trim();
+            if trimmed.len() > HEADER_PREFIX_B64_CHARS && trimmed.is_ascii() {
+                if let Ok(prefix) = base64::engine::general_purpose::STANDARD
+                    .decode(&trimmed[..HEADER_PREFIX_B64_CHARS])
+                {
+                    if let Ok(dim) = imagesize::blob_size(&prefix) {
+                        return estimate_image_tokens_from_dimensions(
+                            dim.width as u32,
+                            dim.height as u32,
+                        );
+                    }
+                }
+            }
+            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
                 if let Ok(dim) = imagesize::blob_size(&bytes) {
                     return estimate_image_tokens_from_dimensions(
                         dim.width as u32,
@@ -347,6 +401,7 @@ fn find_cut_point(
     start_index: usize,
     end_index: usize,
     keep_recent_tokens: u64,
+    keep_recent_bytes: u64,
 ) -> CutPointResult {
     let mut cut_points = Vec::new();
     for i in start_index..end_index {
@@ -363,14 +418,18 @@ fn find_cut_point(
     }
 
     let mut accumulated_tokens = 0u64;
+    let mut accumulated_bytes = 0u64;
     let mut cut_index = cut_points[0];
 
     for i in (start_index..end_index).rev() {
         accumulated_tokens += estimate_item_tokens(&items[i]);
+        accumulated_bytes += estimate_json_value_bytes(&items[i]);
         if let Some(&cp) = cut_points.iter().rev().find(|&&idx| idx <= i) {
             cut_index = cp;
         }
-        if accumulated_tokens >= keep_recent_tokens {
+        if (keep_recent_tokens > 0 && accumulated_tokens >= keep_recent_tokens)
+            || (keep_recent_bytes > 0 && accumulated_bytes >= keep_recent_bytes)
+        {
             break;
         }
     }
@@ -703,8 +762,13 @@ impl exports::ragent::extension::lifecycle::Guest for CompactionExtension {
                     }
                     _ => estimated_all,
                 };
+                let bytes_before: u64 = items.iter().map(estimate_json_value_bytes).sum();
 
-                if tokens_before < st.config.trigger_tokens {
+                let token_triggered =
+                    st.config.trigger_tokens > 0 && tokens_before >= st.config.trigger_tokens;
+                let byte_triggered =
+                    st.config.trigger_bytes > 0 && bytes_before >= st.config.trigger_bytes;
+                if !token_triggered && !byte_triggered {
                     return Ok(json!({ "action": "unchanged" }).to_string());
                 }
 
@@ -719,14 +783,29 @@ impl exports::ragent::extension::lifecycle::Guest for CompactionExtension {
                     return Ok(json!({ "action": "unchanged" }).to_string());
                 }
 
-                // Ensure `keep_recent_tokens` is strictly less than `trigger_tokens` so custom small thresholds work seamlessly
-                let effective_keep_recent = st
-                    .config
-                    .keep_recent_tokens
-                    .min((st.config.trigger_tokens / 2).max(1));
+                // Ensure `keep_recent_*` is strictly less than `trigger_*` so custom small thresholds work seamlessly
+                let effective_keep_recent = if st.config.trigger_tokens > 0 {
+                    st.config
+                        .keep_recent_tokens
+                        .min((st.config.trigger_tokens / 2).max(1))
+                } else {
+                    st.config.keep_recent_tokens
+                };
+                let effective_keep_recent_bytes = if st.config.trigger_bytes > 0 {
+                    st.config
+                        .keep_recent_bytes
+                        .min((st.config.trigger_bytes / 2).max(1))
+                } else {
+                    st.config.keep_recent_bytes
+                };
 
-                let cut_point =
-                    find_cut_point(&items, start_index, items.len(), effective_keep_recent);
+                let cut_point = find_cut_point(
+                    &items,
+                    start_index,
+                    items.len(),
+                    effective_keep_recent,
+                    effective_keep_recent_bytes,
+                );
 
                 // If `first_kept_index <= start_index` and not a split turn, there are no older items to summarize
                 if cut_point.first_kept_index <= start_index && !cut_point.is_split_turn {
@@ -925,5 +1004,89 @@ mod tests {
         let out: Value = serde_json::from_str(&out_raw).unwrap();
         assert_eq!(out["action"], "stop");
         assert!(out["payload"]["tokens_before"].as_u64().unwrap() >= 500);
+    }
+
+    fn large_fake_png_with_dimensions(w: u32, h: u32, payload_bytes: usize) -> String {
+        let mut bytes = Vec::with_capacity(24 + payload_bytes);
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes.extend_from_slice(&13u32.to_be_bytes());
+        bytes.extend_from_slice(b"IHDR");
+        bytes.extend_from_slice(&w.to_be_bytes());
+        bytes.extend_from_slice(&h.to_be_bytes());
+        bytes.extend_from_slice(&[8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        bytes.resize(24 + payload_bytes, 0xAB);
+        format!(
+            "data:image/png;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        )
+    }
+
+    #[test]
+    fn test_compaction_byte_trigger_and_prefix_image_header_decode() {
+        // Large (> 80KB base64) PNG decodes via header prefix fast-path without scanning entire blob
+        let huge_png = large_fake_png_with_dimensions(1280, 720, 120_000);
+        let img_block = json!({ "type": "input_image", "image_url": huge_png });
+        assert_eq!(estimate_image_block_tokens(&img_block), 1196);
+
+        // Configure high trigger_tokens (400,000) so ONLY trigger_bytes (200,000) can trigger
+        CompactionExtension::initialize(
+            json!({
+                "enabled": true,
+                "trigger_tokens": 400_000,
+                "keep_recent_tokens": 64_000,
+                "trigger_bytes": 200_000,
+                "keep_recent_bytes": 80_000
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let items = vec![
+            json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "step 1"}]}),
+            json!({"type": "function_call", "call_id": "c1", "name": "view_image", "arguments": "{\"path\":\"a.png\"}"}),
+            json!({"type": "function_call_output", "call_id": "c1", "output": [img_block.clone()]}),
+            json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "step 2"}]}),
+            json!({"type": "function_call", "call_id": "c2", "name": "view_image", "arguments": "{\"path\":\"b.png\"}"}),
+            json!({"type": "function_call_output", "call_id": "c2", "output": [img_block]}),
+            json!({"type": "message", "role": "user", "content": [{"type": "input_text", "text": "final question"}]}),
+        ];
+
+        let out_raw = CompactionExtension::invoke(
+            json!({
+                "hook": "context.project.prepare",
+                "payload": items
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let out: Value = serde_json::from_str(&out_raw).unwrap();
+        assert_eq!(out["action"], "stop", "expected byte-triggered compaction");
+        assert!(out["payload"]["tokens_before"].as_u64().unwrap() < 10_000);
+        // keep_recent_bytes=80_000 stops at c2 output (idx 5, ~160KB); largest valid cut point <= 5 is idx 4 (c2 function_call)
+        assert_eq!(out["payload"]["kept_from_pos"].as_u64().unwrap(), 4);
+        assert_eq!(out["payload"]["kept_through_pos"].as_u64().unwrap(), 6);
+
+        // Disabling trigger_bytes (= 0) returns unchanged when tokens < trigger_tokens
+        CompactionExtension::initialize(
+            json!({
+                "enabled": true,
+                "trigger_tokens": 400_000,
+                "keep_recent_tokens": 64_000,
+                "trigger_bytes": 0,
+                "keep_recent_bytes": 0
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let disabled_raw = CompactionExtension::invoke(
+            json!({
+                "hook": "context.project.prepare",
+                "payload": items
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let disabled: Value = serde_json::from_str(&disabled_raw).unwrap();
+        assert_eq!(disabled["action"], "unchanged");
     }
 }
