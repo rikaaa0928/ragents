@@ -500,6 +500,24 @@ pub(crate) async fn handle_patch_session(
     Ok(Json(session))
 }
 
+fn read_session_context(
+    state: &ApiServerState,
+    session_id: String,
+    query: ContextQuery,
+) -> Result<Json<SessionContextResponse>, ApiError> {
+    let id = SessionId::new(session_id);
+    let _existing = state
+        .store
+        .get_session(&id)?
+        .ok_or_else(|| StoreError::NotFound(format!("session {id}")))?;
+    let ctx = state.store.read_effective_context_with_options(
+        &id,
+        query.mode,
+        query.include_batches.unwrap_or(true),
+    )?;
+    Ok(Json(ctx))
+}
+
 pub(crate) async fn handle_get_session_context(
     State(state): State<ApiServerState>,
     headers: HeaderMap,
@@ -515,17 +533,25 @@ pub(crate) async fn handle_get_session_context(
             &headers,
         )
         .await?;
-    let id = SessionId::new(session_id);
-    let _existing = state
-        .store
-        .get_session(&id)?
-        .ok_or_else(|| StoreError::NotFound(format!("session {id}")))?;
-    let ctx = state.store.read_effective_context_with_options(
-        &id,
-        query.mode,
-        query.include_batches.unwrap_or(true),
-    )?;
-    Ok(Json(ctx))
+    read_session_context(&state, session_id, query)
+}
+
+pub(crate) async fn handle_get_daemon_session_context(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Path(session_id): Path<String>,
+    Query(query): Query<ContextQuery>,
+) -> Result<Json<SessionContextResponse>, ApiError> {
+    state
+        .extensions
+        .authenticate(
+            AuthScope::DaemonTunnel,
+            "GET",
+            &format!("/api/v1/daemon/sessions/{session_id}/context"),
+            &headers,
+        )
+        .await?;
+    read_session_context(&state, session_id, query)
 }
 
 pub(crate) async fn handle_query_workspace_session_history(

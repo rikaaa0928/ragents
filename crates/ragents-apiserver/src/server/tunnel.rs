@@ -493,27 +493,6 @@ fn handle_daemon_message(
                 }
             }
         }
-        DaemonToServerMessage::FetchEffectiveContext {
-            request_id,
-            session_id,
-        } => match state.store.read_effective_context(&session_id) {
-            Ok(ctx) => {
-                let _ = out_tx.send(ServerToDaemonMessage::EffectiveContextReply {
-                    request_id,
-                    ok: true,
-                    items: ctx.effective_items,
-                    error: None,
-                });
-            }
-            Err(e) => {
-                let _ = out_tx.send(ServerToDaemonMessage::EffectiveContextReply {
-                    request_id,
-                    ok: false,
-                    items: vec![],
-                    error: Some(e.to_string()),
-                });
-            }
-        },
         DaemonToServerMessage::PushRealtimeMessage {
             request_id,
             session_id,

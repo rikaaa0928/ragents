@@ -22,11 +22,11 @@ pub trait AuthnPlugin: Send + Sync {
     async fn authenticate(&self, req: &AuthnRequest) -> Result<AuthnResponse, String>;
 }
 ```
-在构建 `ApiServerState` 时通过 `ApiServerExtensions::add_authn(plugin)` 注册进入有序鉴权链，并通过 `state.extensions.authenticate(scope, method, path, &headers)` 在每个 HTTP Handler 与 `/api/v1/daemon/tunnel` WebSocket 升级入口执行拦截。
+在构建 `ApiServerState` 时通过 `ApiServerExtensions::add_authn(plugin)` 注册进入有序鉴权链，并通过 `state.extensions.authenticate(scope, method, path, &headers)` 在每个 HTTP Handler（客户端路由走 `AuthScope::ClientHttp`，节点专用路由 `/api/v1/daemon/sessions/{session_id}/context` 走 `AuthScope::DaemonTunnel`）与 `/api/v1/daemon/tunnel` WebSocket 升级入口执行拦截。
 
 ### 1.2 请求与响应契约
 - **请求上下文 `AuthnRequest`**：
-  - `scope: AuthScope`：`client_http`（REST / SSE 客户端请求）或 `daemon_tunnel`（节点 WebSocket 隧道连接）
+  - `scope: AuthScope`：`client_http`（外部 REST / SSE 客户端请求）或 `daemon_tunnel`（节点专用身份：`GET /api/v1/daemon/tunnel` WebSocket 隧道连接及 `GET /api/v1/daemon/sessions/{session_id}/context` 压缩上下文拉取）
   - `method: String`、`path: String`
   - `headers: BTreeMap<String, String>`（HTTP 请求头大小写保留拷贝）
 - **决策结果 `AuthnResponse`**（`#[serde(tag = "status", rename_all = "snake_case")]`）：

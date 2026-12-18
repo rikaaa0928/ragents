@@ -325,6 +325,10 @@ pub fn build_router(state: ApiServerState) -> Router {
         .route("/api/v1/events", get(http::handle_read_events))
         .route("/api/v1/watch", get(http::handle_watch_events))
         .route("/api/v1/daemon/tunnel", get(tunnel::handle_daemon_tunnel))
+        .route(
+            "/api/v1/daemon/sessions/{session_id}/context",
+            get(http::handle_get_daemon_session_context),
+        )
         .with_state(state)
         .layer(CompressionLayer::new().compress_when(
             DefaultPredicate::new().and(NotForContentType::new("text/event-stream")),

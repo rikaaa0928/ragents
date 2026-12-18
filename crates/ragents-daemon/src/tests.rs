@@ -5255,3 +5255,151 @@ async fn test_cross_activation_usage_anchor_and_image_compaction_rollover() {
     d_cancel.cancel();
     s_cancel.cancel();
 }
+
+#[tokio::test]
+async fn test_daemon_fetches_context_with_daemon_only_token_scope() {
+    use ragents_apiserver::{ApiServerExtensions, AuthnPlugin};
+
+    struct IsolatedScopeAuthn;
+    #[async_trait]
+    impl AuthnPlugin for IsolatedScopeAuthn {
+        fn id(&self) -> &str {
+            "isolated-scope-authn"
+        }
+
+        async fn authenticate(&self, req: &AuthnRequest) -> Result<AuthnResponse, String> {
+            let tok = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::trim);
+            match (req.scope, tok) {
+                (AuthScope::ClientHttp, Some("client-token")) => Ok(AuthnResponse::Authenticated {
+                    principal: Principal {
+                        kind: PrincipalKind::ClientUser,
+                        subject: "ui".into(),
+                        tenant_id: "default".into(),
+                        roles: vec!["admin".into()],
+                        claims: BTreeMap::new(),
+                    },
+                }),
+                (AuthScope::DaemonTunnel, Some("daemon-token")) => {
+                    Ok(AuthnResponse::Authenticated {
+                        principal: Principal {
+                            kind: PrincipalKind::DaemonNode,
+                            subject: "node".into(),
+                            tenant_id: "default".into(),
+                            roles: vec!["admin".into()],
+                            claims: BTreeMap::new(),
+                        },
+                    })
+                }
+                _ => Ok(AuthnResponse::Unauthenticated {
+                    message: "unauthorized".into(),
+                }),
+            }
+        }
+    }
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let mut exts = ApiServerExtensions::new();
+    exts.add_authn(Arc::new(IsolatedScopeAuthn));
+    let state = ApiServerState::new(store, 5_000).with_extensions(exts);
+    let s_cancel = CancellationToken::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = serve_tcp(listener, state, s_cancel.clone()).await.unwrap();
+    let server_url = format!("http://{addr}");
+
+    let tmp = tempfile::Builder::new()
+        .prefix("ragents-daemon-scope-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let ws_dir = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let mut cfg = DaemonConfig::default_local("node_daemon_scope", &server_url);
+    cfg.auth_token = Some("daemon-token".to_string());
+    cfg.temp_root_dir = tmp.path().join("tmp");
+
+    struct ScopeCheckBackend {
+        seen_inputs: Mutex<Vec<String>>,
+    }
+    #[async_trait]
+    impl ModelBackend for ScopeCheckBackend {
+        async fn create_response(
+            &self,
+            _endpoint: &ModelEndpointConfig,
+            request: CreateResponseBody,
+        ) -> Result<ResponseResource, CoreError> {
+            self.seen_inputs
+                .lock()
+                .unwrap()
+                .push(serde_json::to_string(&request.input).unwrap_or_default());
+            Ok(make_openresponses_resource(
+                "resp_scope_1",
+                "gpt-4.1",
+                vec![Item::assistant_message("Daemon-only token succeeded!")],
+                None,
+            ))
+        }
+    }
+
+    let backend = Arc::new(ScopeCheckBackend {
+        seen_inputs: Mutex::new(vec![]),
+    });
+    let daemon = AgentDaemon::new(cfg).with_model_backend(backend.clone());
+    let d_cancel = CancellationToken::new();
+    daemon.start(d_cancel.clone()).await.unwrap();
+
+    let client = RagentsClient::new(server_url).with_auth_token(Some("client-token".into()));
+    let mut watch = client.watch_events(None, 0).await.unwrap();
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_daemon_scope")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Pinned {
+                    node_id: NodeId::new("node_daemon_scope"),
+                    workspace_path: ws_dir,
+                },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: Some("Helper".into()),
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![],
+                permissions: PermissionPolicyLayer::default(),
+                extra_tmp_dirs: vec![],
+                tolerations: vec![],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest::from_text(
+                "verify daemon scope",
+            )),
+        })
+        .await
+        .unwrap();
+    let act_id = created.spawned_activation_id.unwrap();
+
+    let mut succeeded = false;
+    while let Some(Ok(env)) = watch.next().await {
+        if env.activation_id.as_ref() == Some(&act_id) {
+            match env.event {
+                SessionEvent::ActivationCompleted { .. } => {
+                    succeeded = true;
+                    break;
+                }
+                SessionEvent::ActivationFailed { error, .. } => {
+                    panic!("activation failed unexpectedly: {error}");
+                }
+                _ => {}
+            }
+        }
+    }
+    assert!(succeeded);
+    let seen = backend.seen_inputs.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert!(seen[0].contains("verify daemon scope"));
+
+    d_cancel.cancel();
+    s_cancel.cancel();
+}

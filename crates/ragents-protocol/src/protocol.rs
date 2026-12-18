@@ -256,11 +256,6 @@ pub enum DaemonToServerMessage {
         turn_id: Option<TurnId>,
         event: SessionEvent,
     },
-    /// Daemon requests reading effective context for a session
-    FetchEffectiveContext {
-        request_id: String,
-        session_id: SessionId,
-    },
     /// Daemon pushes a real-time notification (e.g. background process exit) into the session's real-time message queue on `api-server`
     PushRealtimeMessage {
         request_id: String,
@@ -446,14 +441,6 @@ pub enum ServerToDaemonMessage {
         effective_items: Option<Vec<Item>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         latest_usage: Option<SessionUsageAnchor>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        error: Option<String>,
-    },
-    EffectiveContextReply {
-        request_id: String,
-        ok: bool,
-        #[serde(default)]
-        items: Vec<Item>,
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },

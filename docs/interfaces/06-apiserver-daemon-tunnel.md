@@ -10,9 +10,10 @@
 
 ## 1. 建连、鉴权与连接级 Fencing 机制
 
-### 1.1 连接建立与断线重连
-- **端点**：`GET /api/v1/daemon/tunnel`（HTTP Upgrade 为 WebSocket）。
-- **鉴权**：携带 `Authorization: Bearer <token>` 或 `x-ragents-token: <token>`，由 `api-server` 在握手阶段通过 `AuthScope::DaemonTunnel` 鉴权。
+### 1.1 连接建立、独立压缩上下文接口与断线重连
+- **控制隧道端点**：`GET /api/v1/daemon/tunnel`（HTTP Upgrade 为 WebSocket）。
+- **节点上下文拉取端点**：`GET /api/v1/daemon/sessions/{session_id}/context?mode=full&include_batches=false`（独立压缩 HTTP/REST 连接，走 `CompressionLayer` gzip/br/zstd 响应压缩，避免百 MB 级上下文载荷在单条 WebSocket 隧道上对 `Heartbeat` 造成队头阻塞）。
+- **鉴权**：上述两类端点均携带 `Authorization: Bearer <token>` 或 `x-ragents-token: <token>`，由 `api-server` 统一通过 `AuthScope::DaemonTunnel`（`PrincipalKind::DaemonNode`）鉴权，与外部客户端 `AuthScope::ClientHttp` 完全隔离。
 - **帧编码**：UTF-8 JSON 文本帧（分别对应 `DaemonToServerMessage` 与 `ServerToDaemonMessage`，均采用 `#[serde(tag = "type", rename_all = "snake_case")]`）。
 
 ### 1.2 连接级 Fence（`conn_id`）防脑裂与幂等重放缓存
@@ -32,10 +33,9 @@
 | `resolve_model_provider` | 执行需要集群模型时 | `request_id`, `model?` | `ModelProviderReply`（安全下发 `ResolvedModelProvider { model_id, base_url, api_key, extra_headers, ... }`） |
 | `heartbeat` | 周期心跳（通常 `< lease_ttl_ms / 3`） | `request_id`, `node_id`, `active_runners`, `running_activation_ids?` | `Ack`（或异常恢复指令） |
 | `accept_activation` | 收到调度并准备执行前 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `effective_config: ConfigRevision`, `effective_permission: PermissionSnapshot` | `Ack` |
-| `begin_turn` | 每轮 Turn 开始前 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `turn_id`, `include_context` | `BeginTurnReply`（原子返回：Turn 1 完整上下文、`latest_usage: Option<SessionUsageAnchor>` 与当前实时排队消息 `drained_realtime` 并写入 `TurnStarted`） |
+| `begin_turn` | 每轮 Turn 开始前 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `turn_id`, `include_context` | `BeginTurnReply`（Daemon 固定传 `include_context=false` 保持信令轻量，仅返回 `latest_usage: Option<SessionUsageAnchor>` 与 `drained_realtime` 并写入 `TurnStarted`；Turn 1 上下文经 `GET /api/v1/daemon/sessions/{session_id}/context` 走压缩 HTTP 拉取） |
 | `commit_batch` | 提交 Input / 模型输出 / 工具输出 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `kind`, `turn_id?`, `response_id?`, `items`, `companion_event`, `drain_realtime` | `Ack`（含 `batch_seq` 与当 `drain_realtime=true` 时同事务排空的 `drained_realtime`） |
 | `emit_event` | 发送独立生命周期事件 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `turn_id?`, `event: SessionEvent` | `Ack`（含 `resource_version`） |
-| `fetch_effective_context` | 按需单独拉取完整上下文 | `request_id`, `session_id` | `EffectiveContextReply { items }` |
 | `push_realtime_message` | 节点后台进程自然退出通知等 | `request_id`, `session_id`, `activation_id?`, `content: Vec<MessageContent>` | `Ack`（入队 `Realtime` 并视状态触发唤醒） |
 | `drain_realtime_messages` | 单独排空实时队列 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `turn_id?` | `RealtimeMessagesReply { drained, batch_seq? }` |
 | `complete_activation` | Activation 达到终态 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `turn_id?`, `outcome: Succeeded \| Failed \| Cancelled` | `Ack`（同时触发服务端检查队列继续出队下一批） |
@@ -50,7 +50,7 @@
 
 ## 3. 下行消息：`ServerToDaemonMessage`（控制面 $\rightarrow$ 节点）
 
-除针对上行请求的回复帧（`Registered` / `ModelProviderReply` / `Ack` / `BeginTurnReply` / `EffectiveContextReply` / `RealtimeMessagesReply` / `RolloverCompactedSessionReply` / `QuerySessionHistoryReply`）外，控制面会向节点主动推送 6 类异步指令：
+除针对上行请求的回复帧（`Registered` / `ModelProviderReply` / `Ack` / `BeginTurnReply` / `RealtimeMessagesReply` / `RolloverCompactedSessionReply` / `QuerySessionHistoryReply`）外，控制面会向节点主动推送 6 类异步指令：
 
 1. **`dispatch_activation`**：推送新调度的 `{ session, activation, lease_epoch, cluster_system_prompt, node_spec, cluster_default_model?, cluster_model_provider? }`。
 2. **`reconcile_activation`**：下发激活态期望变更（如 `desired_phase = Cancelled` 或人工审批返回的 `interaction_responses: BTreeMap<PermissionRequestId, PermissionResolutionSpec>`）。

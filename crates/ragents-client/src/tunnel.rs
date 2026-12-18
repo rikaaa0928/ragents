@@ -848,32 +848,6 @@ impl DaemonTunnelHandle {
         Self::expect_ack(resp).map(|(rv, _, _, _)| rv.unwrap_or_default())
     }
 
-    pub async fn fetch_effective_context(
-        &self,
-        session_id: SessionId,
-    ) -> Result<Vec<Item>, ClientError> {
-        let request_id = format!("req_{}", Uuid::now_v7());
-        let resp = self
-            .call(DaemonToServerMessage::FetchEffectiveContext {
-                request_id,
-                session_id,
-            })
-            .await?;
-        match resp {
-            ServerToDaemonMessage::EffectiveContextReply {
-                ok: true, items, ..
-            } => Ok(items),
-            ServerToDaemonMessage::EffectiveContextReply {
-                ok: false, error, ..
-            } => Err(ClientError::Tunnel(
-                error.unwrap_or_else(|| "fetch context failed".into()),
-            )),
-            other => Err(ClientError::Tunnel(format!(
-                "unexpected context reply: {other:?}"
-            ))),
-        }
-    }
-
     pub async fn push_realtime_message(
         &self,
         session_id: SessionId,
@@ -1094,7 +1068,6 @@ impl DaemonTunnelHandle {
             | DaemonToServerMessage::CommitBatch { request_id, .. }
             | DaemonToServerMessage::BeginTurn { request_id, .. }
             | DaemonToServerMessage::EmitEvent { request_id, .. }
-            | DaemonToServerMessage::FetchEffectiveContext { request_id, .. }
             | DaemonToServerMessage::PushRealtimeMessage { request_id, .. }
             | DaemonToServerMessage::DrainRealtimeMessages { request_id, .. }
             | DaemonToServerMessage::CompleteActivation { request_id, .. }
@@ -1252,7 +1225,6 @@ pub async fn connect_daemon_tunnel_with_token(
                 | ServerToDaemonMessage::ModelProviderReply { ref request_id, .. }
                 | ServerToDaemonMessage::Ack { ref request_id, .. }
                 | ServerToDaemonMessage::BeginTurnReply { ref request_id, .. }
-                | ServerToDaemonMessage::EffectiveContextReply { ref request_id, .. }
                 | ServerToDaemonMessage::RealtimeMessagesReply { ref request_id, .. }
                 | ServerToDaemonMessage::RolloverCompactedSessionReply { ref request_id, .. }
                 | ServerToDaemonMessage::QuerySessionHistoryReply { ref request_id, .. } => {

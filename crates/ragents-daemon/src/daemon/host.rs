@@ -6,7 +6,7 @@ use crate::permission::{
 use async_trait::async_trait;
 use chrono::Utc;
 use openresponses_rust::{Item, MessageContent, Usage};
-use ragents_client::{ClientError, DaemonTunnelHandle, RagentsClient};
+use ragents_client::{DaemonTunnelHandle, RagentsClient};
 use ragents_core::{
     BeginTurnOutput, CommitModelOutputResult, CoreError, CoreHost, PermissionOutcome,
     ProcessManager, ProcessNotificationSink, SandboxState,
@@ -265,19 +265,11 @@ impl CoreHost for DaemonCoreHost {
     }
 
     async fn load_effective_context(&self) -> Result<Vec<Item>, CoreError> {
-        match self
-            .http_client
-            .get_session_context_with_options(&self.session_id, ContentFetchMode::Full, false)
+        self.http_client
+            .get_daemon_session_context(&self.session_id)
             .await
-        {
-            Ok(ctx) => Ok(ctx.effective_items),
-            Err(ClientError::Api { status, .. }) if status == 401 || status == 403 => self
-                .tunnel
-                .fetch_effective_context(self.session_id.clone())
-                .await
-                .map_err(|e| CoreError::HostError(e.to_string())),
-            Err(e) => Err(CoreError::HostError(e.to_string())),
-        }
+            .map(|ctx| ctx.effective_items)
+            .map_err(|e| CoreError::HostError(e.to_string()))
     }
 
     async fn begin_turn(

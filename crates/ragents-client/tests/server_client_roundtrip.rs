@@ -1097,47 +1097,53 @@ async fn test_apiserver_http_compression_and_lightweight_begin_turn() {
     let anchor = usage.expect("latest_usage must still be returned");
     assert_eq!(anchor.input_tokens, 777);
 
-    // HTTP context endpoint fetches full items transparently (with gzip/zstd)
-    let ctx = client
-        .get_session_context_with_options(
-            &SessionId::new(created.session.metadata.id.clone()),
-            ContentFetchMode::Full,
-            false,
-        )
+    // Daemon-dedicated HTTP context endpoint fetches full items transparently (with gzip/zstd)
+    let daemon_ctx = client
+        .get_daemon_session_context(&SessionId::new(created.session.metadata.id.clone()))
         .await
-        .expect("http get_session_context");
-    assert_eq!(ctx.effective_items.len(), 2);
-    assert!(ctx.local_batches.is_empty());
+        .expect("http get_daemon_session_context");
+    assert_eq!(daemon_ctx.effective_items.len(), 2);
+    assert!(daemon_ctx.local_batches.is_empty());
 
-    // Raw HTTP check: /context honors Accept-Encoding: gzip, while /watch SSE stays uncompressed
+    // Raw HTTP check: /sessions/{id}/context and /daemon/sessions/{id}/context honor Accept-Encoding: gzip,
+    // while /watch SSE stays uncompressed
     let raw_http = reqwest::Client::builder()
         .no_gzip()
         .no_zstd()
         .build()
         .expect("raw reqwest");
-    let ctx_resp = raw_http
-        .get(format!(
+    for path in [
+        format!(
             "{base_url}/api/v1/sessions/{}/context?mode=full&include_batches=false",
             sess.metadata.id
-        ))
-        .header("Accept-Encoding", "gzip")
-        .send()
-        .await
-        .expect("raw context resp");
-    assert_eq!(ctx_resp.status().as_u16(), 200);
-    assert_eq!(
-        ctx_resp
-            .headers()
-            .get("content-encoding")
-            .and_then(|v| v.to_str().ok()),
-        Some("gzip")
-    );
-    let gz_bytes = ctx_resp.bytes().await.expect("gz bytes");
-    assert!(
-        gz_bytes.len() < 4_000,
-        "gzipped 73KB text should be <4KB, got {}",
-        gz_bytes.len()
-    );
+        ),
+        format!(
+            "{base_url}/api/v1/daemon/sessions/{}/context?mode=full&include_batches=false",
+            sess.metadata.id
+        ),
+    ] {
+        let ctx_resp = raw_http
+            .get(&path)
+            .header("Accept-Encoding", "gzip")
+            .send()
+            .await
+            .expect("raw context resp");
+        assert_eq!(ctx_resp.status().as_u16(), 200, "path={path}");
+        assert_eq!(
+            ctx_resp
+                .headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip"),
+            "path={path}"
+        );
+        let gz_bytes = ctx_resp.bytes().await.expect("gz bytes");
+        assert!(
+            gz_bytes.len() < 4_000,
+            "gzipped 73KB text on {path} should be <4KB, got {}",
+            gz_bytes.len()
+        );
+    }
 
     let sse_resp = raw_http
         .get(format!("{base_url}/api/v1/watch"))
@@ -1147,6 +1153,144 @@ async fn test_apiserver_http_compression_and_lightweight_begin_turn() {
         .expect("raw watch sse");
     assert_eq!(sse_resp.status().as_u16(), 200);
     assert!(sse_resp.headers().get("content-encoding").is_none());
+
+    cancel.cancel();
+}
+
+#[tokio::test]
+async fn test_daemon_context_endpoint_enforces_daemon_scope_and_isolation() {
+    use ragents_apiserver::{ApiServerExtensions, AuthnPlugin};
+    use ragents_client::connect_daemon_tunnel_with_token;
+    use std::sync::Arc;
+
+    struct ScopedAuthnPlugin;
+    #[async_trait::async_trait]
+    impl AuthnPlugin for ScopedAuthnPlugin {
+        fn id(&self) -> &str {
+            "scoped-test-authn"
+        }
+
+        async fn authenticate(&self, req: &AuthnRequest) -> Result<AuthnResponse, String> {
+            let tok = req
+                .headers
+                .get("authorization")
+                .and_then(|v| v.strip_prefix("Bearer "))
+                .map(str::trim);
+            match (req.scope, tok) {
+                (AuthScope::ClientHttp, Some("tok-client-only")) => {
+                    Ok(AuthnResponse::Authenticated {
+                        principal: Principal {
+                            kind: PrincipalKind::ClientUser,
+                            subject: "client".into(),
+                            tenant_id: "default".into(),
+                            roles: vec!["admin".into()],
+                            claims: BTreeMap::new(),
+                        },
+                    })
+                }
+                (AuthScope::DaemonTunnel, Some("tok-daemon-only")) => {
+                    Ok(AuthnResponse::Authenticated {
+                        principal: Principal {
+                            kind: PrincipalKind::DaemonNode,
+                            subject: "daemon".into(),
+                            tenant_id: "default".into(),
+                            roles: vec!["admin".into()],
+                            claims: BTreeMap::new(),
+                        },
+                    })
+                }
+                _ => Ok(AuthnResponse::Unauthenticated {
+                    message: "scope mismatch".into(),
+                }),
+            }
+        }
+    }
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let mut exts = ApiServerExtensions::new();
+    exts.add_authn(Arc::new(ScopedAuthnPlugin));
+    let state = ApiServerState::new(store, 5000).with_extensions(exts);
+    let cancel = CancellationToken::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = serve_tcp(listener, state, cancel.clone()).await.unwrap();
+    let base_url = format!("http://{addr}");
+
+    let client_sdk = RagentsClient::new(&base_url).with_auth_token(Some("tok-client-only".into()));
+    let daemon_sdk = RagentsClient::new(&base_url).with_auth_token(Some("tok-daemon-only".into()));
+
+    let (tunnel, _rx) =
+        connect_daemon_tunnel_with_token(&daemon_sdk.ws_tunnel_url(), Some("tok-daemon-only"))
+            .await
+            .expect("daemon token connects tunnel");
+    tunnel
+        .register_node(
+            NodeId::new("node_scoped"),
+            "host".into(),
+            "linux".into(),
+            "x86_64".into(),
+            BTreeMap::new(),
+            vec!["gpt-4.1".into()],
+            Some("gpt-4.1".into()),
+            vec![],
+            2,
+        )
+        .await
+        .unwrap();
+
+    let created = client_sdk
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_scoped")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Pinned {
+                    node_id: NodeId::new("node_scoped"),
+                    workspace_path: std::path::PathBuf::from("/tmp"),
+                },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: None,
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![],
+                permissions: PermissionPolicyLayer::default(),
+                extra_tmp_dirs: vec![],
+                tolerations: vec![],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("hello scoped")),
+        })
+        .await
+        .unwrap();
+    let sid = SessionId::new(created.session.metadata.id);
+
+    // ClientHttp token works on /api/v1/sessions/{id}/context, rejected on /api/v1/daemon/sessions/{id}/context
+    assert_eq!(
+        client_sdk
+            .get_session_context(&sid)
+            .await
+            .expect("client context")
+            .effective_items
+            .len(),
+        1
+    );
+    assert!(matches!(
+        client_sdk.get_daemon_session_context(&sid).await,
+        Err(ragents_client::ClientError::Api { status: 401, .. })
+    ));
+
+    // DaemonTunnel token works on /api/v1/daemon/sessions/{id}/context, rejected on /api/v1/sessions/{id}/context
+    assert_eq!(
+        daemon_sdk
+            .get_daemon_session_context(&sid)
+            .await
+            .expect("daemon context")
+            .effective_items
+            .len(),
+        1
+    );
+    assert!(matches!(
+        daemon_sdk.get_session_context(&sid).await,
+        Err(ragents_client::ClientError::Api { status: 401, .. })
+    ));
 
     cancel.cancel();
 }

@@ -177,6 +177,18 @@ impl RagentsClient {
         Self::parse_response(resp).await
     }
 
+    pub async fn get_daemon_session_context(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<SessionContextResponse, ClientError> {
+        let url = format!(
+            "{}/api/v1/daemon/sessions/{}/context?mode=full&include_batches=false",
+            self.base_url, session_id
+        );
+        let resp = self.http.get(url).send().await?;
+        Self::parse_response(resp).await
+    }
+
     pub async fn query_workspace_session_history(
         &self,
         session_id: &SessionId,
