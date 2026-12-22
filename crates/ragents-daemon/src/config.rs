@@ -195,12 +195,18 @@ impl ParallelDaemonConfig {
     }
 }
 
+pub const DEFAULT_MAX_TOOL_CALLS_PER_TURN: usize = 10;
+
 fn default_true_flag() -> bool {
     true
 }
 
 fn default_parallel_max_daemons() -> usize {
     8
+}
+
+fn default_max_tool_calls_per_turn() -> usize {
+    DEFAULT_MAX_TOOL_CALLS_PER_TURN
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -216,6 +222,9 @@ pub struct DaemonConfig {
     pub max_concurrent_runners: u32,
     #[serde(default)]
     pub max_turns: Option<usize>,
+    /// Maximum tool calls allowed in a single LLM response (`0` = unlimited, default: `10`).
+    #[serde(default = "default_max_tool_calls_per_turn")]
+    pub max_tool_calls_per_turn: usize,
     #[serde(default = "default_system_prompt")]
     pub default_system_prompt: String,
     #[serde(default)]
@@ -519,6 +528,11 @@ impl DaemonConfig {
                     }
                 }
             }
+            if let Ok(raw_max_tools) = std::env::var("RAGENTS_MAX_TOOL_CALLS_PER_TURN") {
+                if let Ok(parsed) = raw_max_tools.trim().parse::<usize>() {
+                    cfg.max_tool_calls_per_turn = parsed;
+                }
+            }
         }
 
         let resolve_against_cfg_dir = |p: PathBuf| -> PathBuf {
@@ -571,6 +585,7 @@ impl DaemonConfig {
             executor_mode: ExecutorMode::Subprocess,
             max_concurrent_runners: default_max_concurrent_runners(),
             max_turns: None,
+            max_tool_calls_per_turn: default_max_tool_calls_per_turn(),
             default_system_prompt: default_system_prompt(),
             default_model: None,
             temp_root_dir: default_temp_root(),
@@ -622,6 +637,7 @@ impl DaemonConfig {
             executor_mode: ExecutorMode::Subprocess,
             max_concurrent_runners: default_max_concurrent_runners(),
             max_turns: None,
+            max_tool_calls_per_turn: default_max_tool_calls_per_turn(),
             default_system_prompt: default_system_prompt(),
             default_model: Some(model_name),
             temp_root_dir: default_temp_root(),
@@ -638,6 +654,10 @@ impl DaemonConfig {
             default_permissions: PermissionPolicyLayer::default(),
             parallel: ParallelDaemonConfig::default(),
         }
+    }
+
+    pub fn effective_max_tool_calls_per_turn(&self) -> Option<usize> {
+        (self.max_tool_calls_per_turn > 0).then_some(self.max_tool_calls_per_turn)
     }
 
     pub fn effective_allowed_workspace_dirs(&self) -> Vec<PathBuf> {

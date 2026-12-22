@@ -836,6 +836,7 @@ impl AgentDaemon {
                 tool_policy: activation.spec.tool_policy.clone(),
                 model_endpoint,
                 max_turns: daemon.config.max_turns,
+                max_tool_calls_per_turn: daemon.config.effective_max_tool_calls_per_turn(),
             };
 
             let effective_model_backend: Arc<dyn ModelBackend> =

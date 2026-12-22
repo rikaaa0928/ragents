@@ -162,6 +162,7 @@ async fn test_e2e_openresponses_http_wasm_tool_and_interactive_permission_approv
         executor_mode: ExecutorMode::Subprocess,
         max_concurrent_runners: 4,
         max_turns: None,
+        max_tool_calls_per_turn: ragents_daemon::DEFAULT_MAX_TOOL_CALLS_PER_TURN,
         default_system_prompt: "Default node system prompt.".to_string(),
         default_model: Some("gpt-4.1".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),

@@ -8,7 +8,7 @@ use crate::model::{ModelBackend, ModelStreamCallback, ModelStreamDelta};
 use crate::sandbox::SandboxState;
 use async_trait::async_trait;
 use openresponses_rust::{
-    CreateResponseBody, InputTokensDetails, Item, MessageContent, OutputTokensDetails,
+    CreateResponseBody, Input, InputTokensDetails, Item, MessageContent, OutputTokensDetails,
     ReasoningConfig, ResponseResource, ResponseStatus, Tool, ToolChoiceParam, Usage,
 };
 use ragents_protocol::{CapabilityRequest, CompactionPlan, SessionEvent, TurnId};
@@ -545,25 +545,16 @@ async fn run_react_loop(
             Some(turn_metadata),
         );
 
-        let model_started_at = Instant::now();
-        let raw_step = tokio::select! {
-            res = AgentCore::execute_request_streaming(
-                prepared_request,
-                &run_spec.model_endpoint,
-                model_backend,
-                host,
-                &turn_id,
-            ) => res?,
-            _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
-        };
-        let model_duration_ms = model_started_at.elapsed().as_millis() as u64;
-
-        if let Some(ref usage) = raw_step.usage {
-            accumulated_usage = Some(match accumulated_usage {
-                Some(ref acc) => add_usage(acc, usage),
-                None => usage.clone(),
-            });
-        }
+        let (step, model_duration_ms) = execute_turn_model_call_with_tool_limit(
+            run_spec,
+            prepared_request,
+            model_backend,
+            host,
+            &turn_id,
+            cancellation,
+            &mut accumulated_usage,
+        )
+        .await?;
 
         hook_manager
             .observe(
@@ -575,19 +566,13 @@ async fn run_react_loop(
                     "turn_id": turn_id,
                     "iteration": iteration,
                     "input_item_count": request_input_item_count,
-                    "response_id": raw_step.response_id,
-                    "usage": raw_step.usage,
+                    "response_id": step.response_id,
+                    "usage": step.usage,
                     "accumulated_usage": accumulated_usage,
-                    "output_items": raw_step.output_items,
+                    "output_items": step.output_items,
                 }),
             )
             .await?;
-
-        let step = AgentCore::parse_output_items(
-            raw_step.output_items,
-            raw_step.response_id,
-            raw_step.usage,
-        );
 
         if !step.text.is_empty() {
             final_text = step.text.clone();
@@ -858,6 +843,125 @@ async fn run_react_loop(
         last_turn_id,
         compacted_into_session_id: None,
     })
+}
+
+const MAX_CONSECUTIVE_TOOL_CALL_LIMIT_FAILURES: usize = 3;
+
+fn append_tool_call_limit_reminder(request: &mut CreateResponseBody, max_tool_calls: usize) {
+    let reminder_text = format!(
+        "单次不允许超过 {max_tool_calls} 次工具使用。当前回复中最多只能调用 {max_tool_calls} 个工具；如需继续执行更多操作，请先筛选不超过 {max_tool_calls} 个最必要的工具调用，待返回结果后再分批进行。"
+    );
+    let reminder_item = Item::developer_message(reminder_text);
+    match request.input {
+        Some(Input::Items(ref mut items)) => items.push(reminder_item),
+        Some(Input::Single(ref text)) => {
+            request.input = Some(Input::Items(vec![
+                Item::user_message(text.clone()),
+                reminder_item,
+            ]));
+        }
+        None => {
+            request.input = Some(Input::Items(vec![reminder_item]));
+        }
+    }
+}
+
+async fn execute_turn_model_call_with_tool_limit(
+    run_spec: &CoreRunSpec,
+    prepared_request: CreateResponseBody,
+    model_backend: &dyn ModelBackend,
+    host: &dyn CoreHost,
+    turn_id: &TurnId,
+    cancellation: &CancellationToken,
+    accumulated_usage: &mut Option<Usage>,
+) -> Result<(AgentCoreStepResult, u64), CoreError> {
+    let max_tool_calls_limit = run_spec.max_tool_calls_per_turn.filter(|&n| n > 0);
+    let Some(limit) = max_tool_calls_limit else {
+        let model_started_at = Instant::now();
+        let step = tokio::select! {
+            res = AgentCore::execute_request_streaming(
+                prepared_request,
+                &run_spec.model_endpoint,
+                model_backend,
+                host,
+                turn_id,
+            ) => res?,
+            _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
+        };
+        if let Some(ref usage) = step.usage {
+            *accumulated_usage = Some(match accumulated_usage {
+                Some(ref acc) => add_usage(acc, usage),
+                None => usage.clone(),
+            });
+        }
+        return Ok((step, model_started_at.elapsed().as_millis() as u64));
+    };
+
+    let mut consecutive_excess = 0usize;
+    let mut reminder_injected = false;
+
+    loop {
+        if cancellation.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+
+        let mut attempt_request = prepared_request.clone();
+        if reminder_injected {
+            append_tool_call_limit_reminder(&mut attempt_request, limit);
+        }
+
+        let model_started_at = Instant::now();
+        let step = tokio::select! {
+            res = AgentCore::execute_request_streaming(
+                attempt_request,
+                &run_spec.model_endpoint,
+                model_backend,
+                host,
+                turn_id,
+            ) => res?,
+            _ = cancellation.cancelled() => return Err(CoreError::Cancelled),
+        };
+        let duration_ms = model_started_at.elapsed().as_millis() as u64;
+
+        if let Some(ref usage) = step.usage {
+            *accumulated_usage = Some(match accumulated_usage {
+                Some(ref acc) => add_usage(acc, usage),
+                None => usage.clone(),
+            });
+        }
+
+        let tool_call_count = step.function_calls.len();
+        if tool_call_count <= limit {
+            return Ok((step, duration_ms));
+        }
+
+        consecutive_excess += 1;
+        eprintln!(
+            "[ragents-core] session={} activation={} turn={} model requested {} tool calls (max_tool_calls_per_turn={}); consecutive_excess={}/{} reminder_injected={}",
+            run_spec.session_id,
+            run_spec.activation_id,
+            turn_id,
+            tool_call_count,
+            limit,
+            consecutive_excess,
+            MAX_CONSECUTIVE_TOOL_CALL_LIMIT_FAILURES,
+            reminder_injected
+        );
+
+        if reminder_injected {
+            return Err(CoreError::ResponseFailed(format!(
+                "单次工具调用数量超过限制（模型单次请求 {tool_call_count} 个工具，上限 {limit} 个）：连续 {MAX_CONSECUTIVE_TOOL_CALL_LIMIT_FAILURES} 次打回重调并在补充“单次不允许超过 {limit} 次工具使用”提示重试后仍超限，请人工检查上下文或手动干预"
+            )));
+        }
+
+        if consecutive_excess >= MAX_CONSECUTIVE_TOOL_CALL_LIMIT_FAILURES {
+            reminder_injected = true;
+        }
+
+        let _ = host
+            .emit_event(Some(turn_id.clone()), SessionEvent::TurnStarted)
+            .await;
+    }
 }
 
 fn rebuild_effective_tools(

@@ -68,6 +68,7 @@ fn make_daemon_cfg(
         executor_mode: ExecutorMode::Subprocess,
         max_concurrent_runners: 4,
         max_turns: None,
+        max_tool_calls_per_turn: DEFAULT_MAX_TOOL_CALLS_PER_TURN,
         default_system_prompt: format!("System prompt from {node_id}"),
         default_model: models.first().map(|s| s.to_string()),
         temp_root_dir: temp_root,
@@ -5402,4 +5403,33 @@ async fn test_daemon_fetches_context_with_daemon_only_token_scope() {
 
     d_cancel.cancel();
     s_cancel.cancel();
+}
+
+#[test]
+fn test_daemon_config_max_tool_calls_per_turn_defaults_and_zero_disables() {
+    let default_toml = r#"
+node_id = "node_cfg_default"
+server_url = "http://127.0.0.1:8080"
+"#;
+    let parsed_default: DaemonConfig = toml::from_str(default_toml).unwrap();
+    assert_eq!(parsed_default.max_tool_calls_per_turn, 10);
+    assert_eq!(parsed_default.effective_max_tool_calls_per_turn(), Some(10));
+
+    let custom_toml = r#"
+node_id = "node_cfg_custom"
+server_url = "http://127.0.0.1:8080"
+max_tool_calls_per_turn = 16
+"#;
+    let parsed_custom: DaemonConfig = toml::from_str(custom_toml).unwrap();
+    assert_eq!(parsed_custom.max_tool_calls_per_turn, 16);
+    assert_eq!(parsed_custom.effective_max_tool_calls_per_turn(), Some(16));
+
+    let unlimited_toml = r#"
+node_id = "node_cfg_unlimited"
+server_url = "http://127.0.0.1:8080"
+max_tool_calls_per_turn = 0
+"#;
+    let parsed_unlimited: DaemonConfig = toml::from_str(unlimited_toml).unwrap();
+    assert_eq!(parsed_unlimited.max_tool_calls_per_turn, 0);
+    assert_eq!(parsed_unlimited.effective_max_tool_calls_per_turn(), None);
 }

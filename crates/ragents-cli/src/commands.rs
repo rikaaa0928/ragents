@@ -425,6 +425,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     executor_mode: ExecutorMode::Subprocess,
                     max_concurrent_runners: 2,
                     max_turns: None,
+                    max_tool_calls_per_turn: ragents_daemon::DEFAULT_MAX_TOOL_CALLS_PER_TURN,
                     default_system_prompt: format!(
                         "You are an isolated parallel AI assistant (profile '{trimmed_prof}')."
                     ),

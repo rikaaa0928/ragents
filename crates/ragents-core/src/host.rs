@@ -52,6 +52,12 @@ pub struct ModelEndpointConfig {
     pub extra_headers: std::collections::BTreeMap<String, String>,
 }
 
+pub const DEFAULT_MAX_TOOL_CALLS_PER_TURN: usize = 10;
+
+pub fn default_max_tool_calls_per_turn() -> Option<usize> {
+    Some(DEFAULT_MAX_TOOL_CALLS_PER_TURN)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CoreRunSpec {
     pub session_id: SessionId,
@@ -69,6 +75,8 @@ pub struct CoreRunSpec {
     pub tool_policy: QueueToolPolicy,
     pub model_endpoint: ModelEndpointConfig,
     pub max_turns: Option<usize>,
+    #[serde(default = "default_max_tool_calls_per_turn")]
+    pub max_tool_calls_per_turn: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

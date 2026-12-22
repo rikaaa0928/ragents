@@ -64,6 +64,8 @@ server_url = "https://ragents-api.example.com"
 executor_mode = "subprocess"
 max_concurrent_runners = 8
 # max_turns = 50
+# 单次 LLM 响应允许的最大工具调用数量（默认 10，设 0 表示不限制；超限先打回重调，连续 3 次超限后自动补一句限制提示再试，仍超限则报错等待人工处理）
+max_tool_calls_per_turn = 10
 
 # 每次 daemon 注册时刷新 NodeSpec.node_prompt（可被控制面 node_prompt_override 覆盖）
 default_system_prompt = "You are a helpful AI engineering assistant."
