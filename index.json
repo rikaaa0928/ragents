@@ -1,0 +1,65 @@
+{
+  "extensions": {
+    "agents_md": {
+      "description": "Discovers workspace AGENTS.md / CLAUDE.md instructions and injects them into extension prompts",
+      "kind": "session_wasm",
+      "latest": "0.1.0",
+      "package_path": "packages/agents_md.json"
+    },
+    "authn": {
+      "description": "Example WASM authentication extension for ragents-apiserver",
+      "kind": "session_wasm",
+      "latest": "0.1.0",
+      "package_path": "packages/authn.json"
+    },
+    "compaction": {
+      "description": "Automatic context compaction and rollover continuation across long-running sessions",
+      "kind": "session_wasm",
+      "latest": "0.1.0",
+      "package_path": "packages/compaction.json"
+    },
+    "file_editor": {
+      "description": "Workspace file reading, writing, and targeted exact-match editing",
+      "kind": "session_wasm",
+      "latest": "0.1.0",
+      "package_path": "packages/file_editor.json"
+    },
+    "image_viewer": {
+      "description": "Image inspection and adaptive detail compression for multimodal agents",
+      "kind": "session_wasm",
+      "latest": "0.1.0",
+      "package_path": "packages/image_viewer.json"
+    },
+    "permissions": {
+      "description": "Interactive request_permission tool for external directory and capability authorization",
+      "kind": "session_wasm",
+      "latest": "0.1.0",
+      "package_path": "packages/permissions.json"
+    },
+    "session_history": {
+      "description": "Lists, searches, and reads sibling/ancestor sessions sharing the workspace",
+      "kind": "session_wasm",
+      "latest": "0.1.0",
+      "package_path": "packages/session_history.json"
+    },
+    "shell": {
+      "description": "Sandboxed shell command execution and background process management",
+      "kind": "session_wasm",
+      "latest": "0.1.0",
+      "package_path": "packages/shell.json"
+    },
+    "skills": {
+      "description": "Discovers and loads SKILL.md agent skill bundles",
+      "kind": "session_wasm",
+      "latest": "0.1.0",
+      "package_path": "packages/skills.json"
+    }
+  },
+  "repo": {
+    "description": "Official core extensions for ragents",
+    "homepage": "https://github.com/rikaaa0928/ragents",
+    "name": "default",
+    "updated_at": "2026-12-24T05:20:45Z"
+  },
+  "schema_version": 1
+}

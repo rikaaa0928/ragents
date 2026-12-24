@@ -1,0 +1,28 @@
+{
+  "description": "Image inspection and adaptive detail compression for multimodal agents",
+  "kind": "session_wasm",
+  "latest": "0.1.0",
+  "name": "image_viewer",
+  "versions": {
+    "0.1.0": {
+      "defaults": {
+        "config": {
+          "max_decode_pixels": 64000000,
+          "max_file_size_bytes": 20971520,
+          "max_images_per_turn": 16,
+          "max_output_bytes": 5242880
+        },
+        "enabled": true
+      },
+      "mirrors": [],
+      "security": {
+        "permissions_hint": {}
+      },
+      "sha256": "99b658fe15db8ce9d59c2a66d4300ef21736918bed56813553b4778f5c6b049e",
+      "size_bytes": 1446892,
+      "wasm_url": "blobs/image_viewer-0.1.0.wasm",
+      "wit_version": "^1.0.0",
+      "yanked": false
+    }
+  }
+}

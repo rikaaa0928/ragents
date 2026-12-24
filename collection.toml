@@ -1,0 +1,6 @@
+schema_version = 1
+
+[[repositories]]
+name = "default"
+index_url = "https://rikaaa0928.github.io/ragents/index.json"
+enabled = true

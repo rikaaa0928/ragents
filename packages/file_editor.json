@@ -1,0 +1,23 @@
+{
+  "description": "Workspace file reading, writing, and targeted exact-match editing",
+  "kind": "session_wasm",
+  "latest": "0.1.0",
+  "name": "file_editor",
+  "versions": {
+    "0.1.0": {
+      "defaults": {
+        "config": {},
+        "enabled": true
+      },
+      "mirrors": [],
+      "security": {
+        "permissions_hint": {}
+      },
+      "sha256": "090243fcb30582d2c9744ab0dfd9dabd1be541e208e158d6cb2c096c7e218495",
+      "size_bytes": 359527,
+      "wasm_url": "blobs/file_editor-0.1.0.wasm",
+      "wit_version": "^1.0.0",
+      "yanked": false
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "description": "Example WASM authentication extension for ragents-apiserver",
+  "kind": "session_wasm",
+  "latest": "0.1.0",
+  "name": "authn",
+  "versions": {
+    "0.1.0": {
+      "defaults": {
+        "config": {},
+        "enabled": false
+      },
+      "mirrors": [],
+      "security": {
+        "permissions_hint": {}
+      },
+      "sha256": "4b667520b809bdc00c7299f9cb94a1bac17da67e7cb50f50a28fec21899c3298",
+      "size_bytes": 284177,
+      "wasm_url": "blobs/authn-0.1.0.wasm",
+      "wit_version": "^1.0.0",
+      "yanked": false
+    }
+  }
+}

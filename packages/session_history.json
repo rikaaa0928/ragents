@@ -1,0 +1,23 @@
+{
+  "description": "Lists, searches, and reads sibling/ancestor sessions sharing the workspace",
+  "kind": "session_wasm",
+  "latest": "0.1.0",
+  "name": "session_history",
+  "versions": {
+    "0.1.0": {
+      "defaults": {
+        "config": {},
+        "enabled": true
+      },
+      "mirrors": [],
+      "security": {
+        "permissions_hint": {}
+      },
+      "sha256": "32fc945c1f07060c553b18dcd2c6cd2f38e288e9f2fd887d610d3ca9bb34426e",
+      "size_bytes": 372550,
+      "wasm_url": "blobs/session_history-0.1.0.wasm",
+      "wit_version": "^1.0.0",
+      "yanked": false
+    }
+  }
+}

@@ -1,0 +1,28 @@
+{
+  "description": "Discovers workspace AGENTS.md / CLAUDE.md instructions and injects them into extension prompts",
+  "kind": "session_wasm",
+  "latest": "0.1.0",
+  "name": "agents_md",
+  "versions": {
+    "0.1.0": {
+      "defaults": {
+        "config": {
+          "filenames": [
+            "AGENTS.md",
+            "CLAUDE.md"
+          ]
+        },
+        "enabled": true
+      },
+      "mirrors": [],
+      "security": {
+        "permissions_hint": {}
+      },
+      "sha256": "5cf6f696dd8d3cc6977065b4f4f7707dc8621ddf7431b469d2ddf9bf9d9379da",
+      "size_bytes": 262060,
+      "wasm_url": "blobs/agents_md-0.1.0.wasm",
+      "wit_version": "^1.0.0",
+      "yanked": false
+    }
+  }
+}

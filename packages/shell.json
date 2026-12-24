@@ -1,0 +1,27 @@
+{
+  "description": "Sandboxed shell command execution and background process management",
+  "kind": "session_wasm",
+  "latest": "0.1.0",
+  "name": "shell",
+  "versions": {
+    "0.1.0": {
+      "defaults": {
+        "config": {
+          "default_timeout_seconds": 600,
+          "max_output_bytes": 51200,
+          "max_output_lines": 2000
+        },
+        "enabled": true
+      },
+      "mirrors": [],
+      "security": {
+        "permissions_hint": {}
+      },
+      "sha256": "296d8f0ab683f899fba9f2c8ad3f3f7982468ad27cc8c6f4c7409f510d074987",
+      "size_bytes": 369913,
+      "wasm_url": "blobs/shell-0.1.0.wasm",
+      "wit_version": "^1.0.0",
+      "yanked": false
+    }
+  }
+}

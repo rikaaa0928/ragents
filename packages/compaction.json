@@ -1,0 +1,28 @@
+{
+  "description": "Automatic context compaction and rollover continuation across long-running sessions",
+  "kind": "session_wasm",
+  "latest": "0.1.0",
+  "name": "compaction",
+  "versions": {
+    "0.1.0": {
+      "defaults": {
+        "config": {
+          "enabled": true,
+          "keep_recent_tokens": 64000,
+          "reserve_tokens": 8192,
+          "trigger_tokens": 400000
+        },
+        "enabled": true
+      },
+      "mirrors": [],
+      "security": {
+        "permissions_hint": {}
+      },
+      "sha256": "a6b474cef942053691fa8d603c5c4b3b9f0863ee5cc9bb4a1a3d779516a1b3cd",
+      "size_bytes": 365592,
+      "wasm_url": "blobs/compaction-0.1.0.wasm",
+      "wit_version": "^1.0.0",
+      "yanked": false
+    }
+  }
+}
