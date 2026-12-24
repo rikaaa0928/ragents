@@ -119,7 +119,7 @@ curl -fsSL https://raw.githubusercontent.com/rikaaa0928/ragents/main/scripts/up-
 | | `--node-id <id>` / `--max-runners <n>` | `node-local` (`node-container`) / `4` | 节点标识与最大并发 Runner 数 |
 | | `--workdir <dir>` / `--prompt <text>` | 无 | 指定工作目录（容器中挂载为 `/workspace`）与单次执行 Prompt |
 | | `--skills-dir <dir>` / `--include-global-skills <bool>` | — | 额外 Skills 目录（可重复）与是否扫描 `~/.agents/skills` |
-| | `--compaction-trigger` / `--compaction-keep` | `400000` / `64000` | `compaction` 扩展触发阈值与保留最近 Token 数 |
+| | `--compaction-trigger` / `--compaction-keep` | `510000` / `64000` | `compaction` 扩展触发阈值与保留最近 Token 数 |
 | | `--apiserver-config` / `--daemon-config` | 自动生成 | 指定自定义 TOML 覆盖脚本自动生成的配置 |
 | **权限** | `--permission-mode <mode>` | `allow` (`RAGENTS_PERMISSION_MODE`) | 预设：`allow`/`unrestricted`（默认无限制）、`ask`（越界审批）、`strict`（`ask` + 敏感目录 `deny`） |
 | | `--file-read-default` / `--file-write-default` | 随 `--permission-mode` | 单独覆盖文件读/写默认决策（`allow\|ask\|deny`） |
