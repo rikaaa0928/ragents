@@ -15,7 +15,7 @@
     "compaction": {
       "description": "Automatic context compaction and rollover continuation across long-running sessions",
       "kind": "session_wasm",
-      "latest": "0.1.0",
+      "latest": "0.1.1",
       "package_path": "packages/compaction.json"
     },
     "file_editor": {
@@ -59,7 +59,7 @@
     "description": "Official core extensions for ragents",
     "homepage": "https://github.com/rikaaa0928/ragents",
     "name": "default",
-    "updated_at": "2026-12-24T05:20:45Z"
+    "updated_at": "2026-12-24T09:28:58Z"
   },
   "schema_version": 1
 }
