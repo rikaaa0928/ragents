@@ -1,0 +1,101 @@
+name: Publish Extension Registry
+
+on:
+  push:
+    tags:
+      - "ext/*-v*.*.*"
+  workflow_dispatch:
+    inputs:
+      extension:
+        description: "Single extension directory name (blank = publish all extensions)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish-registry:
+    name: Build WASM & Update gh-pages Registry
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout main/tag
+        uses: actions/checkout@v4
+
+      - name: Determine target extension & version
+        id: meta
+        run: |
+          EXT_NAME="${{ inputs.extension }}"
+          EXT_VER=""
+          if [[ "${GITHUB_REF}" == refs/tags/ext/* ]]; then
+            TAG="${GITHUB_REF#refs/tags/ext/}"
+            EXT_NAME="${TAG%-v*}"
+            EXT_VER="${TAG##*-v}"
+            if [ "${EXT_NAME}" = "all" ]; then
+              EXT_NAME=""
+              EXT_VER=""
+            fi
+          fi
+          echo "ext_name=${EXT_NAME}" >> "$GITHUB_OUTPUT"
+          echo "ext_ver=${EXT_VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Rust toolchain with wasm32-wasip2
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip2
+
+      - name: Build WASM extension(s)
+        run: |
+          if [ -n "${{ steps.meta.outputs.ext_name }}" ]; then
+            ./scripts/build-extensions.sh "${{ steps.meta.outputs.ext_name }}"
+          else
+            ./scripts/build-extensions.sh
+          fi
+
+      - name: Checkout gh-pages branch
+        run: |
+          git fetch origin gh-pages || true
+          mkdir -p _gh_pages
+          if git show-ref --verify --quiet refs/remotes/origin/gh-pages; then
+            git worktree add _gh_pages origin/gh-pages
+          else
+            git worktree add --orphan -b gh-pages _gh_pages
+            rm -rf _gh_pages/*
+          fi
+
+      - name: Update static 4-layer registry files
+        run: |
+          OWNER="${GITHUB_REPOSITORY_OWNER,,}"
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          BASE_URL="https://${OWNER}.github.io/${REPO_NAME}"
+          ARGS=(
+            --extensions-root extensions
+            --out-dir _gh_pages
+            --base-url "${BASE_URL}"
+            --relative-urls
+          )
+          if [ -n "${{ steps.meta.outputs.ext_name }}" ]; then
+            ARGS+=(--only "${{ steps.meta.outputs.ext_name }}")
+          fi
+          if [ -n "${{ steps.meta.outputs.ext_ver }}" ]; then
+            ARGS+=(--version-override "${{ steps.meta.outputs.ext_ver }}")
+          fi
+          python3 scripts/publish-ext-registry.py "${ARGS[@]}"
+
+      - name: Commit & push gh-pages
+        run: |
+          cd _gh_pages
+          touch .nojekyll
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "No registry changes to commit."
+          else
+            git commit -m "chore(ext): publish ${GITHUB_REF_NAME:-registry}"
+            git push origin HEAD:gh-pages
+          fi

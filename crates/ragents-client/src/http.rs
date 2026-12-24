@@ -151,6 +151,142 @@ impl RagentsClient {
         Self::parse_response(resp).await
     }
 
+    pub async fn list_public_extensions(
+        &self,
+    ) -> Result<Vec<ClusterExtensionPublicInfo>, ClientError> {
+        let url = format!("{}/api/v1/extensions", self.base_url);
+        let resp = self.http.get(url).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn get_cluster_extensions(&self) -> Result<ClusterExtensionsSnapshot, ClientError> {
+        let url = format!("{}/api/v1/cluster/extensions", self.base_url);
+        let resp = self.http.get(url).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn install_cluster_extension(
+        &self,
+        req: &InstallClusterExtensionRequest,
+    ) -> Result<InstallClusterExtensionResponse, ClientError> {
+        let url = format!("{}/api/v1/cluster/extensions/install", self.base_url);
+        let resp = self.http.post(url).json(req).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn upgrade_cluster_extensions(
+        &self,
+        req: &UpgradeClusterExtensionRequest,
+    ) -> Result<UpgradeClusterExtensionResponse, ClientError> {
+        let url = format!("{}/api/v1/cluster/extensions/upgrade", self.base_url);
+        let resp = self.http.post(url).json(req).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn patch_cluster_extension(
+        &self,
+        id: &CanonicalExtensionId,
+        patch: &PatchClusterExtensionRequest,
+    ) -> Result<ClusterExtensionSpec, ClientError> {
+        let url = format!(
+            "{}/api/v1/cluster/extensions/{}",
+            self.base_url,
+            id.canonical_full()
+        );
+        let resp = self.http.patch(url).json(patch).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn delete_cluster_extension(
+        &self,
+        id: &CanonicalExtensionId,
+    ) -> Result<serde_json::Value, ClientError> {
+        let url = format!(
+            "{}/api/v1/cluster/extensions/{}",
+            self.base_url,
+            id.canonical_full()
+        );
+        let resp = self.http.delete(url).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn list_extension_repos(&self) -> Result<Vec<ExtensionRepoEntry>, ClientError> {
+        let url = format!("{}/api/v1/cluster/extensions/repositories", self.base_url);
+        let resp = self.http.get(url).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn upsert_extension_repo(
+        &self,
+        req: &UpsertExtensionRepoRequest,
+    ) -> Result<Vec<ExtensionRepoEntry>, ClientError> {
+        let url = format!("{}/api/v1/cluster/extensions/repositories", self.base_url);
+        let resp = self.http.post(url).json(req).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn rename_extension_repo(
+        &self,
+        name: &str,
+        new_name: &str,
+    ) -> Result<Vec<ExtensionRepoEntry>, ClientError> {
+        let url = format!(
+            "{}/api/v1/cluster/extensions/repositories/{}",
+            self.base_url, name
+        );
+        let resp = self
+            .http
+            .patch(url)
+            .json(&RenameExtensionRepoRequest {
+                new_name: new_name.to_string(),
+            })
+            .send()
+            .await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn delete_extension_repo(
+        &self,
+        name: &str,
+    ) -> Result<serde_json::Value, ClientError> {
+        let url = format!(
+            "{}/api/v1/cluster/extensions/repositories/{}",
+            self.base_url, name
+        );
+        let resp = self.http.delete(url).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn import_repo_collection(
+        &self,
+        req: &ImportRepoCollectionRequest,
+    ) -> Result<Vec<ExtensionRepoEntry>, ClientError> {
+        let url = format!(
+            "{}/api/v1/cluster/extensions/repositories/import-collection",
+            self.base_url
+        );
+        let resp = self.http.post(url).json(req).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn upsert_cluster_interceptor(
+        &self,
+        req: &UpsertClusterInterceptorRequest,
+    ) -> Result<serde_json::Value, ClientError> {
+        let url = format!("{}/api/v1/cluster/interceptors", self.base_url);
+        let resp = self.http.post(url).json(req).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn delete_cluster_interceptor(
+        &self,
+        id: &str,
+    ) -> Result<serde_json::Value, ClientError> {
+        let url = format!("{}/api/v1/cluster/interceptors/{}", self.base_url, id);
+        let resp = self.http.delete(url).send().await?;
+        Self::parse_response(resp).await
+    }
+
     pub async fn get_session_context(
         &self,
         session_id: &SessionId,

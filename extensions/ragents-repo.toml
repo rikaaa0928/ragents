@@ -1,0 +1,6 @@
+schema_version = 1
+
+[repo]
+name = "default"
+description = "Official core extensions for ragents"
+homepage = "https://github.com/rikaaa0928/ragents"

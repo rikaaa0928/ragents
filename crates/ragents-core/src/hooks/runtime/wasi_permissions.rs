@@ -93,8 +93,9 @@ impl WasiHttpHooks for HostHttpHooks {
             .or(Some(if use_tls { 443 } else { 80 }));
         let method_str = request.method().as_str().to_ascii_uppercase();
         let full_url = request.uri().to_string();
-        let is_internal_chatroom_rpc =
-            plugin_name == "chatroom" && request.uri().path().starts_with("/api/v1/internal/");
+        let is_internal_chatroom_rpc = (plugin_name == "chatroom"
+            || plugin_name == "chatroom:chatroom")
+            && request.uri().path().starts_with("/api/v1/internal/");
 
         Box::new(async move {
             if !is_internal_chatroom_rpc {

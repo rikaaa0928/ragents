@@ -1,11 +1,12 @@
 mod host;
 
 use crate::config::{DaemonConfig, ExecutorMode, LocalModelConfig};
+use crate::extension_cache::ExtensionCacheManager;
 use crate::interceptors::{DaemonInterceptor, DaemonInterceptorChain, InterceptedModelBackend};
 use host::{DaemonCoreHost, DaemonProcessSink};
 use ragents_client::{
     connect_daemon_tunnel_with_token, ClientError, DaemonPushEvent, DaemonTunnelHandle,
-    RagentsClient,
+    NodeRegistrationReply, RagentsClient,
 };
 use ragents_core::{
     CoreError, CoreExecutor, CoreRunSpec, InProcessExecutor, ModelBackend,
@@ -36,6 +37,7 @@ pub struct AgentDaemon {
     executor: Arc<dyn CoreExecutor>,
     model_backend: Arc<dyn ModelBackend>,
     interceptor_chain: DaemonInterceptorChain,
+    extension_cache: ExtensionCacheManager,
     /// Session-scoped permission grants (`AllowSession`)
     session_grants: Arc<Mutex<HashMap<SessionId, Vec<CapabilityRequest>>>>,
     /// Workspace-scoped permission grants (`AllowWorkspace`, keyed by canonicalized `workspace_root`)
@@ -50,17 +52,25 @@ impl AgentDaemon {
             ExecutorMode::Subprocess => Arc::new(SubprocessExecutor::new()),
             ExecutorMode::InProcess => Arc::new(InProcessExecutor),
         };
-        let interceptor_chain = DaemonInterceptorChain::from_specs(&config.interceptors);
+        let extension_cache = ExtensionCacheManager::new(
+            config.extensions_dir.clone(),
+            config.max_cached_extension_versions,
+        );
         Self {
             config: Arc::new(config),
             discovered_models: Arc::new(Mutex::new(BTreeMap::new())),
             executor,
             model_backend: Arc::new(OpenResponsesModelBackend),
-            interceptor_chain,
+            interceptor_chain: DaemonInterceptorChain::default(),
+            extension_cache,
             session_grants: Arc::new(Mutex::new(HashMap::new())),
             workspace_grants: Arc::new(Mutex::new(HashMap::new())),
             node_grants: Arc::new(Mutex::new(Vec::new())),
         }
+    }
+
+    pub fn extension_cache(&self) -> &ExtensionCacheManager {
+        &self.extension_cache
     }
 
     pub fn with_executor(mut self, executor: Arc<dyn CoreExecutor>) -> Self {
@@ -164,8 +174,14 @@ impl AgentDaemon {
         let os = std::env::consts::OS.to_string();
         let arch = std::env::consts::ARCH.to_string();
 
-        let (lease_ttl_ms, _rv, initial_node_spec, _cluster_default) = tunnel
-            .register_node_with_models_taints_and_running_activations(
+        let NodeRegistrationReply {
+            lease_ttl_ms,
+            node_spec: initial_node_spec,
+            effective_interceptors,
+            cluster_artifacts,
+            ..
+        } = tunnel
+            .register_node_full(
                 self.config.node_id.clone(),
                 hostname,
                 os,
@@ -177,13 +193,17 @@ impl AgentDaemon {
                 self.effective_default_model(),
                 Some(self.config.default_system_prompt.clone()),
                 self.config.default_permissions.clone(),
-                self.config.installed_extension_names(),
+                self.extension_cache.statuses(),
                 self.config.effective_allowed_workspace_dir_strings(),
                 self.config.max_concurrent_runners,
                 Some(Vec::new()),
             )
             .await?;
         self.sync_grants_from_node_spec(&initial_node_spec);
+        self.extension_cache
+            .sync_artifacts(&cluster_artifacts)
+            .await;
+        self.apply_resolved_interceptors(&effective_interceptors);
 
         if self.config.parallel.enabled {
             let sup_cfg = (*self.config).clone();
@@ -213,6 +233,7 @@ impl AgentDaemon {
         let hb_node_id = self.config.node_id.clone();
         let hb_runners = active_runners.clone();
         let hb_tasks = active_tasks.clone();
+        let hb_cache = self.extension_cache.clone();
         let hb_shutdown = shutdown.clone();
         let hb_interval = Duration::from_millis((lease_ttl_ms / 3).max(500));
         let hb_timeout = Duration::from_millis(((lease_ttl_ms * 2) / 3).clamp(2_000, 30_000));
@@ -227,13 +248,15 @@ impl AgentDaemon {
                         }
                         let epoch = hb_tunnel.current_epoch();
                         let count = hb_runners.load(Ordering::Relaxed);
+                        let statuses = hb_cache.statuses();
                         let hb_fut = {
                             let guard = hb_tasks.lock().expect("active_tasks mutex poisoned");
                             let running_ids: Vec<ActivationId> = guard.keys().cloned().collect();
-                            hb_tunnel.start_heartbeat_with_activations_timeout(
+                            hb_tunnel.start_heartbeat_with_extensions_timeout(
                                 hb_node_id.clone(),
                                 count,
                                 Some(running_ids),
+                                Some(statuses),
                                 hb_timeout,
                             )
                         };
@@ -265,6 +288,7 @@ impl AgentDaemon {
                                 node_spec,
                                 cluster_default_model,
                                 cluster_model_provider,
+                                effective_extensions,
                             }) => {
                                 daemon.handle_dispatch(
                                     *session,
@@ -274,6 +298,7 @@ impl AgentDaemon {
                                     *node_spec,
                                     cluster_default_model,
                                     cluster_model_provider,
+                                    effective_extensions,
                                     client.clone(),
                                     tunnel.clone(),
                                     active_runners.clone(),
@@ -282,6 +307,16 @@ impl AgentDaemon {
                                     process_manager.clone(),
                                     shutdown.clone(),
                                 );
+                                false
+                            }
+                            Some(DaemonPushEvent::SyncClusterExtensions {
+                                revision: _,
+                                artifacts,
+                            }) => {
+                                let cache = daemon.extension_cache.clone();
+                                tokio::spawn(async move {
+                                    cache.sync_artifacts(&artifacts).await;
+                                });
                                 false
                             }
                             Some(DaemonPushEvent::ReconcileActivation {
@@ -355,10 +390,15 @@ impl AgentDaemon {
                                 request,
                             }) => {
                                 let cfg_for_ext = daemon.config.clone();
+                                let cache_for_ext = daemon.extension_cache.clone();
                                 let tunnel_for_ext = tunnel.clone();
                                 tokio::spawn(async move {
-                                    let resp =
-                                        execute_node_extension_call(&cfg_for_ext, request).await;
+                                    let resp = execute_node_extension_call(
+                                        &cfg_for_ext,
+                                        &cache_for_ext,
+                                        request,
+                                    )
+                                    .await;
                                     tunnel_for_ext.send_node_extension_reply(request_id, resp);
                                 });
                                 false
@@ -446,7 +486,7 @@ impl AgentDaemon {
                                     .cloned()
                                     .collect();
                                 match new_tunnel
-                                    .register_node_with_models_taints_and_running_activations(
+                                    .register_node_full(
                                         daemon.config.node_id.clone(),
                                         hostname,
                                         os,
@@ -458,15 +498,22 @@ impl AgentDaemon {
                                         daemon.effective_default_model(),
                                         Some(daemon.config.default_system_prompt.clone()),
                                         daemon.config.default_permissions.clone(),
-                                        daemon.config.installed_extension_names(),
+                                        daemon.extension_cache.statuses(),
                                         daemon.config.effective_allowed_workspace_dir_strings(),
                                         daemon.config.max_concurrent_runners,
                                         Some(running_ids.clone()),
                                     )
                                     .await
                                 {
-                                    Ok((_, _, reconnected_node_spec, _)) => {
-                                        daemon.sync_grants_from_node_spec(&reconnected_node_spec);
+                                    Ok(reply) => {
+                                        daemon.sync_grants_from_node_spec(&reply.node_spec);
+                                        let daemon_sync = daemon.clone();
+                                        let arts = reply.cluster_artifacts;
+                                        let effective_ics = reply.effective_interceptors;
+                                        tokio::spawn(async move {
+                                            daemon_sync.extension_cache.sync_artifacts(&arts).await;
+                                            daemon_sync.apply_resolved_interceptors(&effective_ics);
+                                        });
                                         tunnel.replace_connection(&new_tunnel);
                                         push_rx = new_rx;
                                         eprintln!(
@@ -504,6 +551,38 @@ impl AgentDaemon {
         Ok(())
     }
 
+    fn apply_resolved_interceptors(&self, resolved: &[ResolvedInterceptorSpec]) {
+        let mut specs = Vec::with_capacity(resolved.len());
+        for ic in resolved {
+            let driver = match &ic.driver {
+                ClusterInterceptorDriver::Wasm {
+                    sha256,
+                    allowed_dirs,
+                    ..
+                } => {
+                    let blob = self.extension_cache.blob_path_for_sha(sha256);
+                    ExtensionDriverConfig::Wasm {
+                        path: blob,
+                        allowed_dirs: allowed_dirs.clone(),
+                    }
+                }
+                ClusterInterceptorDriver::Webhook { endpoint } => ExtensionDriverConfig::Webhook {
+                    endpoint: endpoint.clone(),
+                },
+            };
+            specs.push(DaemonInterceptorSpec {
+                id: ic.id.clone(),
+                driver,
+                hooks: ic.hooks.clone(),
+                priority: ic.priority,
+                timeout_ms: ic.timeout_ms,
+                fail_policy: ic.fail_policy,
+                config: ic.config.clone(),
+            });
+        }
+        self.interceptor_chain.replace_configured(&specs);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_dispatch(
         &self,
@@ -514,6 +593,7 @@ impl AgentDaemon {
         node_spec: NodeSpec,
         cluster_default_model: Option<String>,
         cluster_model_provider: Option<ResolvedModelProvider>,
+        effective_extensions_spec: Vec<EffectiveExtensionSpec>,
         http_client: RagentsClient,
         tunnel: DaemonTunnelHandle,
         active_runners: Arc<AtomicU32>,
@@ -539,6 +619,26 @@ impl AgentDaemon {
             }
             daemon.sync_grants_from_node_spec(&node_spec);
             daemon.sync_session_grants(&sess_id, &session.spec.permissions);
+
+            let (resolved_extensions, _ext_pin_guard) = match daemon
+                .extension_cache
+                .resolve_effective_extensions(&effective_extensions_spec, &act_id)
+                .await
+            {
+                Ok(pair) => pair,
+                Err(err) => {
+                    let _ = tunnel
+                        .complete_activation(
+                            sess_id,
+                            act_id,
+                            lease_epoch,
+                            None,
+                            ActivationTerminalOutcome::Failed { error: err },
+                        )
+                        .await;
+                    return;
+                }
+            };
 
             let (effective_config, effective_permission, model_endpoint) = {
                 let disc = daemon
@@ -602,6 +702,7 @@ impl AgentDaemon {
                     &node_spec,
                     cluster_default_model.as_deref(),
                     resolved_provider.as_ref(),
+                    resolved_extensions,
                     &session,
                     &activation,
                 ) {
@@ -987,6 +1088,7 @@ fn policy_layer_to_capability_grants(policy: &PermissionPolicyLayer) -> Vec<Capa
 
 async fn execute_node_extension_call(
     config: &DaemonConfig,
+    cache: &ExtensionCacheManager,
     req: NodeExtensionCallRequest,
 ) -> NodeExtensionCallResponse {
     let raw_ext = req.extension.trim();
@@ -998,7 +1100,16 @@ async fn execute_node_extension_call(
         };
     }
 
-    let wasm_path = config.resolve_extension_wasm_path(raw_ext);
+    let wasm_path = match cache.resolve_node_extension_wasm(raw_ext) {
+        Ok(p) => p,
+        Err(e) => {
+            return NodeExtensionCallResponse {
+                ok: false,
+                error: Some(e),
+                ..Default::default()
+            };
+        }
+    };
     if !wasm_path.is_file() {
         return NodeExtensionCallResponse {
             ok: false,

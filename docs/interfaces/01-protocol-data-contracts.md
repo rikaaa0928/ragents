@@ -30,7 +30,7 @@
 ### 2.1 `Node`（计算节点）
 - **`NodeSpec`（静态基础与控制面增量分层）**：
   - Daemon 注册上报（每次 `RegisterNode` 刷新）：`labels: BTreeMap<String, String>`、`base_taints: Vec<Taint>`、`node_prompt`、`base_permissions: PermissionPolicyLayer`
-  - 控制面持久增量（跨 Daemon 重启保留）：`unschedulable`、`taints: Vec<Taint>`、`node_prompt_override`、`granted_permissions`（`AllowNode` 写入）、`workspace_permissions: BTreeMap<String, PermissionPolicyLayer>`（`AllowWorkspace` 写入）
+  - 控制面持久增量（跨 Daemon 重启保留）：`unschedulable`、`taints: Vec<Taint>`、`node_prompt_override`、`granted_permissions`（`AllowNode` 写入）、`workspace_permissions: BTreeMap<String, PermissionPolicyLayer>`（`AllowWorkspace` 写入）、`extension_overrides: Vec<NodeExtensionOverride>`、`extra_extensions: Vec<ClusterExtensionSpec>`、`interceptor_overrides: Vec<NodeInterceptorOverride>`、`extra_interceptors: Vec<ClusterInterceptorSpec>`、`local_dev_extensions: Vec<LocalDevExtensionSpec>`
   - 计算方法：`effective_taints()`（`base_taints` 合并 `taints` 去重）、`effective_node_prompt()`（override 优先）与 `effective_permissions()`（`base_permissions` 合并 `granted_permissions` 并去重）
 - **`Taint` & `Toleration`（K8s 风格节点污点与容忍度调度）**：
   - `Taint { key, value?, effect: TaintEffect }`，其中 `TaintEffect` 为 `no_schedule` | `prefer_no_schedule` | `no_execute`
@@ -39,7 +39,7 @@
 - **`NodeStatus`**：
   - `phase: NodePhase`（`ready` | `not_ready`）
   - `local_models`、`local_default_model`、`use_cluster_models`、`supported_models`、`default_model`
-  - `installed_extensions`、`allowed_workspace_dirs`
+  - `installed_extensions: Vec<NodeExtensionStatus>`（含 `id`、`version`、`sha256`、`state: downloading | ready | failed`、`error?`）、`allowed_workspace_dirs`
   - `effective_taints`、`effective_node_prompt`、`effective_permissions`
   - `max_concurrent_runners`、`active_runners`、`last_heartbeat_at`、`lease_expires_at`
 - **工作区路径校验**：`is_workspace_path_allowed(workspace_path, allowed_dirs)` 结合 `normalize_and_resolve_workspace_path` 解决软链接（含 macOS `/private/tmp` $\leftrightarrow$ `/tmp` 等价性）及未创建子目录校验。
@@ -48,7 +48,7 @@
 - **`SchedulingMode`**（tagged `"mode"`）：
   - `Pinned { node_id: NodeId, workspace_path: PathBuf }`：严格绑定机器与绝对工作目录，永不漂移。
   - `Floating { node_selector: BTreeMap<String, String> }`：由 `api-server` 调度到健康节点；首轮以 `extra_tmp_dirs[0]`（若空则 `session_tmp_dir`）为 `workspace_root`，支持故障漂移。
-- **`SessionSpec`**：`scheduling`、`sources: Vec<SessionSource>`（`forked_from` / `derived_from` / `summary_of` / `continued_from`）、`producer: Option<ProducerRef>`、`desired_phase: DesiredSessionPhase`（`open` | `closed` | `archived`）、`system_prompt`、`model: Option<ModelRequestSpec>`、`extensions: Vec<ExtensionSpec>`、`permissions: PermissionPolicyLayer`、`extra_tmp_dirs: Vec<PathBuf>`、`tolerations: Vec<Toleration>`。
+- **`SessionSpec`**：`scheduling`、`sources: Vec<SessionSource>`（`forked_from` / `derived_from` / `summary_of` / `continued_from`）、`producer: Option<ProducerRef>`、`desired_phase: DesiredSessionPhase`（`open` | `closed` | `archived`）、`system_prompt`、`model: Option<ModelRequestSpec>`、`extensions: Vec<SessionExtensionOverride>`、`permissions: PermissionPolicyLayer`、`extra_tmp_dirs: Vec<PathBuf>`、`tolerations: Vec<Toleration>`、`local_dev_extensions: Vec<LocalDevExtensionSpec>`（仅限 `Pinned` 会话）。
 - **`ModelRequestSpec`**：`name`、`temperature`、`max_output_tokens`、`reasoning: Option<ReasoningConfig>`、`built_in_tools: Vec<String>`（仅透传字符串数组给 OpenResponses 端点，核心不做特定工具名语义耦合）。
 - **`SessionCompactionInfo`**：记录 3-Session Rollover 链（`role: Working | CompactionWorker`、`generation`、`compacted_from_session_id`、`compaction_session_id`、`continued_in_session_id`）。
 - **`SessionUsageAnchor` 与 `SessionStatus.latest_usage`**：在每次提交含真实模型 `Usage` 的 `TurnCompleted` 时，原子记录 `{ input_tokens, output_tokens, total_tokens, anchor_item_count }`（`anchor_item_count` 为模型输出批入库前的有效上下文 Item 数量）；供后续跨 Activation 恢复与上下文压缩（`compaction`）精确锚定真实上下文长度。
@@ -119,3 +119,18 @@ pub struct PromptParts {
 - **`ManagedProcessPhase`**：`running` | `exited` | `killed` | `timed_out`。
 - **`ProcessActionRequest`**：`Start { command, wait, lifecycle, timeout_ms }` | `Status { process_id? }` | `Logs { process_id, stream, tail_lines?, offset? }` | `Stop { process_id }`。
 - **运维查询响应**：`ListSessionProcessesResponse` 与 `StopSessionProcessResponse`。
+
+---
+
+## 5. 声明式 WASM 扩展与 4 层静态仓库契约（`extension_registry.rs`）
+
+- **`CanonicalExtensionId`（Docker 风格命名）**：`<repo_name>:<ext_name>`（字符集 `[a-z0-9][a-z0-9_-]*`）；仅 `default:` 前缀可省略（`"shell"` $\equiv$ `"default:shell"`）；`local:<ext_name>` 保留用于 `Pinned` 会话/节点本地热调试（不可写入集群仓库或 `RepoCollectionSpec`）。
+- **`SemVer` 与 Go 风格兼容升级**：严格遵循 `x.y.z`（无前导零）；同主版本 `x` 内向后兼容自动选最高非 yanked 版本，跨主版本需显式 `--allow-major` 或 `--to-latest`。
+- **4 层静态仓库模式**：
+  - L1：裸 `wasm32-wasip2` `.wasm` 二进制与 `.sha256`；
+  - L2：`packages/<name>.json`（`RegistryPackageJson` / `RegistryPackageVersion`，含 `wit_version`、`wasm_url`（支持相对仓库根目录的 `blobs/...`）、`mirrors`、`sha256`、`defaults` 与纯建议性 `security.permissions_hint`）；
+  - L3：`index.json`（`RegistryIndexJson`，映射包名到 `latest` / `kind` / `package_path`）；
+  - L4：`collection.toml`（`RepoCollectionSpec`，支持重命名并聚合多个仓库 `ExtensionRepoEntry`）。
+- **三层合并与控制面隔离**：
+  - `ClusterExtensionSpec`（Tier 1，包含已锁定的 `version` / `wasm_url` / `sha256` / `allowed_dirs` / `filter_env`） $\rightarrow$ `NodeExtensionOverride` / `NodeSpec.extra_extensions`（Tier 2） $\rightarrow$ `SessionExtensionOverride { id, enabled?, config_patch? }`（Tier 3，仅通过 RFC 7396 `json_merge_patch` 合并配置与开关）。
+  - 在 `DispatchActivation` 时统一合并为 `Vec<EffectiveExtensionSpec>`（含 `ExtensionArtifactSource::Remote` 与 `LocalDev`），Node 与 Session 层物理无法篡改远程包 URL / SHA-256 / 拦截器链。

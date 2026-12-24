@@ -88,8 +88,6 @@ pub struct ParallelSecurityCeiling {
     #[serde(default = "default_true_flag")]
     pub require_taint: bool,
     #[serde(default = "default_true_flag")]
-    pub enforce_strict_extensions_dir: bool,
-    #[serde(default = "default_true_flag")]
     pub protect_main_config_dir: bool,
     #[serde(default)]
     pub max_concurrent_runners_limit: Option<u32>,
@@ -112,7 +110,6 @@ impl Default for ParallelSecurityCeiling {
         Self {
             require_distinct_node_id: true,
             require_taint: true,
-            enforce_strict_extensions_dir: true,
             protect_main_config_dir: true,
             max_concurrent_runners_limit: None,
             allowed_workspace_roots: Vec::new(),
@@ -231,14 +228,14 @@ pub struct DaemonConfig {
     pub default_model: Option<String>,
     #[serde(default = "default_temp_root")]
     pub temp_root_dir: PathBuf,
-    /// Directory containing node-installed WASM extensions (`ragent_<name>_extension.wasm` or `<name>.wasm`).
-    /// Used to resolve `ExtensionSpec` entries that specify only `name` or a relative filename.
+    /// Directory where daemon caches content-addressed extension blobs (`blobs/<sha256>.wasm`).
+    /// Defaults to relative `"extensions"`, resolved against the directory containing `daemon.toml`.
     #[serde(default = "default_extensions_dir")]
     pub extensions_dir: PathBuf,
-    /// When `true`, resolve extensions strictly from `extensions_dir` (and node-configured `extensions`),
-    /// disabling implicit fallbacks to `/etc/ragents/wasm` or `~/.config/ragents/wasm`.
-    #[serde(default)]
-    pub strict_extensions_dir: bool,
+    /// Maximum number of recent inactive cached versions retained per extension ID during GC (default: 3).
+    /// Active activations and currently desired cluster/node specs are never evicted.
+    #[serde(default = "default_max_cached_extension_versions")]
+    pub max_cached_extension_versions: usize,
     /// Allowed parent directories for Pinned session `workspace_path` (e.g. `["/a/b/c", "/a/b/d"]`).
     /// `/tmp` (and system temp dir) is always included by default.
     #[serde(default = "default_allowed_workspace_dirs")]
@@ -257,10 +254,6 @@ pub struct DaemonConfig {
     pub use_cluster_models: bool,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, LocalModelConfig>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub extensions: Vec<ExtensionSpec>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub interceptors: Vec<DaemonInterceptorSpec>,
     #[serde(default)]
     pub default_permissions: PermissionPolicyLayer,
     /// Supervisor configuration for managing isolated `process`-mode parallel daemon profiles.
@@ -370,15 +363,11 @@ pub fn default_extensions_dir() -> PathBuf {
             return expand_tilde(Path::new(trimmed));
         }
     }
-    let etc_dir = PathBuf::from("/etc/ragents/wasm");
-    if etc_dir.exists() {
-        return etc_dir;
-    }
-    let user_dir = default_config_dir().join("wasm");
-    if user_dir.exists() {
-        return user_dir;
-    }
-    etc_dir
+    PathBuf::from("extensions")
+}
+
+pub fn default_max_cached_extension_versions() -> usize {
+    3
 }
 
 pub fn default_allowed_workspace_dirs() -> Vec<PathBuf> {
@@ -589,16 +578,14 @@ impl DaemonConfig {
             default_system_prompt: default_system_prompt(),
             default_model: None,
             temp_root_dir: default_temp_root(),
-            extensions_dir: default_extensions_dir(),
-            strict_extensions_dir: false,
+            extensions_dir: default_config_dir().join("extensions"),
+            max_cached_extension_versions: default_max_cached_extension_versions(),
             allowed_workspace_dirs,
             labels: BTreeMap::new(),
             taints: Vec::new(),
             auto_discover_models: default_auto_discover_models(),
             use_cluster_models: true,
             models: BTreeMap::new(),
-            extensions: Vec::new(),
-            interceptors: Vec::new(),
             default_permissions: PermissionPolicyLayer::default(),
             parallel: ParallelDaemonConfig::default(),
         }
@@ -641,16 +628,14 @@ impl DaemonConfig {
             default_system_prompt: default_system_prompt(),
             default_model: Some(model_name),
             temp_root_dir: default_temp_root(),
-            extensions_dir: default_extensions_dir(),
-            strict_extensions_dir: false,
+            extensions_dir: default_config_dir().join("extensions"),
+            max_cached_extension_versions: default_max_cached_extension_versions(),
             allowed_workspace_dirs,
             labels: BTreeMap::new(),
             taints: Vec::new(),
             auto_discover_models: default_auto_discover_models(),
             use_cluster_models: true,
             models,
-            extensions: Vec::new(),
-            interceptors: Vec::new(),
             default_permissions: PermissionPolicyLayer::default(),
             parallel: ParallelDaemonConfig::default(),
         }
@@ -808,100 +793,6 @@ impl DaemonConfig {
         discovered
     }
 
-    pub fn installed_extension_names(&self) -> Vec<String> {
-        self.extensions
-            .iter()
-            .filter(|e| e.enabled)
-            .map(|e| e.name.clone())
-            .collect()
-    }
-
-    pub fn resolve_extension_wasm_path(&self, name_or_path: &str) -> PathBuf {
-        let mut local_wasm_dirs: Vec<PathBuf> = vec![self.extensions_dir.clone()];
-        if !self.strict_extensions_dir {
-            for ext in &self.extensions {
-                if !ext.path.trim().is_empty() {
-                    if let Some(parent) = Path::new(&ext.path).parent() {
-                        if !parent.as_os_str().is_empty()
-                            && !local_wasm_dirs.contains(&parent.to_path_buf())
-                        {
-                            local_wasm_dirs.push(parent.to_path_buf());
-                        }
-                    }
-                }
-            }
-            let etc_dir = PathBuf::from("/etc/ragents/wasm");
-            if !local_wasm_dirs.contains(&etc_dir) {
-                local_wasm_dirs.push(etc_dir);
-            }
-            if let Some(home) = host_home_dir() {
-                let user_dir = home.join(".config/ragents/wasm");
-                if !local_wasm_dirs.contains(&user_dir) {
-                    local_wasm_dirs.push(user_dir);
-                }
-            }
-        }
-
-        let trimmed = name_or_path.trim();
-        if !self.strict_extensions_dir
-            && !trimmed.is_empty()
-            && Path::new(trimmed).is_absolute()
-            && Path::new(trimmed).exists()
-        {
-            return PathBuf::from(trimmed);
-        }
-
-        if let Some(found) = self
-            .extensions
-            .iter()
-            .find(|e| e.name == trimmed && !e.path.trim().is_empty() && Path::new(&e.path).exists())
-        {
-            return PathBuf::from(&found.path);
-        }
-
-        let clean_name = trimmed
-            .trim_end_matches(".wasm")
-            .trim_start_matches("ragent_")
-            .trim_end_matches("_extension");
-
-        let mut candidate_names: Vec<String> = Vec::new();
-        if !trimmed.is_empty() {
-            if let Some(fname) = Path::new(trimmed).file_name() {
-                candidate_names.push(fname.to_string_lossy().to_string());
-            }
-        }
-        let std_name = format!("ragent_{clean_name}_extension.wasm");
-        if !candidate_names.contains(&std_name) {
-            candidate_names.push(std_name.clone());
-        }
-        let short_name = format!("{clean_name}.wasm");
-        if !candidate_names.contains(&short_name) {
-            candidate_names.push(short_name);
-        }
-
-        for dir in &local_wasm_dirs {
-            for fname in &candidate_names {
-                let direct = dir.join(fname);
-                if direct.exists() {
-                    return direct;
-                }
-                let nested = dir
-                    .join(clean_name)
-                    .join("target/wasm32-wasip2/release")
-                    .join(fname);
-                if nested.exists() {
-                    return nested;
-                }
-            }
-        }
-
-        if !trimmed.is_empty() && Path::new(trimmed).is_absolute() {
-            PathBuf::from(trimmed)
-        } else {
-            self.extensions_dir.join(std_name)
-        }
-    }
-
     /// Merges node-level defaults with `SessionSpec` and `ActivationSpec` to produce:
     /// 1. Content-addressed `ConfigRevision` (without secrets)
     /// 2. Content-addressed `PermissionSnapshot`
@@ -943,6 +834,7 @@ impl DaemonConfig {
             node_spec,
             None,
             None,
+            Vec::new(),
             session,
             activation,
         )
@@ -956,6 +848,7 @@ impl DaemonConfig {
         node_spec: &NodeSpec,
         cluster_default_model: Option<&str>,
         cluster_model_provider: Option<&ResolvedModelProvider>,
+        effective_extensions: Vec<ExtensionSpec>,
         session: &Session,
         activation: &Activation,
     ) -> Result<(ConfigRevision, PermissionSnapshot, ModelEndpointConfig), DaemonConfigError> {
@@ -1109,130 +1002,6 @@ impl DaemonConfig {
             extension_prompts: BTreeMap::new(),
         };
         let effective_system_prompt = prompt_parts.assemble();
-
-        // Merge daemon extensions with session extensions (session overrides by name,
-        // while resolving extension names or relative/non-existent paths against `self.extensions_dir`).
-        let mut local_wasm_dirs: Vec<PathBuf> = vec![self.extensions_dir.clone()];
-        if !self.strict_extensions_dir {
-            for ext in &self.extensions {
-                if !ext.path.trim().is_empty() {
-                    if let Some(parent) = Path::new(&ext.path).parent() {
-                        if !parent.as_os_str().is_empty()
-                            && !local_wasm_dirs.contains(&parent.to_path_buf())
-                        {
-                            local_wasm_dirs.push(parent.to_path_buf());
-                        }
-                    }
-                }
-            }
-            let etc_dir = PathBuf::from("/etc/ragents/wasm");
-            if !local_wasm_dirs.contains(&etc_dir) {
-                local_wasm_dirs.push(etc_dir);
-            }
-            if let Some(home) = host_home_dir() {
-                let user_dir = home.join(".config/ragents/wasm");
-                if !local_wasm_dirs.contains(&user_dir) {
-                    local_wasm_dirs.push(user_dir);
-                }
-            }
-        }
-
-        let resolve_wasm_path = |ext: &ExtensionSpec, allow_explicit_abs: bool| -> String {
-            let trimmed = ext.path.trim();
-            if allow_explicit_abs
-                && !trimmed.is_empty()
-                && Path::new(trimmed).is_absolute()
-                && Path::new(trimmed).exists()
-            {
-                return trimmed.to_string();
-            }
-            let mut candidate_names: Vec<String> = Vec::new();
-            if !trimmed.is_empty() {
-                if let Some(fname) = Path::new(trimmed).file_name() {
-                    candidate_names.push(fname.to_string_lossy().to_string());
-                }
-            }
-            let std_name = format!("ragent_{}_extension.wasm", ext.name);
-            if !candidate_names.contains(&std_name) {
-                candidate_names.push(std_name.clone());
-            }
-            let short_name = format!("{}.wasm", ext.name);
-            if !candidate_names.contains(&short_name) {
-                candidate_names.push(short_name);
-            }
-
-            for dir in &local_wasm_dirs {
-                for fname in &candidate_names {
-                    let direct = dir.join(fname);
-                    if direct.exists() {
-                        return direct.to_string_lossy().to_string();
-                    }
-                    let nested = dir
-                        .join(&ext.name)
-                        .join("target/wasm32-wasip2/release")
-                        .join(fname);
-                    if nested.exists() {
-                        return nested.to_string_lossy().to_string();
-                    }
-                }
-            }
-
-            if allow_explicit_abs && !trimmed.is_empty() {
-                trimmed.to_string()
-            } else {
-                self.extensions_dir
-                    .join(std_name)
-                    .to_string_lossy()
-                    .to_string()
-            }
-        };
-
-        let mut ext_map: BTreeMap<String, ExtensionSpec> = BTreeMap::new();
-        for ext in &self.extensions {
-            let mut resolved = ext.clone();
-            resolved.path = resolve_wasm_path(&resolved, true);
-            ext_map.insert(resolved.name.clone(), resolved);
-        }
-        for ext in &session.spec.extensions {
-            let mut merged = ext.clone();
-            let mut matched_daemon_ext = false;
-            if let Some(existing) = ext_map.get(&ext.name) {
-                matched_daemon_ext = true;
-                for dir in &existing.allowed_dirs {
-                    if !merged.allowed_dirs.contains(dir) {
-                        merged.allowed_dirs.push(dir.clone());
-                    }
-                }
-                for env_pat in &existing.filter_env {
-                    if !merged.filter_env.contains(env_pat) {
-                        merged.filter_env.push(env_pat.clone());
-                    }
-                }
-                let is_empty_cfg = merged.config.is_null()
-                    || merged
-                        .config
-                        .as_object()
-                        .map(|o| o.is_empty())
-                        .unwrap_or(false);
-                if is_empty_cfg && !existing.config.is_null() {
-                    merged.config = existing.config.clone();
-                }
-                if (merged.path.trim().is_empty() || !Path::new(&merged.path).exists())
-                    && !existing.path.trim().is_empty()
-                    && Path::new(&existing.path).exists()
-                {
-                    merged.path = existing.path.clone();
-                }
-            }
-            let had_explicit_path = !merged.path.trim().is_empty();
-            let allow_abs = !self.strict_extensions_dir || matched_daemon_ext;
-            merged.path = resolve_wasm_path(&merged, allow_abs);
-            if !had_explicit_path && !Path::new(&merged.path).exists() {
-                merged.enabled = false;
-            }
-            ext_map.insert(merged.name.clone(), merged);
-        }
-        let effective_extensions: Vec<ExtensionSpec> = ext_map.into_values().collect();
 
         let mut base_node_permissions = self.default_permissions.clone();
         base_node_permissions.merge_from(&node_spec.effective_permissions());

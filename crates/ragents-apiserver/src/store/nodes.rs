@@ -42,7 +42,7 @@ impl SqliteStore {
         labels: BTreeMap<String, String>,
         supported_models: Vec<String>,
         default_model: Option<String>,
-        installed_extensions: Vec<String>,
+        installed_extensions: Vec<NodeExtensionStatus>,
         max_concurrent_runners: u32,
         lease_ttl_ms: u64,
     ) -> Result<(Node, Vec<ScheduledDispatch>), StoreError> {
@@ -76,7 +76,7 @@ impl SqliteStore {
         labels: BTreeMap<String, String>,
         supported_models: Vec<String>,
         default_model: Option<String>,
-        installed_extensions: Vec<String>,
+        installed_extensions: Vec<NodeExtensionStatus>,
         allowed_workspace_dirs: Vec<String>,
         max_concurrent_runners: u32,
         lease_ttl_ms: u64,
@@ -110,7 +110,7 @@ impl SqliteStore {
         default_model: Option<String>,
         default_system_prompt: Option<String>,
         default_permissions: PermissionPolicyLayer,
-        installed_extensions: Vec<String>,
+        installed_extensions: Vec<NodeExtensionStatus>,
         allowed_workspace_dirs: Vec<String>,
         max_concurrent_runners: u32,
         lease_ttl_ms: u64,
@@ -145,7 +145,7 @@ impl SqliteStore {
         default_model: Option<String>,
         default_system_prompt: Option<String>,
         default_permissions: PermissionPolicyLayer,
-        installed_extensions: Vec<String>,
+        installed_extensions: Vec<NodeExtensionStatus>,
         allowed_workspace_dirs: Vec<String>,
         max_concurrent_runners: u32,
         lease_ttl_ms: u64,
@@ -183,7 +183,7 @@ impl SqliteStore {
         local_default_model: Option<String>,
         default_system_prompt: Option<String>,
         default_permissions: PermissionPolicyLayer,
-        installed_extensions: Vec<String>,
+        installed_extensions: Vec<NodeExtensionStatus>,
         allowed_workspace_dirs: Vec<String>,
         max_concurrent_runners: u32,
         lease_ttl_ms: u64,
@@ -223,7 +223,7 @@ impl SqliteStore {
         local_default_model: Option<String>,
         default_system_prompt: Option<String>,
         default_permissions: PermissionPolicyLayer,
-        installed_extensions: Vec<String>,
+        installed_extensions: Vec<NodeExtensionStatus>,
         allowed_workspace_dirs: Vec<String>,
         max_concurrent_runners: u32,
         lease_ttl_ms: u64,
@@ -306,6 +306,11 @@ impl SqliteStore {
                     workspace_permissions: BTreeMap::new(),
                     base_taints: taints,
                     taints: Vec::new(),
+                    extension_overrides: Vec::new(),
+                    extra_extensions: Vec::new(),
+                    interceptor_overrides: Vec::new(),
+                    extra_interceptors: Vec::new(),
+                    local_dev_extensions: Vec::new(),
                 },
             };
 
@@ -424,6 +429,15 @@ impl SqliteStore {
                 ) {
                     let lease_epoch = act.status.lease_epoch;
                     let cluster_system_prompt = Self::load_cluster_system_prompt_in_tx(&tx)?;
+                    let cluster_exts = Self::load_cluster_extensions_in_tx(&tx)?;
+                    let effective_extensions = merge_extensions_for_activation(
+                        &cluster_exts,
+                        &node.spec.extra_extensions,
+                        &node.spec.extension_overrides,
+                        &sess.spec.extensions,
+                        &node.spec.local_dev_extensions,
+                        &sess.spec.local_dev_extensions,
+                    );
                     dispatches.push(ScheduledDispatch {
                         node_id: node_id.clone(),
                         session: sess,
@@ -431,6 +445,7 @@ impl SqliteStore {
                         lease_epoch,
                         cluster_system_prompt,
                         node_spec: node.spec.clone(),
+                        effective_extensions,
                     });
                 }
             }
@@ -453,7 +468,7 @@ impl SqliteStore {
         active_runners: u32,
         lease_ttl_ms: u64,
     ) -> Result<(Node, Vec<ScheduledDispatch>), StoreError> {
-        self.heartbeat_node_with_activations(node_id, active_runners, None, lease_ttl_ms)
+        self.heartbeat_node_with_activations(node_id, active_runners, None, None, lease_ttl_ms)
     }
 
     pub fn heartbeat_node_with_activations(
@@ -461,6 +476,7 @@ impl SqliteStore {
         node_id: &NodeId,
         active_runners: u32,
         running_activation_ids: Option<Vec<ActivationId>>,
+        installed_extensions: Option<Vec<NodeExtensionStatus>>,
         lease_ttl_ms: u64,
     ) -> Result<(Node, Vec<ScheduledDispatch>), StoreError> {
         let mut events_to_publish = Vec::new();
@@ -499,6 +515,9 @@ impl SqliteStore {
             let mut status: NodeStatus = serde_json::from_str(&status_json)?;
             status.phase = NodePhase::Ready;
             status.active_runners = active_runners;
+            if let Some(ext_statuses) = installed_extensions {
+                status.installed_extensions = ext_statuses;
+            }
             status.last_heartbeat_at = now;
             status.lease_expires_at = expires_at;
 
@@ -803,6 +822,72 @@ impl SqliteStore {
             if let Some(ws_perms) = patch.workspace_permissions {
                 node.spec.workspace_permissions = ws_perms;
                 perms_modified = true;
+            }
+            let mut ext_modified = false;
+            if let Some(ext_ov) = patch.extension_overrides {
+                node.spec.extension_overrides = ext_ov;
+                ext_modified = true;
+            }
+            if let Some(extra_exts) = patch.extra_extensions {
+                for ext in &extra_exts {
+                    if ext.id.is_local_dev() {
+                        return Err(StoreError::Validation(
+                            ProtocolValidationError::InvalidExtensionId(
+                                "extra_extensions cannot use 'local:' repo".to_string(),
+                            ),
+                        ));
+                    }
+                    crate::extension_catalog::validate_sha256_hex(&ext.sha256).map_err(|e| {
+                        StoreError::Validation(ProtocolValidationError::InvalidExtensionId(
+                            e.to_string(),
+                        ))
+                    })?;
+                }
+                node.spec.extra_extensions = extra_exts;
+                ext_modified = true;
+            }
+            if let Some(ic_ov) = patch.interceptor_overrides {
+                for ov in &ic_ov {
+                    if ov.id.trim().is_empty() {
+                        return Err(StoreError::Validation(
+                            ProtocolValidationError::InvalidExtensionId(
+                                "interceptor_overrides id cannot be empty".to_string(),
+                            ),
+                        ));
+                    }
+                }
+                node.spec.interceptor_overrides = ic_ov;
+                ext_modified = true;
+            }
+            if let Some(extra_ics) = patch.extra_interceptors {
+                for ic in &extra_ics {
+                    if ic.id.trim().is_empty() {
+                        return Err(StoreError::Validation(
+                            ProtocolValidationError::InvalidExtensionId(
+                                "extra_interceptors id cannot be empty".to_string(),
+                            ),
+                        ));
+                    }
+                    if let ClusterInterceptorDriver::Wasm { sha256, .. } = &ic.driver {
+                        crate::extension_catalog::validate_sha256_hex(sha256).map_err(|e| {
+                            StoreError::Validation(ProtocolValidationError::InvalidExtensionId(
+                                e.to_string(),
+                            ))
+                        })?;
+                    }
+                }
+                node.spec.extra_interceptors = extra_ics;
+                ext_modified = true;
+            }
+            if let Some(local_devs) = patch.local_dev_extensions {
+                for dev in &local_devs {
+                    dev.validate()?;
+                }
+                node.spec.local_dev_extensions = local_devs;
+                ext_modified = true;
+            }
+            if ext_modified {
+                let _ = Self::bump_extension_revision_in_tx(&tx)?;
             }
             if perms_modified {
                 Self::prune_node_and_pinned_sessions_in_tx(&tx, &mut node, None, true)?;

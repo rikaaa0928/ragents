@@ -1,0 +1,11 @@
+[package]
+name = "agents_md"
+version = "0.1.0"
+kind = "session_wasm"
+wit_version = "^1.0.0"
+description = "Discovers workspace AGENTS.md / CLAUDE.md instructions and injects them into extension prompts"
+wasm_file = "target/wasm32-wasip2/release/ragent_agents_md_extension.wasm"
+
+[defaults]
+enabled = true
+config = { filenames = ["AGENTS.md", "CLAUDE.md"] }

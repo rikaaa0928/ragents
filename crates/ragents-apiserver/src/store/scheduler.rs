@@ -314,6 +314,16 @@ impl SqliteStore {
         Self::save_activation_in_tx(tx, activation)?;
         Self::save_session_in_tx(tx, session)?;
 
+        let cluster_exts = Self::load_cluster_extensions_in_tx(tx)?;
+        let effective_extensions = merge_extensions_for_activation(
+            &cluster_exts,
+            &target_node_spec.extra_extensions,
+            &target_node_spec.extension_overrides,
+            &session.spec.extensions,
+            &target_node_spec.local_dev_extensions,
+            &session.spec.local_dev_extensions,
+        );
+
         dispatches.push(ScheduledDispatch {
             node_id: target_node_id,
             session: session.clone(),
@@ -321,6 +331,7 @@ impl SqliteStore {
             lease_epoch: next_epoch,
             cluster_system_prompt,
             node_spec: target_node_spec,
+            effective_extensions,
         });
 
         Ok(())

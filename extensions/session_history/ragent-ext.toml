@@ -1,0 +1,11 @@
+[package]
+name = "session_history"
+version = "0.1.0"
+kind = "session_wasm"
+wit_version = "^1.0.0"
+description = "Lists, searches, and reads sibling/ancestor sessions sharing the workspace"
+wasm_file = "target/wasm32-wasip2/release/ragent_session_history_extension.wasm"
+
+[defaults]
+enabled = true
+config = {}

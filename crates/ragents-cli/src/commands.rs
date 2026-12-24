@@ -1,15 +1,21 @@
 use crate::args::{
-    Cli, Commands, ModelSubcommand, NodeSubcommand, ParallelSubcommand, SessionSubcommand,
+    Cli, Commands, ExtRepoSubcommand, ExtSubcommand, ModelSubcommand, NodeSubcommand,
+    ParallelSubcommand, SessionSubcommand,
+};
+use crate::ext_scaffold::{
+    build_and_publish_registry, init_extension_repo, parse_extension_kind, scaffold_new_extension,
+    BuildRegistryOptions,
 };
 use crate::helpers::{
-    build_scheduling_mode, parse_extension_specs, parse_kv_pairs, parse_session_sources,
-    parse_taints, parse_tolerations, watch_activation_to_completion,
+    build_scheduling_mode, parse_kv_pairs, parse_local_dev_extensions,
+    parse_session_extension_overrides, parse_session_sources, parse_taints, parse_tolerations,
+    watch_activation_to_completion,
 };
-use anyhow::{anyhow, bail, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use futures::StreamExt;
 use ragents_apiserver::{
-    serve_tcp, ApiServerExtensions, ApiServerState, ApiserverConfig, ClusterModelCatalog,
-    SqliteStore, StaticTokenAuthnPlugin, DEFAULT_LEASE_TTL_MS,
+    serve_tcp, ApiServerExtensions, ApiServerState, ApiserverConfig, ClusterExtensionCatalog,
+    ClusterModelCatalog, SqliteStore, StaticTokenAuthnPlugin, DEFAULT_LEASE_TTL_MS,
 };
 use ragents_client::RagentsClient;
 use ragents_core::run_subprocess_worker;
@@ -101,6 +107,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             bind,
             db,
             node_id,
+            apiserver_config,
             daemon_config,
             workdir,
             prompt,
@@ -110,12 +117,19 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         } => {
             let store = SqliteStore::open(&db)?;
             let exts = build_apiserver_extensions(&auth_token);
-            let catalog = Arc::new(ClusterModelCatalog::from_env());
+            let apiserver_cfg = match apiserver_config {
+                Some(path) => ApiserverConfig::load_from_file(path)?,
+                None => ApiserverConfig::load_from_env(),
+            };
+            let catalog = Arc::new(ClusterModelCatalog::from_config(apiserver_cfg));
             if let Err(err) = catalog.refresh(Some(&store)).await {
                 eprintln!("[ragents up] initial cluster model discovery warning: {err}");
             }
             let state = ApiServerState::new_with_catalog(store, DEFAULT_LEASE_TTL_MS, catalog)
                 .with_extensions(exts);
+            if let Err(err) = state.seed_extensions_from_config().await {
+                eprintln!("[ragents up] initial extension seeding warning: {err}");
+            }
             let cancel = CancellationToken::new();
             let listener = TcpListener::bind(&bind).await?;
             let addr = serve_tcp(listener, state, cancel.clone()).await?;
@@ -198,6 +212,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                             permissions: PermissionPolicyLayer::default(),
                             extra_tmp_dirs: vec![],
                             tolerations: vec![],
+                            local_dev_extensions: vec![],
                         },
                         initial_message: Some(EnqueueSessionMessageRequest {
                             content: vec![openresponses_rust::MessageContent::InputText {
@@ -244,6 +259,9 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             }
             let state = ApiServerState::new_with_catalog(store, lease_ttl_ms, catalog)
                 .with_extensions(exts);
+            if let Err(err) = state.seed_extensions_from_config().await {
+                eprintln!("[ragents apiserver] initial extension seeding warning: {err}");
+            }
             let cancel = CancellationToken::new();
             let listener = TcpListener::bind(&bind).await?;
             let addr = serve_tcp(listener, state, cancel.clone()).await?;
@@ -379,7 +397,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
 
                 std::fs::create_dir_all(profile_dir.join("home"))?;
                 std::fs::create_dir_all(profile_dir.join("tmp"))?;
-                std::fs::create_dir_all(profile_dir.join("wasm"))?;
+                std::fs::create_dir_all(profile_dir.join("extensions"))?;
                 let default_ws = profile_dir.join("workspaces");
                 std::fs::create_dir_all(&default_ws)?;
 
@@ -431,16 +449,14 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                     ),
                     default_model: model,
                     temp_root_dir: profile_dir.join("tmp"),
-                    extensions_dir: profile_dir.join("wasm"),
-                    strict_extensions_dir: true,
+                    extensions_dir: profile_dir.join("extensions"),
+                    max_cached_extension_versions: 3,
                     allowed_workspace_dirs: allowed_ws,
                     labels: parsed_labels,
                     taints: parsed_taints,
                     auto_discover_models: true,
                     use_cluster_models: true,
                     models: BTreeMap::new(),
-                    extensions: Vec::new(),
-                    interceptors: Vec::new(),
                     default_permissions: default_perms,
                     parallel: Default::default(),
                 };
@@ -451,7 +467,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 println!("  config : {}", config_path.display());
                 println!("  node_id: {}", profile_cfg.node_id);
                 println!("  taints : {:?}", profile_cfg.taints);
-                println!("  wasm   : {}", profile_dir.join("wasm").display());
+                println!("  extdir : {}", profile_dir.join("extensions").display());
                 if let Some((ref main_path, ref main_cfg)) = main_cfg_opt {
                     if !main_cfg.parallel.enabled {
                         println!(
@@ -690,6 +706,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 Ok(())
             }
         },
+        Commands::Ext { cmd } => run_ext_command(&client, cmd).await,
         Commands::Session { cmd } => match cmd {
             SessionSubcommand::Create {
                 id,
@@ -703,12 +720,14 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 model,
                 system_prompt,
                 extensions,
+                dev_extensions,
                 sources,
                 prompt,
                 wait,
             } => {
                 let scheduling = build_scheduling_mode(node, workdir, floating, &node_selectors)?;
-                let parsed_exts = parse_extension_specs(&extensions)?;
+                let parsed_exts = parse_session_extension_overrides(&extensions)?;
+                let parsed_devs = parse_local_dev_extensions(&dev_extensions)?;
                 let parsed_sources = parse_session_sources(&sources)?;
                 let parsed_tols = parse_tolerations(&tolerations)?;
                 let parsed_labels = parse_kv_pairs(&labels, "--label")?;
@@ -732,6 +751,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                             permissions: perms,
                             extra_tmp_dirs: vec![],
                             tolerations: parsed_tols,
+                            local_dev_extensions: parsed_devs,
                         },
                         initial_message: prompt.map(|p| EnqueueSessionMessageRequest {
                             content: vec![openresponses_rust::MessageContent::InputText {
@@ -855,6 +875,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             model,
             system_prompt,
             extensions,
+            dev_extensions,
             wait,
             prompt,
         } => {
@@ -881,7 +902,8 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                 )
             } else {
                 let scheduling = build_scheduling_mode(node, workdir, floating, &node_selectors)?;
-                let parsed_exts = parse_extension_specs(&extensions)?;
+                let parsed_exts = parse_session_extension_overrides(&extensions)?;
+                let parsed_devs = parse_local_dev_extensions(&dev_extensions)?;
                 let parsed_tols = parse_tolerations(&tolerations)?;
                 let parsed_labels = parse_kv_pairs(&labels, "--label")?;
                 let mut perms = PermissionPolicyLayer::default();
@@ -903,6 +925,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
                             permissions: perms,
                             extra_tmp_dirs: vec![],
                             tolerations: parsed_tols,
+                            local_dev_extensions: parsed_devs,
                         },
                         initial_message: Some(EnqueueSessionMessageRequest {
                             content: vec![openresponses_rust::MessageContent::InputText {
@@ -1020,6 +1043,358 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
         } => {
             run_subprocess_worker(&ipc_addr, &ipc_token).await?;
             Ok(())
+        }
+    }
+}
+
+async fn run_ext_command(client: &RagentsClient, cmd: ExtSubcommand) -> Result<()> {
+    match cmd {
+        ExtSubcommand::Repo { cmd } => match cmd {
+            ExtRepoSubcommand::Init {
+                dir,
+                name,
+                description,
+                homepage,
+                force,
+            } => {
+                let path = init_extension_repo(&dir, &name, &description, homepage, force)?;
+                println!("Initialized extension repository at {}", path.display());
+                Ok(())
+            }
+            ExtRepoSubcommand::Add {
+                name,
+                index_url,
+                disabled,
+            } => {
+                let repos = client
+                    .upsert_extension_repo(&UpsertExtensionRepoRequest {
+                        name,
+                        index_url,
+                        enabled: !disabled,
+                    })
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&repos)?);
+                Ok(())
+            }
+            ExtRepoSubcommand::List => {
+                let repos = client.list_extension_repos().await?;
+                println!("{}", serde_json::to_string_pretty(&repos)?);
+                Ok(())
+            }
+            ExtRepoSubcommand::Rename { old_name, new_name } => {
+                let repos = client.rename_extension_repo(&old_name, &new_name).await?;
+                println!("{}", serde_json::to_string_pretty(&repos)?);
+                Ok(())
+            }
+            ExtRepoSubcommand::Remove { name } => {
+                let resp = client.delete_extension_repo(&name).await?;
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+                Ok(())
+            }
+            ExtRepoSubcommand::ImportCollection { source, replace } => {
+                let cat = ClusterExtensionCatalog::new();
+                let coll = cat
+                    .fetch_collection(&source)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                let repos = client
+                    .import_repo_collection(&ImportRepoCollectionRequest {
+                        collection_url: None,
+                        collection: Some(coll),
+                        replace,
+                    })
+                    .await?;
+                println!("{}", serde_json::to_string_pretty(&repos)?);
+                Ok(())
+            }
+        },
+        ExtSubcommand::Search { query, repo } => {
+            let repos = client.list_extension_repos().await?;
+            let cat = ClusterExtensionCatalog::new();
+            let q = query.trim().to_ascii_lowercase();
+            let mut results = Vec::new();
+            for r in repos {
+                if !r.enabled {
+                    continue;
+                }
+                if let Some(ref target_repo) = repo {
+                    if &r.name != target_repo {
+                        continue;
+                    }
+                }
+                let index = cat
+                    .fetch_index(&r.index_url)
+                    .await
+                    .map_err(|e| anyhow!(e))?;
+                for (name, summary) in index.extensions {
+                    if !q.is_empty()
+                        && !name.to_ascii_lowercase().contains(&q)
+                        && !summary.description.to_ascii_lowercase().contains(&q)
+                    {
+                        continue;
+                    }
+                    let id = CanonicalExtensionId {
+                        repo: r.name.clone(),
+                        name: name.clone(),
+                    };
+                    results.push(serde_json::json!({
+                        "id": id.display_name(),
+                        "canonical_id": id.canonical_full(),
+                        "kind": summary.kind,
+                        "latest": summary.latest,
+                        "description": summary.description,
+                    }));
+                }
+            }
+            println!("{}", serde_json::to_string_pretty(&results)?);
+            Ok(())
+        }
+        ExtSubcommand::Info { id } => {
+            let parsed_id = CanonicalExtensionId::parse(&id).map_err(|e| anyhow!(e))?;
+            let repos = client.list_extension_repos().await?;
+            let repo_entry = repos
+                .into_iter()
+                .find(|r| r.name == parsed_id.repo)
+                .ok_or_else(|| anyhow!("repository '{}' is not configured", parsed_id.repo))?;
+            let cat = ClusterExtensionCatalog::new();
+            let idx = cat
+                .fetch_index(&repo_entry.index_url)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            let summary = idx.extensions.get(&parsed_id.name).ok_or_else(|| {
+                anyhow!(
+                    "extension '{}' not found in repo '{}'",
+                    parsed_id.name,
+                    repo_entry.name
+                )
+            })?;
+            let pkg = cat
+                .fetch_package(&repo_entry.index_url, &summary.package_path)
+                .await
+                .map_err(|e| anyhow!(e))?;
+            println!("{}", serde_json::to_string_pretty(&pkg)?);
+            Ok(())
+        }
+        ExtSubcommand::New {
+            name,
+            dir,
+            kind,
+            version,
+            description,
+        } => {
+            let parsed_kind = parse_extension_kind(&kind)?;
+            let ext_dir = scaffold_new_extension(&dir, &name, parsed_kind, &version, &description)?;
+            println!(
+                "Scaffolded {:?} extension '{}' at {}",
+                parsed_kind,
+                name,
+                ext_dir.display()
+            );
+            Ok(())
+        }
+        ExtSubcommand::Build {
+            extensions_root,
+            out_dir,
+            base_url,
+            absolute_urls,
+            only,
+            version_override,
+            skip_cargo,
+        } => {
+            let idx = build_and_publish_registry(&BuildRegistryOptions {
+                extensions_root,
+                out_dir: out_dir.clone(),
+                base_url,
+                relative_urls: !absolute_urls,
+                only,
+                version_override,
+                skip_cargo,
+            })?;
+            println!(
+                "Built static extension registry '{}' at {} ({} extension(s))",
+                idx.repo.name,
+                out_dir.display(),
+                idx.extensions.len()
+            );
+            Ok(())
+        }
+        ExtSubcommand::Install {
+            id,
+            version,
+            wasm_url,
+            sha256,
+            config,
+            allowed_dirs,
+            filter_env,
+            disabled,
+        } => {
+            let parsed_id = CanonicalExtensionId::parse(&id).map_err(|e| anyhow!(e))?;
+            let parsed_cfg = match config {
+                Some(ref raw) => Some(
+                    serde_json::from_str::<serde_json::Value>(raw)
+                        .with_context(|| "invalid JSON passed to --config")?,
+                ),
+                None => None,
+            };
+            let exact_ver = version.as_deref().and_then(|s| SemVer::parse(s).ok());
+            let resp = client
+                .install_cluster_extension(&InstallClusterExtensionRequest {
+                    id: parsed_id,
+                    version_req: version,
+                    wasm_url,
+                    mirrors: vec![],
+                    sha256,
+                    version: exact_ver,
+                    wit_version: None,
+                    enabled: Some(!disabled),
+                    config: parsed_cfg,
+                    allowed_dirs: if allowed_dirs.is_empty() {
+                        None
+                    } else {
+                        Some(allowed_dirs)
+                    },
+                    filter_env: if filter_env.is_empty() {
+                        None
+                    } else {
+                        Some(filter_env)
+                    },
+                })
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            Ok(())
+        }
+        ExtSubcommand::Upgrade {
+            id,
+            allow_major,
+            to_latest,
+        } => {
+            let parsed_id = id
+                .as_deref()
+                .map(CanonicalExtensionId::parse)
+                .transpose()
+                .map_err(|e| anyhow!(e))?;
+            let resp = client
+                .upgrade_cluster_extensions(&UpgradeClusterExtensionRequest {
+                    id: parsed_id,
+                    allow_major,
+                    to_latest,
+                })
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            Ok(())
+        }
+        ExtSubcommand::List => {
+            let snap = client.get_cluster_extensions().await?;
+            let nodes = client.list_nodes().await?;
+            let node_statuses: Vec<serde_json::Value> = nodes
+                .into_iter()
+                .map(|n| {
+                    serde_json::json!({
+                        "node_id": n.metadata.id,
+                        "phase": n.status.phase,
+                        "installed_extensions": n.status.installed_extensions,
+                    })
+                })
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "cluster": snap,
+                    "nodes": node_statuses,
+                }))?
+            );
+            Ok(())
+        }
+        ExtSubcommand::Remove { id } => {
+            let parsed_id = CanonicalExtensionId::parse(&id).map_err(|e| anyhow!(e))?;
+            let resp = client.delete_cluster_extension(&parsed_id).await?;
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+            Ok(())
+        }
+        ExtSubcommand::Enable { id } => {
+            let parsed_id = CanonicalExtensionId::parse(&id).map_err(|e| anyhow!(e))?;
+            let updated = client
+                .patch_cluster_extension(
+                    &parsed_id,
+                    &PatchClusterExtensionRequest {
+                        enabled: Some(true),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&updated)?);
+            Ok(())
+        }
+        ExtSubcommand::Disable { id } => {
+            let parsed_id = CanonicalExtensionId::parse(&id).map_err(|e| anyhow!(e))?;
+            let updated = client
+                .patch_cluster_extension(
+                    &parsed_id,
+                    &PatchClusterExtensionRequest {
+                        enabled: Some(false),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&updated)?);
+            Ok(())
+        }
+        ExtSubcommand::Config { id, json_patch } => {
+            let parsed_id = CanonicalExtensionId::parse(&id).map_err(|e| anyhow!(e))?;
+            let patch_val = serde_json::from_str::<serde_json::Value>(&json_patch)
+                .with_context(|| "invalid JSON patch")?;
+            let updated = client
+                .patch_cluster_extension(
+                    &parsed_id,
+                    &PatchClusterExtensionRequest {
+                        config_patch: Some(patch_val),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&updated)?);
+            Ok(())
+        }
+        ExtSubcommand::Dev {
+            node,
+            session,
+            specs,
+            clear,
+        } => {
+            let parsed = if clear {
+                Vec::new()
+            } else {
+                parse_local_dev_extensions(&specs)?
+            };
+            match (node, session) {
+                (Some(node_id), None) => {
+                    let updated = client
+                        .patch_node(
+                            &NodeId::new(&node_id),
+                            PatchNodeSpecRequest {
+                                local_dev_extensions: Some(parsed),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&updated)?);
+                    Ok(())
+                }
+                (None, Some(sess_id)) => {
+                    let updated = client
+                        .patch_session(
+                            &SessionId::new(&sess_id),
+                            PatchSessionSpecRequest {
+                                local_dev_extensions: Some(parsed),
+                                ..Default::default()
+                            },
+                        )
+                        .await?;
+                    println!("{}", serde_json::to_string_pretty(&updated)?);
+                    Ok(())
+                }
+                _ => bail!("specify exactly one of --node <node_id> or --session <session_id>"),
+            }
         }
     }
 }

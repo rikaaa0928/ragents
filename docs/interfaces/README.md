@@ -45,13 +45,13 @@
 ### 第一部分：共享数据契约
 | 文件 | 覆盖范围 | 核心内容 |
 | :--- | :--- | :--- |
-| [01-protocol-data-contracts.md](./01-protocol-data-contracts.md) | `ragents-protocol` | 核心资源原语（`Node` / `Session` / `SessionQueue` / `Activation` / `ItemBatch` / `SessionEvent`）、5 层权限模型 `PermissionPolicyLayer`、`PromptParts` / `ConfigRevision`、`ManagedProcessInfo` |
+| [01-protocol-data-contracts.md](./01-protocol-data-contracts.md) | `ragents-protocol` | 核心资源原语（`Node` / `Session` / `SessionQueue` / `Activation` / `ItemBatch` / `SessionEvent`）、5 层权限模型 `PermissionPolicyLayer`、4 层静态扩展仓库与三层合并配置（`CanonicalExtensionId` / `EffectiveExtensionSpec`）、`PromptParts` / `ConfigRevision`、`ManagedProcessInfo` |
 
 ### 第二部分：各模块扩展接口
 | 文件 | 所属模块 | 扩展机制与接口 |
 | :--- | :--- | :--- |
 | [02-apiserver-extension-interfaces.md](./02-apiserver-extension-interfaces.md) | `ragents-apiserver` | `AuthnPlugin` Trait（内置 `StaticTokenAuthnPlugin`）、`ControlHookInvocation` / `ControlHookResult` 驱动信封，以及 `Authz` / `Admission` / `ScheduleExtender` 协议契约 |
-| [03-daemon-extension-interfaces.md](./03-daemon-extension-interfaces.md) | `ragents-daemon` | `DaemonInterceptor`（`before_model_request` / `after_model_response` / `evaluate_permission`）、`ConfiguredDaemonInterceptor`（WASM / HTTP / UDS Webhook）、`ExtensionSpec` 与无状态节点按需调用 `node.call` |
+| [03-daemon-extension-interfaces.md](./03-daemon-extension-interfaces.md) | `ragents-daemon` | `DaemonInterceptor`（`before_model_request` / `after_model_response` / `evaluate_permission`）、`ConfiguredDaemonInterceptor`（WASM / HTTP / UDS Webhook）、`EffectiveExtensionSpec` / `ExtensionCacheManager` 与无状态节点按需调用 `node.call` |
 | [04-core-wasm-extension-interface.md](./04-core-wasm-extension-interface.md) | `ragents-core` | `wit/ragent-extension.wit`（`ragent:extension@1.0.0`：`lifecycle` 导出、`host` 导入 `manage-process` / `query-session-history` / `request-permission` / `query-permission-policy`）、10 类 Hook 调度模型与 WASI 0.2 沙箱拦截 |
 
 ### 第三部分：模块间交互接口

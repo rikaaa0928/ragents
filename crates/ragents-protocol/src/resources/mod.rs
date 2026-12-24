@@ -1,4 +1,5 @@
 pub mod activation;
+pub mod extension_registry;
 pub mod node;
 pub mod policy;
 pub mod process;
@@ -6,6 +7,7 @@ pub mod queue;
 pub mod session;
 
 pub use activation::*;
+pub use extension_registry::*;
 pub use node::*;
 pub use policy::*;
 pub use process::*;
@@ -46,6 +48,14 @@ pub enum ProtocolValidationError {
     InvalidTaint(String),
     #[error("invalid toleration: {0}")]
     InvalidToleration(String),
+    #[error("invalid extension id: {0}")]
+    InvalidExtensionId(String),
+    #[error("invalid extension version: {0}")]
+    InvalidExtensionVersion(String),
+    #[error("unknown extension: {0}")]
+    UnknownExtension(String),
+    #[error("local dev extensions require Pinned scheduling bound to a node: {0}")]
+    LocalDevRequiresPinnedNode(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

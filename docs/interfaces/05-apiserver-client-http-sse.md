@@ -48,6 +48,25 @@
 | `GET /api/v1/sessions/{session_id}/processes` | `list_session_processes(id)` | 无 | `ListSessionProcessesResponse` | 实时经隧道查询目标节点 `ProcessManager` 中的活跃/已退出会话级进程列表 |
 | `POST /api/v1/sessions/{session_id}/processes/{process_id}/stop` | `stop_session_process(id, pid)` | 无 | `StopSessionProcessResponse` | 手动向节点发送信号终止指定后台进程并同步状态 |
 
+### 1.5 集群扩展目录、仓库与拦截器管理（声明式 SSOT）
+| HTTP 方法与路径 | `RagentsHttpClient` 方法 | 请求体 / 查询参数 | 响应体 | 说明 |
+| :--- | :--- | :--- | :--- | :--- |
+| `GET /api/v1/extensions` | `list_public_extensions()` | 无 | `Vec<ClusterExtensionPublicInfo>` | 公开只读扩展目录（不含节点敏感路径、凭据或拦截器配置） |
+| `GET /api/v1/cluster/extensions` | `get_cluster_extensions()` | 无 | `ClusterExtensionsSnapshot` | 读取集群完整扩展、仓库与拦截器快照（禁止 `"agent"` 角色调用） |
+| `POST /api/v1/cluster/extensions/install` | `install_cluster_extension(&InstallClusterExtensionRequest)` | `{ id, version_req?, wasm_url?, sha256?, enabled?, config?, allowed_dirs?, filter_env? }` | `InstallClusterExtensionResponse` | 从静态仓库解析并锁定 `version + wasm_url + sha256` 写入集群，并向在线节点广播同步 |
+| `POST /api/v1/cluster/extensions/upgrade` | `upgrade_cluster_extensions(&UpgradeClusterExtensionRequest)` | `{ id?, allow_major?, to_latest? }` | `UpgradeClusterExtensionResponse` | 按 Go 风格 SemVer 兼容性（或显式跨主版本）升级已安装扩展 |
+| `PATCH /api/v1/cluster/extensions/{ext_id}` | `patch_cluster_extension(id, &PatchClusterExtensionRequest)` | `enabled?`, `config?`, `config_patch?`, `allowed_dirs?`, `filter_env?` | `ClusterExtensionSpec` | 修改集群扩展开关、配置（支持 RFC 7396 `config_patch`）及目录/环境变量过滤 |
+| `DELETE /api/v1/cluster/extensions/{ext_id}` | `delete_cluster_extension(id)` | 无 | `{ ok, deleted, revision }` | 从集群目录卸载指定扩展并触发节点缓存同步 |
+| `GET /api/v1/cluster/extensions/repositories` | `list_extension_repos()` | 无 | `Vec<ExtensionRepoEntry>` | 列出已注册静态扩展仓库（禁止 `"agent"` 角色调用） |
+| `POST /api/v1/cluster/extensions/repositories` | `upsert_extension_repo(&UpsertExtensionRepoRequest)` | `{ name, index_url, enabled }` | `Vec<ExtensionRepoEntry>` | 新增或更新静态仓库 `index_url`（支持重命名避冲突） |
+| `POST /api/v1/cluster/extensions/repositories/import-collection` | `import_repo_collection(&ImportRepoCollectionRequest)` | `{ collection_url?, collection?, replace? }` | `Vec<ExtensionRepoEntry>` | 从 L4 `collection.toml` / JSON 批量导入仓库集合 |
+| `PATCH /api/v1/cluster/extensions/repositories/{name}` | `rename_extension_repo(old, new)` | `{ new_name }` | `Vec<ExtensionRepoEntry>` | 重命名集群仓库映射名称 |
+| `DELETE /api/v1/cluster/extensions/repositories/{name}` | `delete_extension_repo(name)` | 无 | `{ ok, deleted }` | 删除集群扩展仓库 |
+| `POST /api/v1/cluster/interceptors` | `upsert_cluster_interceptor(&UpsertClusterInterceptorRequest)` | `{ id, extension_id?, version_req?, wasm_url?, sha256?, webhook_endpoint?, hooks, priority?, ... }` | `ClusterInterceptorSpec` | 声明集群级 `DaemonInterceptor`（WASM / Webhook）并同步节点 |
+| `DELETE /api/v1/cluster/interceptors/{ic_id}` | `delete_cluster_interceptor(ic_id)` | 无 | `{ ok, deleted, revision }` | 删除集群级 `DaemonInterceptor` |
+
+> **鉴权角色隔离（`Agent` 只读约束）**：所有节点/集群/Session/Activation **写端点**（含 `POST /api/v1/models/refresh`、`PATCH`/`DELETE /api/v1/nodes/*`、`POST /api/v1/nodes/*/extensions/call`、`POST`/`PATCH`/`DELETE /api/v1/cluster/*`、`POST`/`PATCH /api/v1/sessions*`、队列入队/撤回、`resume`、`PATCH /api/v1/activations/*`、`stop_session_process` 等）以及敏感快照读取端点（`GET /api/v1/cluster/extensions`、`GET /api/v1/cluster/extensions/repositories`）在检测到调用方 `Principal.roles` 包含 `"agent"` 时一律直接返回 `403 Forbidden`。扩展调优统一由上层管理员/编排器通过 `CreateSession` / `PATCH /api/v1/sessions/{id}` 下发。
+
 ---
 
 ## 2. 事件拉取与 SSE 实时订阅协议

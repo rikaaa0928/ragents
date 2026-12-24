@@ -196,7 +196,18 @@ ragents --server http://127.0.0.1:8080 node list
 ragents --server http://127.0.0.1:8080 model list
 ragents --server http://127.0.0.1:8080 model refresh
 
-# Pinned 模式：固定节点与工作目录执行（扩展名自动从节点 extensions_dir 解析）
+# 管理声明式静态扩展仓库、集群扩展安装/升级与本地开发脚手架
+ragents --server http://127.0.0.1:8080 ext repo add default https://rikaaa0928.github.io/ragents/index.json
+ragents --server http://127.0.0.1:8080 ext install shell --version 0.1.0
+ragents --server http://127.0.0.1:8080 ext upgrade
+ragents --server http://127.0.0.1:8080 ext list
+
+# 初始化第三方扩展仓库、生成扩展脚手架并构建 4 层静态仓库产物
+ragents ext repo init ./my-ext-repo --name acme
+ragents ext new my_tool --dir ./my-ext-repo --kind session_wasm
+ragents ext build --extensions-root ./my-ext-repo --out-dir ./dist-registry
+
+# Pinned 模式：固定节点与工作目录执行（扩展由集群/节点目录自动解析缓存）
 ragents run \
   --node amd-fedora-01 \
   --workdir /path/to/project \

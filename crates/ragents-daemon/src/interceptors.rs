@@ -156,34 +156,73 @@ impl DaemonInterceptor for ConfiguredDaemonInterceptor {
 /// Ordered chain of `DaemonInterceptor` plugins on an `agent-daemon` node.
 #[derive(Clone, Default)]
 pub struct DaemonInterceptorChain {
-    interceptors: Vec<Arc<dyn DaemonInterceptor>>,
+    inner: Arc<std::sync::RwLock<ChainInner>>,
+}
+
+#[derive(Default)]
+struct ChainInner {
+    static_interceptors: Vec<Arc<dyn DaemonInterceptor>>,
+    configured_interceptors: Vec<Arc<dyn DaemonInterceptor>>,
+    combined: Vec<Arc<dyn DaemonInterceptor>>,
+}
+
+impl ChainInner {
+    fn rebuild(&mut self) {
+        let mut all =
+            Vec::with_capacity(self.static_interceptors.len() + self.configured_interceptors.len());
+        all.extend(self.static_interceptors.iter().cloned());
+        all.extend(self.configured_interceptors.iter().cloned());
+        all.sort_by_key(|i| i.priority());
+        self.combined = all;
+    }
 }
 
 impl DaemonInterceptorChain {
     pub fn from_specs(specs: &[DaemonInterceptorSpec]) -> Self {
-        let mut list: Vec<Arc<dyn DaemonInterceptor>> = specs
+        let chain = Self::default();
+        chain.replace_configured(specs);
+        chain
+    }
+
+    pub fn replace_configured(&self, specs: &[DaemonInterceptorSpec]) {
+        let list: Vec<Arc<dyn DaemonInterceptor>> = specs
             .iter()
             .cloned()
             .map(|s| Arc::new(ConfiguredDaemonInterceptor::new(s)) as Arc<dyn DaemonInterceptor>)
             .collect();
-        list.sort_by_key(|i| i.priority());
-        Self { interceptors: list }
+        let mut guard = self.inner.write().expect("interceptor chain poisoned");
+        guard.configured_interceptors = list;
+        guard.rebuild();
     }
 
     pub fn push(&mut self, interceptor: Arc<dyn DaemonInterceptor>) {
-        self.interceptors.push(interceptor);
-        self.interceptors.sort_by_key(|i| i.priority());
+        let mut guard = self.inner.write().expect("interceptor chain poisoned");
+        guard.static_interceptors.push(interceptor);
+        guard.rebuild();
     }
 
     pub fn is_empty(&self) -> bool {
-        self.interceptors.is_empty()
+        self.inner
+            .read()
+            .expect("interceptor chain poisoned")
+            .combined
+            .is_empty()
+    }
+
+    fn snapshot(&self) -> Vec<Arc<dyn DaemonInterceptor>> {
+        self.inner
+            .read()
+            .expect("interceptor chain poisoned")
+            .combined
+            .clone()
     }
 
     pub async fn evaluate_permission(
         &self,
         input: &PermissionInterceptInput,
     ) -> Result<PermissionInterceptOutcome, CoreError> {
-        for interceptor in &self.interceptors {
+        let interceptors = self.snapshot();
+        for interceptor in &interceptors {
             match interceptor.evaluate_permission(input).await {
                 Ok(PermissionInterceptOutcome::Abstain) => continue,
                 Ok(decision) => return Ok(decision),
@@ -274,8 +313,9 @@ impl ModelBackend for InterceptedModelBackend {
 
         // 1. Run `before_model_request` interceptors
         let mut short_circuit_response: Option<ResponseResource> = None;
+        let chain_snapshot = self.chain.snapshot();
 
-        for interceptor in &self.chain.interceptors {
+        for interceptor in &chain_snapshot {
             let input = ModelRequestInterceptInput {
                 node_id: self.node_id.clone(),
                 session_id: self.session_id.clone(),
@@ -359,7 +399,7 @@ impl ModelBackend for InterceptedModelBackend {
         let duration_ms = started_at.elapsed().as_millis() as u64;
 
         // 3. Run `after_model_response` interceptors
-        for interceptor in &self.chain.interceptors {
+        for interceptor in &chain_snapshot {
             let input = ModelResponseInterceptInput {
                 node_id: self.node_id.clone(),
                 session_id: self.session_id.clone(),

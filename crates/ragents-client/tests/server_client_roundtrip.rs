@@ -33,7 +33,7 @@ async fn test_http_sse_and_ws_daemon_tunnel_roundtrip() {
             BTreeMap::new(),
             vec!["gpt-4.1".to_string()],
             Some("gpt-4.1".to_string()),
-            vec!["shell".to_string()],
+            vec![],
             4,
         )
         .await
@@ -61,6 +61,7 @@ async fn test_http_sse_and_ws_daemon_tunnel_roundtrip() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("ping over cluster")),
         })
@@ -244,7 +245,7 @@ async fn test_tunnel_reconnect_preserves_inflight_rpc_and_deduplicates_request_i
             BTreeMap::new(),
             vec!["gpt-4.1".to_string()],
             Some("gpt-4.1".to_string()),
-            vec!["shell".to_string()],
+            vec![],
             4,
         )
         .await
@@ -267,6 +268,7 @@ async fn test_tunnel_reconnect_preserves_inflight_rpc_and_deduplicates_request_i
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello")),
         })
@@ -340,7 +342,7 @@ async fn test_tunnel_reconnect_preserves_inflight_rpc_and_deduplicates_request_i
             Some("gpt-4.1".to_string()),
             None,
             PermissionPolicyLayer::default(),
-            vec!["shell".to_string()],
+            vec![],
             vec!["/tmp".to_string()],
             4,
             Some(vec![act_id.clone()]),
@@ -439,7 +441,7 @@ async fn test_stale_superseded_tunnel_heartbeat_cannot_interrupt_new_activation(
             BTreeMap::new(),
             vec!["gpt-4.1".to_string()],
             Some("gpt-4.1".to_string()),
-            vec!["shell".to_string()],
+            vec![],
             4,
         )
         .await
@@ -462,6 +464,7 @@ async fn test_stale_superseded_tunnel_heartbeat_cannot_interrupt_new_activation(
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("first activation")),
         })
@@ -515,7 +518,7 @@ async fn test_stale_superseded_tunnel_heartbeat_cannot_interrupt_new_activation(
             Some("gpt-4.1".to_string()),
             None,
             PermissionPolicyLayer::default(),
-            vec!["shell".to_string()],
+            vec![],
             vec!["/tmp".to_string()],
             4,
             Some(vec![act1.clone()]),
@@ -554,6 +557,7 @@ async fn test_stale_superseded_tunnel_heartbeat_cannot_interrupt_new_activation(
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("second activation")),
         })
@@ -665,6 +669,7 @@ async fn list_and_stop_session_background_processes_roundtrip() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("run proc")),
         })
@@ -867,7 +872,7 @@ async fn test_daemon_tunnel_supports_large_frames_above_default_64mib() {
             BTreeMap::new(),
             vec!["gpt-4.1".to_string()],
             Some("gpt-4.1".to_string()),
-            vec!["shell".to_string()],
+            vec![],
             2,
         )
         .await
@@ -891,6 +896,7 @@ async fn test_daemon_tunnel_supports_large_frames_above_default_64mib() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello")),
         })
@@ -992,7 +998,7 @@ async fn test_apiserver_http_compression_and_lightweight_begin_turn() {
             BTreeMap::new(),
             vec!["gpt-4.1".to_string()],
             Some("gpt-4.1".to_string()),
-            vec!["shell".to_string()],
+            vec![],
             2,
         )
         .await
@@ -1016,6 +1022,7 @@ async fn test_apiserver_http_compression_and_lightweight_begin_turn() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello")),
         })
@@ -1255,6 +1262,7 @@ async fn test_daemon_context_endpoint_enforces_daemon_scope_and_isolation() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello scoped")),
         })

@@ -1,4 +1,5 @@
 mod activations;
+mod extensions_store;
 mod nodes;
 mod realtime;
 mod scheduler;
@@ -40,6 +41,8 @@ pub enum StoreError {
         model: String,
         supported: Vec<String>,
     },
+    #[error("forbidden: {0}")]
+    Forbidden(String),
 }
 
 #[derive(Debug, Clone)]
@@ -57,6 +60,7 @@ pub struct ScheduledDispatch {
     pub lease_epoch: LeaseEpoch,
     pub cluster_system_prompt: String,
     pub node_spec: NodeSpec,
+    pub effective_extensions: Vec<EffectiveExtensionSpec>,
 }
 
 #[derive(Debug, Clone)]

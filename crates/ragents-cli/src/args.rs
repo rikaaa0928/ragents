@@ -33,6 +33,8 @@ pub enum Commands {
         #[arg(long, default_value = "node_local")]
         node_id: String,
         #[arg(long)]
+        apiserver_config: Option<PathBuf>,
+        #[arg(long)]
         daemon_config: Option<PathBuf>,
         /// Optional working directory for Pinned one-shot run
         #[arg(long)]
@@ -96,6 +98,11 @@ pub enum Commands {
         #[command(subcommand)]
         cmd: ModelSubcommand,
     },
+    /// Declarative extension and repository management (pip/npm-style)
+    Ext {
+        #[command(subcommand)]
+        cmd: ExtSubcommand,
+    },
     /// Declarative session management (Pinned & Floating modes, lineage fork)
     Session {
         #[command(subcommand)]
@@ -133,9 +140,12 @@ pub enum Commands {
         /// System prompt override
         #[arg(long)]
         system_prompt: Option<String>,
-        /// Extensions in `name=path` format
+        /// Session extension overrides in `<id>[=on|off][#{json_config}]` format
         #[arg(long = "extension")]
         extensions: Vec<String>,
+        /// Local hot-debug extensions in `<name>=<dir>` format (Pinned sessions only)
+        #[arg(long = "dev-extension")]
+        dev_extensions: Vec<String>,
         /// Wait and stream events until activation finishes
         #[arg(long, default_value_t = true)]
         wait: bool,
@@ -277,6 +287,153 @@ pub enum ParallelSubcommand {
 }
 
 #[derive(Debug, Subcommand)]
+pub enum ExtSubcommand {
+    /// Manage cluster extension repositories
+    Repo {
+        #[command(subcommand)]
+        cmd: ExtRepoSubcommand,
+    },
+    /// Search available extensions across configured repositories
+    Search {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(long)]
+        repo: Option<String>,
+    },
+    /// Inspect package versions, defaults, and permissions_hint from static registry
+    Info { id: String },
+    /// Install (resolve & pin) an extension into the cluster catalog
+    Install {
+        id: String,
+        #[arg(long)]
+        version: Option<String>,
+        #[arg(long)]
+        wasm_url: Option<String>,
+        #[arg(long)]
+        sha256: Option<String>,
+        #[arg(long)]
+        config: Option<String>,
+        #[arg(long = "allow-dir")]
+        allowed_dirs: Vec<String>,
+        #[arg(long = "filter-env")]
+        filter_env: Vec<String>,
+        #[arg(long, default_value_t = false)]
+        disabled: bool,
+    },
+    /// Scaffold a new extension crate (`Cargo.toml`, `ragent-ext.toml`, `wit/`, `src/lib.rs`)
+    #[command(visible_alias = "add")]
+    New {
+        /// Extension name (`[a-z0-9][a-z0-9_-]*`)
+        name: String,
+        /// Extensions repository root directory (defaults to current dir)
+        #[arg(long, default_value = ".")]
+        dir: PathBuf,
+        /// Extension kind: `session_wasm` or `daemon_interceptor`
+        #[arg(long, default_value = "session_wasm")]
+        kind: String,
+        /// Initial SemVer version
+        #[arg(long, default_value = "0.1.0")]
+        version: String,
+        /// Short package description
+        #[arg(long, default_value = "")]
+        description: String,
+    },
+    /// Compile extension crate(s) to wasm32-wasip2 and emit 4-layer static registry artifacts
+    Build {
+        /// Extensions repository root containing `ragents-repo.toml`
+        #[arg(long, default_value = ".")]
+        extensions_root: PathBuf,
+        /// Output directory for generated static registry (`index.json`, `packages/`, `blobs/`, `collection.toml`)
+        #[arg(long, default_value = "dist-registry")]
+        out_dir: PathBuf,
+        /// Optional public base URL for `collection.toml` (and `wasm_url` unless `--relative-urls`)
+        #[arg(long, default_value = "")]
+        base_url: String,
+        /// Emit absolute `{base_url}/blobs/...` URLs instead of relative `blobs/...` URLs
+        #[arg(long, default_value_t = false)]
+        absolute_urls: bool,
+        /// Build/publish only the named extension subdirectory
+        #[arg(long)]
+        only: Option<String>,
+        /// Optional SemVer override
+        #[arg(long)]
+        version_override: Option<String>,
+        /// Skip running `cargo build --target wasm32-wasip2 --release` (package prebuilt wasm files)
+        #[arg(long, default_value_t = false)]
+        skip_cargo: bool,
+    },
+    /// Upgrade installed cluster extensions (Go-style SemVer compatibility by default)
+    Upgrade {
+        id: Option<String>,
+        #[arg(long)]
+        allow_major: Option<u64>,
+        #[arg(long, default_value_t = false)]
+        to_latest: bool,
+    },
+    /// List installed cluster extensions, interceptors, and node sync status
+    List,
+    /// Uninstall an extension from the cluster catalog
+    #[command(alias = "uninstall", alias = "rm")]
+    Remove { id: String },
+    /// Enable an installed cluster extension
+    Enable { id: String },
+    /// Disable an installed cluster extension
+    Disable { id: String },
+    /// Update cluster extension JSON config via RFC 7396 Merge Patch
+    Config { id: String, json_patch: String },
+    /// Manage node-level extension overrides or local hot-debug extensions
+    Dev {
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long)]
+        session: Option<String>,
+        /// `<name>=<dir>` specs (can be repeated)
+        specs: Vec<String>,
+        #[arg(long, default_value_t = false)]
+        clear: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ExtRepoSubcommand {
+    /// Initialize a new extension repository (`ragents-repo.toml`)
+    Init {
+        /// Target repository directory (created if missing)
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Repository name (`[a-z0-9][a-z0-9_-]*`, cannot be `local`)
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long)]
+        homepage: Option<String>,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    Add {
+        name: String,
+        index_url: String,
+        #[arg(long, default_value_t = false)]
+        disabled: bool,
+    },
+    List,
+    Rename {
+        old_name: String,
+        new_name: String,
+    },
+    #[command(alias = "rm")]
+    Remove {
+        name: String,
+    },
+    ImportCollection {
+        source: String,
+        #[arg(long, default_value_t = false)]
+        replace: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
 pub enum ModelSubcommand {
     List,
     Refresh,
@@ -305,9 +462,12 @@ pub enum SessionSubcommand {
         model: Option<String>,
         #[arg(long)]
         system_prompt: Option<String>,
-        /// Extensions in `name=path` format
+        /// Session extension overrides in `<id>[=on|off][#{json_config}]` format
         #[arg(long = "extension")]
         extensions: Vec<String>,
+        /// Local hot-debug extensions in `<name>=<dir>` format (Pinned sessions only)
+        #[arg(long = "dev-extension")]
+        dev_extensions: Vec<String>,
         /// Inherit context slice in `session_id:from..through` format
         #[arg(long = "source")]
         sources: Vec<String>,

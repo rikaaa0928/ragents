@@ -1,0 +1,11 @@
+[package]
+name = "image_viewer"
+version = "0.1.0"
+kind = "session_wasm"
+wit_version = "^1.0.0"
+description = "Image inspection and adaptive detail compression for multimodal agents"
+wasm_file = "target/wasm32-wasip2/release/ragent_image_viewer_extension.wasm"
+
+[defaults]
+enabled = true
+config = { max_file_size_bytes = 20971520, max_decode_pixels = 64000000, max_output_bytes = 5242880, max_images_per_turn = 16 }

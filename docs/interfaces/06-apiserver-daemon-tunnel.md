@@ -29,9 +29,9 @@
 
 | 消息类型 | 触发时机 | 关键字段 | 期望回复 |
 | :--- | :--- | :--- | :--- |
-| `register_node` | 隧道建立后首帧 | `request_id`, `node_id`, `hostname`, `os`, `arch`, `labels`, `taints`, `local_models`, `use_cluster_models`, `default_model?`, `default_system_prompt?`, `default_permissions`, `installed_extensions`, `allowed_workspace_dirs`, `max_concurrent_runners`, `running_activation_ids?` | `Registered`（含 `lease_ttl_ms`、控制面持久 `node_spec` 与 `cluster_default_model`） |
+| `register_node` | 隧道建立后首帧 | `request_id`, `node_id`, `hostname`, `os`, `arch`, `labels`, `taints`, `local_models`, `use_cluster_models`, `default_model?`, `default_system_prompt?`, `default_permissions`, `installed_extensions: Vec<NodeExtensionStatus>`, `allowed_workspace_dirs`, `max_concurrent_runners`, `running_activation_ids?` | `Registered`（含 `lease_ttl_ms`、控制面持久 `node_spec`、`cluster_default_model`、`effective_interceptors` 与 `cluster_artifacts`） |
 | `resolve_model_provider` | 执行需要集群模型时 | `request_id`, `model?` | `ModelProviderReply`（安全下发 `ResolvedModelProvider { model_id, base_url, api_key, extra_headers, ... }`） |
-| `heartbeat` | 周期心跳（通常 `< lease_ttl_ms / 3`） | `request_id`, `node_id`, `active_runners`, `running_activation_ids?` | `Ack`（或异常恢复指令） |
+| `heartbeat` | 周期心跳（通常 `< lease_ttl_ms / 3`） | `request_id`, `node_id`, `active_runners`, `running_activation_ids?`, `installed_extensions?` | `Ack`（或异常恢复指令） |
 | `accept_activation` | 收到调度并准备执行前 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `effective_config: ConfigRevision`, `effective_permission: PermissionSnapshot` | `Ack` |
 | `begin_turn` | 每轮 Turn 开始前 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `turn_id`, `include_context` | `BeginTurnReply`（Daemon 固定传 `include_context=false` 保持信令轻量，仅返回 `latest_usage: Option<SessionUsageAnchor>` 与 `drained_realtime` 并写入 `TurnStarted`；Turn 1 上下文经 `GET /api/v1/daemon/sessions/{session_id}/context` 走压缩 HTTP 拉取） |
 | `commit_batch` | 提交 Input / 模型输出 / 工具输出 | `request_id`, `session_id`, `activation_id`, `lease_epoch`, `kind`, `turn_id?`, `response_id?`, `items`, `companion_event`, `drain_realtime` | `Ack`（含 `batch_seq` 与当 `drain_realtime=true` 时同事务排空的 `drained_realtime`） |
@@ -50,14 +50,15 @@
 
 ## 3. 下行消息：`ServerToDaemonMessage`（控制面 $\rightarrow$ 节点）
 
-除针对上行请求的回复帧（`Registered` / `ModelProviderReply` / `Ack` / `BeginTurnReply` / `RealtimeMessagesReply` / `RolloverCompactedSessionReply` / `QuerySessionHistoryReply`）外，控制面会向节点主动推送 6 类异步指令：
+除针对上行请求的回复帧（`Registered` / `ModelProviderReply` / `Ack` / `BeginTurnReply` / `RealtimeMessagesReply` / `RolloverCompactedSessionReply` / `QuerySessionHistoryReply`）外，控制面会向节点主动推送 7 类异步指令：
 
-1. **`dispatch_activation`**：推送新调度的 `{ session, activation, lease_epoch, cluster_system_prompt, node_spec, cluster_default_model?, cluster_model_provider? }`。
-2. **`reconcile_activation`**：下发激活态期望变更（如 `desired_phase = Cancelled` 或人工审批返回的 `interaction_responses: BTreeMap<PermissionRequestId, PermissionResolutionSpec>`）。
-3. **`cleanup_session`**：当 Session 关闭或归档时通知所有相关节点清理残留后台进程与会话级临时目录。
-4. **`event_notification`**：将已提交的 `SessionEventEnvelope` 广播给节点本地观察者。
-5. **`node_extension_call`**：携带 `request_id` 与 `NodeExtensionCallRequest`，触发节点加载指定 `.wasm` 执行 `hook = "node.call"`。
-6. **`list_session_processes` / `stop_session_process`**：透传控制面 HTTP 运维指令至节点内存中的 `ProcessManager`。
+1. **`dispatch_activation`**：推送新调度的 `{ session, activation, lease_epoch, cluster_system_prompt, node_spec, effective_extensions: Vec<EffectiveExtensionSpec>, cluster_default_model?, cluster_model_provider? }`。
+2. **`sync_cluster_extensions`**：当集群或节点扩展/拦截器目录发生变更时，推送最新的 `{ revision, artifacts: Vec<ResolvedExtensionArtifact> }`，触发节点 `ExtensionCacheManager` 异步预拉取、校验并清理过期版本。（v1 说明：`effective_interceptors` 仅在 `Registered` 回复中同步，即节点启动注册与断线重连后刷新，Activation 间拦截器热更新见 `todo.md`。）
+3. **`reconcile_activation`**：下发激活态期望变更（如 `desired_phase = Cancelled` 或人工审批返回的 `interaction_responses: BTreeMap<PermissionRequestId, PermissionResolutionSpec>`）。
+4. **`cleanup_session`**：当 Session 关闭或归档时通知所有相关节点清理残留后台进程与会话级临时目录。
+5. **`event_notification`**：将已提交的 `SessionEventEnvelope` 广播给节点本地观察者。
+6. **`node_extension_call`**：携带 `request_id` 与 `NodeExtensionCallRequest`，触发节点加载指定 `.wasm` 执行 `hook = "node.call"`。
+7. **`list_session_processes` / `stop_session_process`**：透传控制面 HTTP 运维指令至节点内存中的 `ProcessManager`。
 
 ---
 

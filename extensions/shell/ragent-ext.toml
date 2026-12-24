@@ -1,0 +1,11 @@
+[package]
+name = "shell"
+version = "0.1.0"
+kind = "session_wasm"
+wit_version = "^1.0.0"
+description = "Sandboxed shell command execution and background process management"
+wasm_file = "target/wasm32-wasip2/release/ragent_shell_extension.wasm"
+
+[defaults]
+enabled = true
+config = { default_timeout_seconds = 600, max_output_lines = 2000, max_output_bytes = 51200 }

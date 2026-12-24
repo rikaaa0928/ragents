@@ -220,6 +220,7 @@ async fn test_in_process_executor_with_wasm_file_editor_extension() {
             config: serde_json::json!({}),
             allowed_dirs: vec![],
             filter_env: vec![],
+            ..Default::default()
         }],
     );
 
@@ -314,6 +315,7 @@ async fn test_subprocess_executor_with_wasm_file_editor_extension() {
             config: serde_json::json!({}),
             allowed_dirs: vec![],
             filter_env: vec![],
+            ..Default::default()
         }],
     );
 
@@ -559,6 +561,7 @@ async fn test_multi_directory_auto_permission_escalation_loop_in_single_shell_ca
             config: serde_json::json!({}),
             allowed_dirs: vec![],
             filter_env: vec![],
+            ..Default::default()
         }],
     );
 
@@ -726,6 +729,7 @@ async fn test_wasm_external_file_dynamic_mount_and_http_fetch_permission_unifica
                 config: serde_json::json!({}),
                 allowed_dirs: vec![],
                 filter_env: vec![],
+                ..Default::default()
             },
             ExtensionSpec {
                 name: "file_editor".to_string(),
@@ -734,6 +738,7 @@ async fn test_wasm_external_file_dynamic_mount_and_http_fetch_permission_unifica
                 config: serde_json::json!({}),
                 allowed_dirs: vec![],
                 filter_env: vec![],
+                ..Default::default()
             },
         ],
     );
@@ -990,6 +995,7 @@ async fn test_blocking_shell_timeout_preserves_partial_output_and_kills_process_
             config: serde_json::json!({}),
             allowed_dirs: vec![],
             filter_env: vec![],
+            ..Default::default()
         }],
     );
 
@@ -1171,6 +1177,7 @@ async fn test_file_editor_pagination_non_overlapping_edits_and_shell_output_trun
                 config: serde_json::json!({}),
                 allowed_dirs: vec![],
                 filter_env: vec![],
+                ..Default::default()
             },
             ExtensionSpec {
                 name: "shell".to_string(),
@@ -1179,6 +1186,7 @@ async fn test_file_editor_pagination_non_overlapping_edits_and_shell_output_trun
                 config: serde_json::json!({}),
                 allowed_dirs: vec![],
                 filter_env: vec![],
+                ..Default::default()
             },
         ],
     );
@@ -1458,6 +1466,7 @@ async fn test_wasm_skills_extension_discovers_agents_skills_and_loads_skill() {
                 config: serde_json::json!({}),
                 allowed_dirs: vec![],
                 filter_env: vec![],
+                ..Default::default()
             },
             ExtensionSpec {
                 name: "skills".to_string(),
@@ -1469,6 +1478,7 @@ async fn test_wasm_skills_extension_discovers_agents_skills_and_loads_skill() {
                 }),
                 allowed_dirs: vec![ext_skills_str],
                 filter_env: vec![],
+                ..Default::default()
             },
         ],
     );
@@ -1663,6 +1673,7 @@ async fn test_extension_filter_env_strips_secrets_from_session_execution() {
                 "RAGENTS_TEST_EXT_SECRET".to_string(),
                 "RAGENTS_TEST_GLOB_*".to_string(),
             ],
+            ..Default::default()
         }],
     );
     let run_spec = CoreRunSpec {
@@ -1989,6 +2000,7 @@ async fn test_permissions_extension_prompt_and_end_to_end_allow_and_deny() {
                 config: serde_json::json!({}),
                 allowed_dirs: vec![],
                 filter_env: vec![],
+                ..Default::default()
             },
             ExtensionSpec {
                 name: "file_editor".to_string(),
@@ -1997,6 +2009,7 @@ async fn test_permissions_extension_prompt_and_end_to_end_allow_and_deny() {
                 config: serde_json::json!({}),
                 allowed_dirs: vec![],
                 filter_env: vec![],
+                ..Default::default()
             },
         ],
     );
@@ -2225,6 +2238,7 @@ async fn test_permissions_extension_omits_tool_and_guidance_when_unrestricted() 
                 config: serde_json::json!({}),
                 allowed_dirs: vec![],
                 filter_env: vec![],
+                ..Default::default()
             },
             ExtensionSpec {
                 name: "file_editor".to_string(),
@@ -2233,6 +2247,7 @@ async fn test_permissions_extension_omits_tool_and_guidance_when_unrestricted() 
                 config: serde_json::json!({}),
                 allowed_dirs: vec![],
                 filter_env: vec![],
+                ..Default::default()
             },
         ],
     );
@@ -2600,6 +2615,7 @@ async fn test_in_process_executor_batches_read_read_write_read_in_order() {
                 config: serde_json::json!({}),
                 allowed_dirs: vec![],
                 filter_env: vec![],
+                ..Default::default()
             },
             ExtensionSpec {
                 name: "file_editor".into(),
@@ -2608,6 +2624,7 @@ async fn test_in_process_executor_batches_read_read_write_read_in_order() {
                 config: serde_json::json!({}),
                 allowed_dirs: vec![],
                 filter_env: vec![],
+                ..Default::default()
             },
         ],
     );
@@ -3085,6 +3102,7 @@ async fn test_dynamic_tool_policy_reenable_mid_activation_on_realtime_drain() {
             config: serde_json::json!({}),
             allowed_dirs: vec![],
             filter_env: vec![],
+            ..Default::default()
         }],
     );
 
@@ -3609,6 +3627,7 @@ async fn test_wasm_image_viewer_compression_and_per_turn_cap() {
             config: serde_json::json!({ "max_images_per_turn": 2 }),
             allowed_dirs: vec![],
             filter_env: vec![],
+            ..Default::default()
         }],
     );
 

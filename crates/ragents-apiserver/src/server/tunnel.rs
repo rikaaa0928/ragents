@@ -231,6 +231,10 @@ fn handle_daemon_message(
                     running_activation_ids,
                 ) {
                 Ok((node, _dispatches)) => {
+                    let (effective_interceptors, cluster_artifacts) = state
+                        .store
+                        .resolve_node_startup_extensions(&node.spec)
+                        .unwrap_or_default();
                     let _ = out_tx.send(ServerToDaemonMessage::Registered {
                         request_id,
                         node_id,
@@ -238,6 +242,8 @@ fn handle_daemon_message(
                         resource_version: node.metadata.resource_version,
                         node_spec: node.spec,
                         cluster_default_model: state.model_catalog.effective_default_model(),
+                        effective_interceptors,
+                        cluster_artifacts,
                     });
                 }
                 Err(e) => {
@@ -277,6 +283,7 @@ fn handle_daemon_message(
             node_id,
             active_runners,
             running_activation_ids,
+            installed_extensions,
         } => {
             let is_current_conn = registered_node_id.as_ref() == Some(&node_id)
                 && state
@@ -303,6 +310,7 @@ fn handle_daemon_message(
                 &node_id,
                 active_runners,
                 running_activation_ids,
+                installed_extensions,
                 state.lease_ttl_ms,
             ) {
                 Ok((node, _)) => {
@@ -834,6 +842,7 @@ mod tests {
                     permissions: PermissionPolicyLayer::default(),
                     extra_tmp_dirs: vec![],
                     tolerations: vec![],
+                    local_dev_extensions: vec![],
                 },
                 initial_message: Some(EnqueueSessionMessageRequest::from_text("go")),
             })
@@ -864,6 +873,7 @@ mod tests {
                 node_id: node_id.clone(),
                 active_runners: 0,
                 running_activation_ids: Some(vec![]),
+                installed_extensions: None,
             },
         );
         match rx1.recv().await.expect("stale hb reply") {

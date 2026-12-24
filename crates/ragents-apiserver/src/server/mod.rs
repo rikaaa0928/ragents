@@ -1,13 +1,14 @@
 pub mod http;
 pub mod tunnel;
 
+use crate::extension_catalog::{ClusterExtensionCatalog, ExtensionCatalogError};
 use crate::extensions::ApiServerExtensions;
 use crate::models::ClusterModelCatalog;
 use crate::store::{ReconcileNotice, ScheduledDispatch, SqliteStore, StoreError};
 use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{delete, get, patch, post},
     Json, Router,
 };
 use chrono::Utc;
@@ -96,6 +97,7 @@ pub struct ApiServerState {
     pub lease_ttl_ms: u64,
     pub extensions: ApiServerExtensions,
     pub model_catalog: Arc<ClusterModelCatalog>,
+    pub extension_catalog: Arc<ClusterExtensionCatalog>,
     pub(crate) daemon_peers: Arc<Mutex<HashMap<NodeId, DaemonPeerConnection>>>,
     pub(crate) next_tunnel_conn_id: Arc<AtomicU64>,
     pub(crate) pending_node_ext:
@@ -128,6 +130,7 @@ impl ApiServerState {
             lease_ttl_ms,
             extensions: ApiServerExtensions::default(),
             model_catalog,
+            extension_catalog: Arc::new(ClusterExtensionCatalog::new()),
             daemon_peers: Arc::new(Mutex::new(HashMap::new())),
             next_tunnel_conn_id: Arc::new(AtomicU64::new(0)),
             pending_node_ext: Arc::new(Mutex::new(HashMap::new())),
@@ -151,6 +154,32 @@ impl ApiServerState {
         self
     }
 
+    pub async fn seed_extensions_from_config(&self) -> Result<(), ExtensionCatalogError> {
+        let cfg = self.model_catalog.extensions_config().clone();
+        self.extension_catalog
+            .seed_from_config(&cfg, &self.store)
+            .await?;
+        self.broadcast_extension_sync();
+        Ok(())
+    }
+
+    pub(crate) fn broadcast_extension_sync(&self) {
+        let Ok((revision, per_node)) = self.store.collect_all_node_sync_artifacts() else {
+            return;
+        };
+        let peers = self.daemon_peers.lock().expect("peers mutex poisoned");
+        for (node_id, artifacts) in per_node {
+            if let Some(peer) = peers.get(&node_id) {
+                let _ = peer
+                    .out_tx
+                    .send(ServerToDaemonMessage::SyncClusterExtensions {
+                        revision,
+                        artifacts,
+                    });
+            }
+        }
+    }
+
     fn spawn_background_workers(&self) {
         let mut dispatch_rx = self.store.subscribe_dispatches();
         let peers_for_dispatch = self.daemon_peers.clone();
@@ -163,6 +192,7 @@ impl ApiServerState {
                 lease_epoch,
                 cluster_system_prompt,
                 node_spec,
+                effective_extensions,
             }) = dispatch_rx.recv().await
             {
                 let target_model = activation
@@ -187,6 +217,7 @@ impl ApiServerState {
                         node_spec: Box::new(node_spec),
                         cluster_default_model,
                         cluster_model_provider,
+                        effective_extensions,
                     });
                 }
             }
@@ -267,6 +298,47 @@ pub fn build_router(state: ApiServerState) -> Router {
         .route("/api/v1/nodes", get(http::handle_list_nodes))
         .route("/api/v1/models", get(http::handle_list_models))
         .route("/api/v1/models/refresh", post(http::handle_refresh_models))
+        .route(
+            "/api/v1/extensions",
+            get(http::handle_list_public_extensions),
+        )
+        .route(
+            "/api/v1/cluster/extensions",
+            get(http::handle_get_cluster_extensions),
+        )
+        .route(
+            "/api/v1/cluster/extensions/install",
+            post(http::handle_install_cluster_extension),
+        )
+        .route(
+            "/api/v1/cluster/extensions/upgrade",
+            post(http::handle_upgrade_cluster_extensions),
+        )
+        .route(
+            "/api/v1/cluster/extensions/{ext_id}",
+            patch(http::handle_patch_cluster_extension)
+                .delete(http::handle_delete_cluster_extension),
+        )
+        .route(
+            "/api/v1/cluster/extensions/repositories",
+            get(http::handle_list_extension_repos).post(http::handle_upsert_extension_repo),
+        )
+        .route(
+            "/api/v1/cluster/extensions/repositories/import-collection",
+            post(http::handle_import_repo_collection),
+        )
+        .route(
+            "/api/v1/cluster/extensions/repositories/{name}",
+            patch(http::handle_rename_extension_repo).delete(http::handle_delete_extension_repo),
+        )
+        .route(
+            "/api/v1/cluster/interceptors",
+            post(http::handle_upsert_cluster_interceptor),
+        )
+        .route(
+            "/api/v1/cluster/interceptors/{ic_id}",
+            delete(http::handle_delete_cluster_interceptor),
+        )
         .route(
             "/api/v1/nodes/{node_id}",
             get(http::handle_get_node)
@@ -362,12 +434,19 @@ pub async fn serve_tcp(
 
 pub(crate) enum ApiError {
     Store(StoreError),
+    Catalog(ExtensionCatalogError),
     Http(StatusCode, String),
 }
 
 impl From<StoreError> for ApiError {
     fn from(value: StoreError) -> Self {
         Self::Store(value)
+    }
+}
+
+impl From<ExtensionCatalogError> for ApiError {
+    fn from(value: ExtensionCatalogError) -> Self {
+        Self::Catalog(value)
     }
 }
 
@@ -383,6 +462,7 @@ impl IntoResponse for ApiError {
             Self::Store(err) => {
                 let status = match &err {
                     StoreError::NotFound(_) => StatusCode::NOT_FOUND,
+                    StoreError::Forbidden(_) => StatusCode::FORBIDDEN,
                     StoreError::Validation(_) => StatusCode::BAD_REQUEST,
                     StoreError::Conflict(_)
                     | StoreError::StaleLeaseEpoch { .. }
@@ -390,6 +470,28 @@ impl IntoResponse for ApiError {
                     StoreError::Sqlite(_) | StoreError::Json(_) => {
                         StatusCode::INTERNAL_SERVER_ERROR
                     }
+                };
+                let body = Json(json!({
+                    "error": err.to_string(),
+                }));
+                (status, body).into_response()
+            }
+            Self::Catalog(err) => {
+                let status = match &err {
+                    ExtensionCatalogError::Store(StoreError::NotFound(_)) => StatusCode::NOT_FOUND,
+                    ExtensionCatalogError::Store(StoreError::Conflict(_)) => StatusCode::CONFLICT,
+                    ExtensionCatalogError::Store(StoreError::Forbidden(_)) => StatusCode::FORBIDDEN,
+                    ExtensionCatalogError::Store(StoreError::Sqlite(_))
+                    | ExtensionCatalogError::Store(StoreError::Json(_)) => {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    }
+                    ExtensionCatalogError::Fetch(_) => StatusCode::BAD_GATEWAY,
+                    ExtensionCatalogError::Store(StoreError::Validation(_))
+                    | ExtensionCatalogError::Store(StoreError::StaleLeaseEpoch { .. })
+                    | ExtensionCatalogError::Store(StoreError::UnsupportedModelOnNode { .. })
+                    | ExtensionCatalogError::Validation(_)
+                    | ExtensionCatalogError::Parse(_)
+                    | ExtensionCatalogError::BadRequest(_) => StatusCode::BAD_REQUEST,
                 };
                 let body = Json(json!({
                     "error": err.to_string(),

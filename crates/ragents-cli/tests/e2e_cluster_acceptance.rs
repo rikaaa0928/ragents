@@ -133,6 +133,29 @@ async fn test_e2e_openresponses_http_wasm_tool_and_interactive_permission_approv
 
     // 2. Start ragents-apiserver
     let store = SqliteStore::open(tmp.path().join("control.sqlite3")).unwrap();
+    {
+        use sha2::{Digest, Sha256};
+        let wasm_bytes = std::fs::read(&wasm_path).unwrap();
+        let mut h = Sha256::new();
+        h.update(&wasm_bytes);
+        let sha256 = format!("{:x}", h.finalize());
+        store
+            .upsert_cluster_extension(ClusterExtensionSpec {
+                id: CanonicalExtensionId::parse("file_editor").unwrap(),
+                kind: ExtensionKind::SessionWasm,
+                version: SemVer::parse("1.0.0").unwrap(),
+                version_track: None,
+                wasm_url: format!("file://{}", wasm_path.display()),
+                mirrors: vec![],
+                sha256,
+                wit_version: "^1.0.0".to_string(),
+                enabled: true,
+                config: serde_json::json!({}),
+                allowed_dirs: vec![tmp.path().to_string_lossy().to_string()],
+                filter_env: vec![],
+            })
+            .unwrap();
+    }
     let state = ApiServerState::new(store, DEFAULT_LEASE_TTL_MS);
     let cluster_cancel = CancellationToken::new();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -166,23 +189,14 @@ async fn test_e2e_openresponses_http_wasm_tool_and_interactive_permission_approv
         default_system_prompt: "Default node system prompt.".to_string(),
         default_model: Some("gpt-4.1".to_string()),
         temp_root_dir: tmp.path().join("daemon_tmp"),
-        extensions_dir: ragents_daemon::default_extensions_dir(),
-        strict_extensions_dir: false,
+        extensions_dir: tmp.path().join("daemon_extensions"),
+        max_cached_extension_versions: 3,
         allowed_workspace_dirs: vec![tmp.path().to_path_buf()],
         labels: BTreeMap::new(),
         taints: Vec::new(),
         auto_discover_models: false,
         use_cluster_models: true,
         models,
-        extensions: vec![ExtensionSpec {
-            name: "file_editor".to_string(),
-            path: wasm_path.to_string_lossy().to_string(),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![tmp.path().to_string_lossy().to_string()],
-            filter_env: vec![],
-        }],
-        interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
         parallel: Default::default(),
     };
@@ -220,6 +234,7 @@ async fn test_e2e_openresponses_http_wasm_tool_and_interactive_permission_approv
                 },
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest {
                 content: vec![openresponses_rust::MessageContent::InputText {

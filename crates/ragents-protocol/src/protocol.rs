@@ -42,6 +42,16 @@ pub struct PatchNodeSpecRequest {
     pub workspace_permissions: Option<BTreeMap<String, PermissionPolicyLayer>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub taints: Option<Vec<Taint>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_overrides: Option<Vec<NodeExtensionOverride>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_extensions: Option<Vec<ClusterExtensionSpec>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub interceptor_overrides: Option<Vec<NodeInterceptorOverride>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extra_interceptors: Option<Vec<ClusterInterceptorSpec>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_dev_extensions: Option<Vec<LocalDevExtensionSpec>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -53,7 +63,9 @@ pub struct PatchSessionSpecRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelRequestSpec>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub extensions: Option<Vec<ExtensionSpec>>,
+    pub extensions: Option<Vec<SessionExtensionOverride>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_dev_extensions: Option<Vec<LocalDevExtensionSpec>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub permissions: Option<PermissionPolicyLayer>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -62,6 +74,136 @@ pub struct PatchSessionSpecRequest {
     pub extra_tmp_dirs: Option<Vec<std::path::PathBuf>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tolerations: Option<Vec<Toleration>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClusterExtensionsSnapshot {
+    pub revision: u64,
+    #[serde(default)]
+    pub repositories: Vec<ExtensionRepoEntry>,
+    #[serde(default)]
+    pub extensions: Vec<ClusterExtensionSpec>,
+    #[serde(default)]
+    pub interceptors: Vec<ClusterInterceptorSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallClusterExtensionRequest {
+    pub id: CanonicalExtensionId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_req: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_url: Option<String>,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<SemVer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wit_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_dirs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_env: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstallClusterExtensionResponse {
+    pub extension: ClusterExtensionSpec,
+    pub permissions_hint: PermissionsHint,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpgradeClusterExtensionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<CanonicalExtensionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_major: Option<u64>,
+    #[serde(default)]
+    pub to_latest: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpgradeClusterExtensionResponse {
+    pub upgraded: Vec<ClusterExtensionSpec>,
+    pub skipped: Vec<String>,
+    pub revision: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PatchClusterExtensionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_patch: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_dirs: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filter_env: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertExtensionRepoRequest {
+    pub name: String,
+    pub index_url: String,
+    #[serde(default = "default_true_flag")]
+    pub enabled: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RenameExtensionRepoRequest {
+    pub new_name: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ImportRepoCollectionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub collection: Option<RepoCollectionSpec>,
+    #[serde(default)]
+    pub replace: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UpsertClusterInterceptorRequest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub extension_id: Option<CanonicalExtensionId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version_req: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wasm_url: Option<String>,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<SemVer>,
+    #[serde(default)]
+    pub allowed_dirs: Vec<std::path::PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_endpoint: Option<String>,
+    #[serde(default)]
+    pub hooks: Vec<crate::extensions::DaemonHookKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fail_policy: Option<crate::extensions::ExtensionFailPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -168,6 +310,7 @@ pub struct WatchQuery {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum DaemonToServerMessage {
     RegisterNode {
         request_id: String,
@@ -190,7 +333,7 @@ pub enum DaemonToServerMessage {
         #[serde(default)]
         default_permissions: PermissionPolicyLayer,
         #[serde(default)]
-        installed_extensions: Vec<String>,
+        installed_extensions: Vec<NodeExtensionStatus>,
         #[serde(default)]
         allowed_workspace_dirs: Vec<String>,
         max_concurrent_runners: u32,
@@ -209,6 +352,8 @@ pub enum DaemonToServerMessage {
         active_runners: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         running_activation_ids: Option<Vec<ActivationId>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        installed_extensions: Option<Vec<NodeExtensionStatus>>,
     },
     /// Daemon claims a scheduled activation, reporting merged effective ConfigRevision & PermissionSnapshot
     AcceptActivation {
@@ -409,6 +554,17 @@ pub enum ServerToDaemonMessage {
         node_spec: NodeSpec,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cluster_default_model: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        effective_interceptors: Vec<ResolvedInterceptorSpec>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        cluster_artifacts: Vec<ResolvedExtensionArtifact>,
+    },
+    /// Broadcast whenever cluster/node extension declarations change so daemons can
+    /// asynchronously pre-download artifacts and enforce retention GC.
+    SyncClusterExtensions {
+        revision: u64,
+        #[serde(default)]
+        artifacts: Vec<ResolvedExtensionArtifact>,
     },
     ModelProviderReply {
         request_id: String,
@@ -479,6 +635,8 @@ pub enum ServerToDaemonMessage {
         cluster_default_model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cluster_model_provider: Option<ResolvedModelProvider>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        effective_extensions: Vec<EffectiveExtensionSpec>,
     },
     /// Server pushes declarative spec updates (e.g. desired_phase=Cancelled or permission resolutions)
     ReconcileActivation {

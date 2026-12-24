@@ -606,6 +606,7 @@ impl SqliteStore {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: from_session.spec.tolerations.clone(),
+                local_dev_extensions: vec![],
             };
 
             let mut compact_status =
@@ -808,6 +809,7 @@ impl SqliteStore {
                 permissions: from_session.spec.permissions.clone(),
                 extra_tmp_dirs: from_session.spec.extra_tmp_dirs.clone(),
                 tolerations: from_session.spec.tolerations.clone(),
+                local_dev_extensions: from_session.spec.local_dev_extensions.clone(),
             };
             let mut cont_status =
                 SessionStatus::initial(from_session.status.bound_node_id.clone(), inherited_count);

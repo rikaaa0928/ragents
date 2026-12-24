@@ -132,6 +132,7 @@ impl SqliteStore {
                 spec: req.spec,
                 status,
             };
+            Self::validate_session_extensions_in_tx(&tx, &session)?;
             Self::prune_session_permissions_in_tx(&tx, &mut session, None)?;
 
             tx.execute(
@@ -352,6 +353,23 @@ impl SqliteStore {
             }
             if let Some(exts) = patch.extensions {
                 session.spec.extensions = exts;
+                Self::validate_session_extensions_in_tx(&tx, &session)?;
+            }
+            if let Some(local_devs) = patch.local_dev_extensions {
+                for dev in &local_devs {
+                    dev.validate()?;
+                }
+                if !local_devs.is_empty()
+                    && !matches!(session.spec.scheduling, SchedulingMode::Pinned { .. })
+                {
+                    return Err(StoreError::Validation(
+                        ProtocolValidationError::LocalDevRequiresPinnedNode(
+                            "local_dev_extensions on a session require Pinned scheduling"
+                                .to_string(),
+                        ),
+                    ));
+                }
+                session.spec.local_dev_extensions = local_devs;
             }
             if let Some(perms) = patch.permissions {
                 session.spec.permissions = perms;
@@ -521,6 +539,30 @@ impl SqliteStore {
             self.publish_dispatches(dispatches);
         }
         Ok(session)
+    }
+
+    pub(crate) fn validate_session_extensions_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        session: &Session,
+    ) -> Result<(), StoreError> {
+        if session.spec.extensions.is_empty() {
+            return Ok(());
+        }
+        let cluster_exts = Self::load_cluster_extensions_in_tx(tx)?;
+        let node_id_opt = match &session.spec.scheduling {
+            SchedulingMode::Pinned { node_id, .. } => Some(node_id.clone()),
+            SchedulingMode::Floating { .. } => session.status.bound_node_id.clone(),
+        };
+        let node_opt = match node_id_opt {
+            Some(ref nid) => Self::load_node_in_tx(tx, nid)?,
+            None => None,
+        };
+        let node_extra = match node_opt {
+            Some(ref n) => n.spec.extra_extensions.as_slice(),
+            None => &[][..],
+        };
+        validate_session_extension_overrides(&cluster_exts, node_extra, &session.spec.extensions)?;
+        Ok(())
     }
 
     pub fn read_effective_context(

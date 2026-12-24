@@ -12,8 +12,8 @@
 2. **极简控制面与 `ragents` 核心零业务耦合**
    - `ragents-apiserver` 仅对固定闭合核心原语（`Node`、`Session`、`SessionQueue`、`Activation`、`ItemBatch`、`SessionEvent`）做 SSOT，不引入 CRD/Admission，不依赖 `ragents-core`/Wasmtime，不转发 LLM 流式原始大载荷或任何二进制文件。
    - 严禁在 `ragents` 核心层（`protocol` / `apiserver` / `daemon` / `core`）硬编码聊天室、文件管理、特定模型内置工具名（如 `"web_search"`）或“禁言”等业务概念；业务限制统一通过 `QueueToolPolicy` 表达，业务数据直连由 `.wasm` 插件通过 `wasi:http` 旁路请求上层服务（如 `ragents-chat`）。
-3. **两层 SSOT 与双队列执行语义**
-   - 集群/节点/会话级提示词、权限策略及队列消息 `QueueToolPolicy` 以 `api-server` 为唯一事实源；节点凭据与本地 `.wasm` 路径由 `agent-daemon` 独享不上传。
+3. **两层 SSOT、声明式扩展仓库与双队列执行语义**
+   - 集群/节点/会话级提示词、权限策略、4 层静态扩展仓库目录、三层合并覆盖（Cluster $\rightarrow$ Node $\rightarrow$ Session `SessionExtensionOverride { id, enabled?, config_patch? }`）及队列消息 `QueueToolPolicy` 以 `api-server` 为唯一事实源；节点凭据与本地内容寻址缓存 `extensions_dir/blobs/<sha256>.wasm` 由 `agent-daemon` 独享不上传；带 `"agent"` 角色的调用方禁止调用任何集群/节点/Session 写接口（直接返回 `403`）。
    - `Realtime` 实时队列在运行中 `Turn` 间隙批量排空并当场刷新工具集；`Pending` 等待队列按 FIFO 逐条出队开启独立 `Activation`，**绝不跨 `Activation` 继承工具配置**；`resume` 专用于中断/失败后无新消息续跑（禁止注入伪造用户文本）。
 4. **四段式提示词、三层目录沙箱与收窄 WASM 钩子**
    - `PromptParts` 确定性顺序：`1. system_prompt` $\rightarrow$ `2. node_prompt` $\rightarrow$ `3. client_prompt` $\rightarrow$ `4. extension_prompts`（`agents_md` 居首），`agent.prepare` 后经 `ReportPreparedConfig` 实时回写。
@@ -32,7 +32,7 @@
   - 架构与存储设计：`ragents/docs/ARCHITECTURE.zh-CN.md`
   - 部署与配置指南：`ragents/docs/CONFIGURATION_GUIDE.zh-CN.md`
   - 模块与交互接口：`ragents/docs/interfaces/README.md`
-- `ragents-chat/`：领域 SSOT Server（`chatroom-server`）、`extensions/chatroom` WASM 插件与 React 19 Web UI（`web/`）。
+- `ragents-chat/`：领域 SSOT Server（`chatroom-server`）、`extensions/{chatroom,browser,browser_interceptor}` WASM 插件、Chrome 扩展（`chrome-extension/`）与 React 19 Web UI（`web/`）。
   - 领域状态机与调优记录：`ragents-chat/docs/DESIGN.zh-CN.md`
   - 应用层接口：`ragents-chat/docs/interfaces/README.md`
 
@@ -54,7 +54,7 @@ cargo fmt --all -- --check
 # 1. 前端单文件构建（先做类型检查）
 cd ragents-chat/web && npx tsc --noEmit && pnpm run build && cd ..
 
-# 2. 构建 ragent_chatroom_extension.wasm
+# 2. 构建 chatroom / browser / browser_interceptor WASM
 ./scripts/build-chatroom-wasm.sh
 
 # 3. 运行后端测试（若同时修改了本地 ../ragents 尚未推 GitHub main，通过 Cargo patch 联调）

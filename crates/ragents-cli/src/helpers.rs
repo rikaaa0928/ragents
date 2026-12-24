@@ -73,39 +73,68 @@ pub fn build_scheduling_mode(
     }
 }
 
-pub(crate) fn parse_extension_specs(raw_exts: &[String]) -> Result<Vec<ExtensionSpec>> {
+pub(crate) fn parse_session_extension_overrides(
+    raw_exts: &[String],
+) -> Result<Vec<SessionExtensionOverride>> {
     let mut specs = Vec::new();
     for raw in raw_exts {
-        let (name, rest) = raw.split_once('=').ok_or_else(|| {
-            anyhow!("Extension must be in 'name=path[:dir1,dir2][#{{json_config}}]' format, got '{raw}'")
-        })?;
-        let (rest_without_cfg, config) = match rest.split_once('#') {
+        let trimmed = raw.trim();
+        let (head, cfg_patch) = match trimmed.split_once('#') {
             Some((before, cfg_str)) => {
-                let parsed_cfg: serde_json::Value = serde_json::from_str(cfg_str)
-                    .with_context(|| format!("Invalid JSON config in extension spec '{raw}'"))?;
-                (before, parsed_cfg)
+                let parsed: serde_json::Value = serde_json::from_str(cfg_str)
+                    .with_context(|| format!("Invalid JSON config patch in '{raw}'"))?;
+                (before.trim(), Some(parsed))
             }
-            None => (rest, serde_json::json!({})),
+            None => (trimmed, None),
         };
-        let (path, allowed_dirs) = match rest_without_cfg.split_once(':') {
-            Some((p, dirs_str)) => {
-                let dirs = dirs_str
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                (p, dirs)
+        let (id_part, enabled) = match head.split_once('=') {
+            Some((id_str, flag)) => {
+                let b = match flag.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" | "enable" | "enabled" => true,
+                    "off" | "false" | "0" | "disable" | "disabled" => false,
+                    other => {
+                        bail!("Invalid extension state '{other}' in '{raw}'; expected on|off");
+                    }
+                };
+                (id_str.trim(), Some(b))
             }
-            None => (rest_without_cfg, Vec::new()),
+            None => (head, Some(true)),
         };
-        specs.push(ExtensionSpec {
-            name: name.trim().to_string(),
-            path: path.trim().to_string(),
-            enabled: true,
-            config,
-            allowed_dirs,
-            filter_env: Vec::new(),
+        let id = CanonicalExtensionId::parse(id_part)
+            .map_err(|e| anyhow!("Invalid extension id '{id_part}': {e}"))?;
+        specs.push(SessionExtensionOverride {
+            id,
+            enabled,
+            config_patch: cfg_patch,
         });
+    }
+    Ok(specs)
+}
+
+pub(crate) fn parse_local_dev_extensions(
+    raw_devs: &[String],
+) -> Result<Vec<LocalDevExtensionSpec>> {
+    let mut specs = Vec::new();
+    for raw in raw_devs {
+        let (id_part, dir_str) = raw.split_once('=').ok_or_else(|| {
+            anyhow!("Local dev extension must be in '<name>=<dir>' format, got '{raw}'")
+        })?;
+        let trimmed_id = id_part.trim();
+        let id = if trimmed_id.starts_with("local:") {
+            CanonicalExtensionId::parse(trimmed_id)?
+        } else {
+            CanonicalExtensionId::local_dev(trimmed_id)?
+        };
+        let dev = LocalDevExtensionSpec {
+            id,
+            dir: PathBuf::from(dir_str.trim()),
+            enabled: true,
+            config: serde_json::json!({}),
+            allowed_dirs: Vec::new(),
+            filter_env: Vec::new(),
+        };
+        dev.validate()?;
+        specs.push(dev);
     }
     Ok(specs)
 }

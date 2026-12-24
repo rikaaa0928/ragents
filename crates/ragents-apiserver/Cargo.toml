@@ -21,6 +21,8 @@ tower-http.workspace = true
 uuid.workspace = true
 reqwest.workspace = true
 toml.workspace = true
+url.workspace = true
+sha2.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

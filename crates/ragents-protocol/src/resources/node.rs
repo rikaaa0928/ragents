@@ -1,4 +1,8 @@
-use super::{default_true, ObjectMeta, PermissionPolicyLayer, ProtocolValidationError};
+use super::{
+    default_true, ClusterExtensionSpec, ClusterInterceptorSpec, LocalDevExtensionSpec,
+    NodeExtensionOverride, NodeExtensionStatus, NodeInterceptorOverride, ObjectMeta,
+    PermissionPolicyLayer, ProtocolValidationError,
+};
 use crate::ids::NodeId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -318,14 +322,14 @@ pub fn untolerated_prefer_no_schedule_count(taints: &[Taint], tolerations: &[Tol
         .count()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub metadata: ObjectMeta,
     pub spec: NodeSpec,
     pub status: NodeStatus,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct NodeSpec {
     #[serde(default)]
     pub unschedulable: bool,
@@ -353,6 +357,21 @@ pub struct NodeSpec {
     /// Control-plane persisted taints (updated via `PATCH /api/v1/nodes/{node_id}`, preserved across daemon restarts)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taints: Vec<Taint>,
+    /// Tier 2 incremental extension overrides for this node (persisted on `api-server`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extension_overrides: Vec<NodeExtensionOverride>,
+    /// Node-specific extensions installed exclusively on this node (version-pinned on `api-server`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_extensions: Vec<ClusterExtensionSpec>,
+    /// Tier 2 incremental interceptor overrides for this node (persisted on `api-server`)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interceptor_overrides: Vec<NodeInterceptorOverride>,
+    /// Node-specific interceptors (e.g. local UDS webhook or node-only WASM interceptor)
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_interceptors: Vec<ClusterInterceptorSpec>,
+    /// Ephemeral local hot-debug extensions attached to this node
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_dev_extensions: Vec<LocalDevExtensionSpec>,
 }
 
 impl NodeSpec {
@@ -467,7 +486,7 @@ pub struct NodeStatus {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
     #[serde(default)]
-    pub installed_extensions: Vec<String>,
+    pub installed_extensions: Vec<NodeExtensionStatus>,
     /// Allowed parent directories for Pinned session `workspace_path` on this node (always includes `/tmp` by default)
     #[serde(default)]
     pub allowed_workspace_dirs: Vec<String>,

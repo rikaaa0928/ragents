@@ -17,7 +17,7 @@
 | `RAGENTS_MODEL` | `apiserver` / `daemon` / `up` | `gpt-4.1` | 集群或节点默认模型名 |
 | `RAGENTS_AUTO_DISCOVER_MODELS` | `apiserver` / `daemon` | `true` | 是否启动时自动请求提供商 `/v1/models` 发现可用模型 |
 | `RAGENTS_USE_CLUSTER_MODELS` | `daemon` | `true` | 是否继承 `api-server` 统一下发的集群模型目录与凭据 |
-| `RAGENTS_EXTENSIONS_DIR` | `daemon` | `/etc/ragents/wasm` 或 `~/.config/ragents/wasm` | 节点本地 `.wasm` 插件搜索目录 |
+| `RAGENTS_EXTENSIONS_DIR` | `daemon` | `extensions`（相对于 `daemon.toml`） | 节点本地 WASM 内容寻址缓存目录（存放 `blobs/<sha256>.wasm` 与 `index.json`） |
 | `RAGENTS_ALLOWED_WORKSPACE_DIRS` | `daemon` | `/tmp` | 逗号分隔的允许作为 `Pinned` 会话 `workspace_path` 的父目录白名单（`/tmp` 始终包含） |
 | `RAGENTS_WORKER_BIN` | `daemon` | 当前 `ragents` 可执行文件 | 自定义 `ragents-core-worker` 子进程二进制路径 |
 
@@ -46,6 +46,27 @@ x-route = "primary"
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
 default_temperature = 0.1
+
+# 可选：声明式集群 WASM 扩展仓库、预安装扩展与拦截器（也可使用 `ragents ext` CLI 动态管理）
+# [extensions]
+# repo_collections = ["https://rikaaa0928.github.io/ragents/collection.toml"]
+#
+# [[extensions.repositories]]
+# name = "default"
+# index_url = "https://rikaaa0928.github.io/ragents/index.json"
+# enabled = true
+#
+# [[extensions.install]]
+# id = "shell"
+# version = "0.1.0"   # 支持 "latest" / "0.x" / "0.1.0"
+# enabled = true
+#
+# [[extensions.interceptors]]
+# id = "browser_interceptor"
+# extension_id = "chatroom:browser_interceptor"
+# hooks = ["evaluate_permission"]
+# priority = 50
+# fail_policy = "fail_closed"
 ```
 
 ---
@@ -74,8 +95,11 @@ default_model = "gemini-3.8-flash"
 # 会话私有临时目录（$TMPDIR）与浮动工作区所在根目录（建议放在 /tmp 下的独立子目录）
 temp_root_dir = "/tmp/ragents/daemon-tmp"
 
-# 本地 .wasm 扩展目录（扩展按 name 解析为 ragent_<name>_extension.wasm 或 <name>.wasm）
-extensions_dir = "/etc/ragents/wasm"
+# 本地 WASM 缓存目录（存放从 api-server 校验下载的内容寻址 blobs/<sha256>.wasm；默认相对于 daemon.toml 所在目录的 "extensions"）
+extensions_dir = "extensions"
+
+# 每个扩展 ID 额外保留的旧版本上限（除正在使用或集群/节点期望的版本外），默认 3
+max_cached_extension_versions = 3
 
 # Pinned 会话允许绑定的宿主机父目录白名单（/tmp 默认自动追加）
 allowed_workspace_dirs = ["/home/user/src", "/home/user/models"]
@@ -98,36 +122,13 @@ default_temperature = 0.2
 default_max_output_tokens = 8192
 
 # ============================================================================
-# 3. 节点预装 WASM 扩展（也可由 SessionSpec 按扩展名动态挂载或覆盖 config）
+# 3. 扩展与拦截器由 api-server 集中声明（daemon.toml 不再配置 [[extensions]] / [[interceptors]]）
 # ============================================================================
-[[extensions]]
-name = "shell"
-enabled = true
-config = { default_timeout_seconds = 600, max_output_lines = 2000, max_output_bytes = 51200 }
-
-[[extensions]]
-name = "file_editor"
-enabled = true
-
-[[extensions]]
-name = "image_viewer"
-enabled = true
-
-[[extensions]]
-name = "agents_md"
-enabled = true
-
-[[extensions]]
-name = "skills"
-enabled = true
-allowed_dirs = ["~/.agents/skills"]
-config = { include_workspace = true, include_global = true }
-
-[[extensions]]
-name = "compaction"
-enabled = true
-# 除按 Token 阈值触发（trigger_tokens / keep_recent_tokens）外，亦内置按序列化字节数触发（默认 trigger_bytes = 64 MiB、keep_recent_bytes = 16 MiB，设 0 可关闭），避免大量历史附件撑爆上游 HTTP 请求体上限。
-config = { enabled = true, trigger_tokens = 400000, keep_recent_tokens = 64000 }
+# 集群级扩展仓库、默认安装扩展及 Daemon 拦截器请在 apiserver.toml 的 [extensions] 或
+# `ragents ext` CLI 中声明；Node 级覆盖通过 `ragents node` / API 管理，Session 级覆盖通过
+# SessionExtensionOverride（仅可调 enabled 与 RFC 7396 config_patch）在创建/更新 Session 时下发。
+# daemon 在 RegisterNode / SyncClusterExtensions / DispatchActivation 时自动拉取制品、
+# 校验 SHA-256 并缓存至 `extensions_dir/blobs/`。
 
 # ============================================================================
 # 4. 节点默认权限基线（仅内置放行三层受控目录，其余均默认 ask）
@@ -151,23 +152,8 @@ allow = []
 default = "ask"
 
 # ============================================================================
-# 5. Daemon 拦截器扩展（详见 docs/interfaces/03-daemon-extension-interfaces.md）
+# 5. 节点污点与主控平行 Daemon（仅 process 模式）
 # ============================================================================
-# [[interceptors]]
-# id = "model-param-tuner"
-# driver = "wasm"                  # 或 "webhook"
-# path = "/etc/ragents/plugins/tuner.wasm"
-# allowed_dirs = ["/etc/ragents/certs"]
-# hooks = ["before_model_request", "after_model_response", "evaluate_permission"]
-# priority = 100
-# timeout_ms = 2000
-# fail_policy = "fail_closed"      # fail_closed | fail_open
-# config = {}
-
-# ============================================================================
-# 6. 节点污点、隔离扩展目录与主控平行 Daemon（仅 process 模式）
-# ============================================================================
-# strict_extensions_dir = true     # 严格仅从本机 extensions_dir 解析，不回退 /etc 或 ~/.config/ragents/wasm
 # [default_permissions]
 # deny_on_ask = true               # 非交互模式：任何原本触发 Ask 的请求直接拒绝，不阻塞
 #
@@ -192,7 +178,7 @@ default = "ask"
 
 1. **默认配置文件加载**：`ragents apiserver`（未传 `--config`）按 `$RAGENTS_APISERVER_CONFIG` $\rightarrow$ `$RAGENTS_CONFIG_DIR/apiserver.toml` $\rightarrow$ `$XDG_CONFIG_HOME/ragents/apiserver.toml` $\rightarrow$ `~/.config/ragents/apiserver.toml` $\rightarrow$ `/etc/ragents/apiserver.toml` 自动发现；`ragents daemon`（未传 `--config`）按 `$RAGENTS_DAEMON_CONFIG` $\rightarrow$ 同目录顺序自动发现 `daemon.toml`，并支持以 `daemon.toml` 所在目录为基准解析相对路径。
 2. **模型与参数**：`队列消息 model_override` $\succ$ `SessionSpec.model` $\succ$ `daemon.toml default_model` $\succ$ `集群 default_model`；后端连接凭据优先匹配节点本地 `[models.<name>]`，再回退至经安全隧道获取的集群 `ResolvedModelProvider`。
-3. **WASM 扩展**：以 `daemon.toml` `[[extensions]]` 为基线字典，`SessionSpec.extensions` 按 `name` 合并或覆盖 `enabled` / `config` / `allowed_dirs` / `filter_env`；本地 `.wasm` 磁盘路径仅由节点 `extensions_dir` 解析（配置 `strict_extensions_dir = true` 或显式设置 `extensions_dir` 时严格隔离不回退公共目录）。
+3. **WASM 扩展（三层配置 + 4 层静态仓库架构）**：集群级在 `apiserver.toml` `[extensions]` 或 `ragents ext` CLI 中声明仓库与固定版本/SemVer 约束；节点级通过 `NodeSpec`（`extra_extensions` / `extension_overrides` / `extra_interceptors` / `interceptor_overrides`）覆盖；会话级通过 `SessionExtensionOverride`（仅 `enabled` 与 RFC 7396 `config_patch`，且带 `"agent"` 角色的调用方禁止调用任何集群/节点/Session 写接口）覆盖；`Pinned` 会话还支持 `local:<ext_name>` 本地热调试路径。`daemon` 按 `DispatchActivation` 下发的 `EffectiveExtensionSpec` 与 `sha256` 从 `extensions_dir/blobs/<sha256>.wasm` 本地缓存解析（缺失时从 `wasm_url`/`mirrors` 自动校验拉取），并以 RAII 活跃引用计数保护运行中版本不被 GC 清理；扩展开发者可通过 `ragents ext repo init`、`ragents ext new`（别名 `add`）与 `ragents ext build` 快速初始化仓库、生成扩展脚手架并构建发布静态 4 层仓库目录。
 4. **五层权限合并顺序（以 `api-server` 为 SSOT）**：
    `内置三层受控目录 (workspace_root / extra_tmp_dirs / session_tmp_dir)` $\rightarrow$ `NodeSpec.base_permissions` $\rightarrow$ `NodeSpec.granted_permissions` $\rightarrow$ `NodeSpec.workspace_permissions[workspace_root]` $\rightarrow$ `SessionSpec.permissions`（同时合并启用扩展的 `allowed_dirs` 只读许可与运行时 `AllowOnce`/`AllowActivation` 内存授权）。任一层存在 `deny_on_ask = true` 时强制关闭人工交互等待。
 5. **单规则集判定原则**：`deny` 绝对最高（其中 `file_read.deny` 在策略层、WASI 层及 OS 内核沙箱层均不可绕过） $\succ$ `allow`（同路径及未禁止子树的 `file_write.allow` 自动覆盖 `file_read`） $\succ$ `default`（默认 `ask`）。

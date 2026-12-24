@@ -1,6 +1,6 @@
 use super::{
-    default_true, empty_json_object, ObjectMeta, PermissionPolicyLayer, PromptParts,
-    ProtocolValidationError, Toleration,
+    default_true, empty_json_object, LocalDevExtensionSpec, ObjectMeta, PermissionPolicyLayer,
+    PromptParts, ProtocolValidationError, SessionExtensionOverride, Toleration,
 };
 use crate::ids::*;
 use openresponses_rust::ReasoningConfig;
@@ -165,6 +165,10 @@ pub struct ExtensionSpec {
     pub name: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub path: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub version: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sha256: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
     #[serde(
@@ -185,6 +189,8 @@ impl Default for ExtensionSpec {
         Self {
             name: String::new(),
             path: String::new(),
+            version: String::new(),
+            sha256: String::new(),
             enabled: true,
             config: empty_json_object(),
             allowed_dirs: Vec::new(),
@@ -207,7 +213,9 @@ pub struct SessionSpec {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<ModelRequestSpec>,
     #[serde(default)]
-    pub extensions: Vec<ExtensionSpec>,
+    pub extensions: Vec<SessionExtensionOverride>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_dev_extensions: Vec<LocalDevExtensionSpec>,
     #[serde(default)]
     pub permissions: PermissionPolicyLayer,
     /// Additional shared temporary directories bound to this session (e.g. `/tmp/ragents/rooms/<room_id>`).
@@ -231,6 +239,16 @@ impl SessionSpec {
         }
         for tol in &self.tolerations {
             tol.validate()?;
+        }
+        for dev in &self.local_dev_extensions {
+            dev.validate()?;
+        }
+        if !self.local_dev_extensions.is_empty()
+            && !matches!(self.scheduling, SchedulingMode::Pinned { .. })
+        {
+            return Err(ProtocolValidationError::LocalDevRequiresPinnedNode(
+                "local_dev_extensions on a session require Pinned scheduling".to_string(),
+            ));
         }
         Ok(())
     }

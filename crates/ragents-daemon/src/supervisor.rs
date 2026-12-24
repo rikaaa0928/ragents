@@ -326,7 +326,7 @@ pub fn prepare_effective_profile_config(
     }
 
     let profile_tmp_default = profile_dir.join("tmp");
-    let profile_wasm_default = profile_dir.join("wasm");
+    let profile_ext_default = profile_dir.join("extensions");
     if raw_toml.get("temp_root_dir").is_none() {
         child.temp_root_dir = profile_tmp_default.clone();
     } else {
@@ -334,7 +334,7 @@ pub fn prepare_effective_profile_config(
     }
 
     if raw_toml.get("extensions_dir").is_none() {
-        child.extensions_dir = profile_wasm_default;
+        child.extensions_dir = profile_ext_default;
     } else {
         child.extensions_dir = resolve_profile_path(&child.extensions_dir, profile_dir);
     }
@@ -343,6 +343,23 @@ pub fn prepare_effective_profile_config(
     child.parallel = Default::default();
 
     let security = &main_cfg.parallel.security;
+    if security.protect_main_config_dir {
+        let norm_ext_dir = normalize_and_resolve_workspace_path(&child.extensions_dir);
+        let norm_profile = normalize_and_resolve_workspace_path(profile_dir);
+        let main_ext_norm = normalize_and_resolve_workspace_path(&main_cfg.extensions_dir);
+        let main_cfg_norm = normalize_and_resolve_workspace_path(&default_config_dir());
+        if !norm_ext_dir.starts_with(&norm_profile)
+            || norm_ext_dir == main_ext_norm
+            || norm_ext_dir.starts_with(&main_cfg_norm)
+        {
+            return Err(format!(
+                "parallel profile '{}' extensions_dir '{}' must stay isolated inside profile directory '{}'",
+                profile_name,
+                child.extensions_dir.display(),
+                profile_dir.display()
+            ));
+        }
+    }
     if security.require_distinct_node_id {
         if child.node_id == main_cfg.node_id {
             return Err(format!(
@@ -368,10 +385,6 @@ pub fn prepare_effective_profile_config(
             "parallel profile '{}' must declare at least one no_schedule or no_execute taint",
             profile_name
         ));
-    }
-
-    if security.enforce_strict_extensions_dir {
-        child.strict_extensions_dir = true;
     }
 
     if let Some(max_runners) = security.max_concurrent_runners_limit {

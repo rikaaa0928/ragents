@@ -71,9 +71,9 @@ fn make_daemon_cfg(
         max_tool_calls_per_turn: DEFAULT_MAX_TOOL_CALLS_PER_TURN,
         default_system_prompt: format!("System prompt from {node_id}"),
         default_model: models.first().map(|s| s.to_string()),
-        temp_root_dir: temp_root,
-        extensions_dir: default_extensions_dir(),
-        strict_extensions_dir: false,
+        temp_root_dir: temp_root.clone(),
+        extensions_dir: temp_root.join("extensions"),
+        max_cached_extension_versions: 3,
         allowed_workspace_dirs: {
             let mut dirs = default_allowed_workspace_dirs();
             let env_tmp =
@@ -88,11 +88,71 @@ fn make_daemon_cfg(
         auto_discover_models: false,
         use_cluster_models: true,
         models: model_map,
-        extensions: vec![],
-        interceptors: vec![],
         default_permissions: PermissionPolicyLayer::default(),
         parallel: ParallelDaemonConfig::default(),
     }
+}
+
+fn compute_sha256_file(path: &std::path::Path) -> String {
+    use sha2::{Digest, Sha256};
+    let bytes = std::fs::read(path).expect("read wasm file");
+    let mut h = Sha256::new();
+    h.update(&bytes);
+    format!("{:x}", h.finalize())
+}
+
+async fn install_test_cluster_wasm(
+    client: &RagentsClient,
+    name: &str,
+    path: &std::path::Path,
+    config: serde_json::Value,
+    allowed_dirs: Vec<String>,
+    filter_env: Vec<String>,
+) {
+    let sha256 = compute_sha256_file(path);
+    client
+        .install_cluster_extension(&InstallClusterExtensionRequest {
+            id: CanonicalExtensionId::parse(name).unwrap(),
+            version_req: None,
+            wasm_url: Some(format!("file://{}", path.display())),
+            mirrors: vec![],
+            sha256: Some(sha256),
+            version: Some(SemVer::parse("1.0.0").unwrap()),
+            wit_version: Some("^1.0.0".to_string()),
+            enabled: Some(true),
+            config: Some(config),
+            allowed_dirs: Some(allowed_dirs),
+            filter_env: Some(filter_env),
+        })
+        .await
+        .expect("install test cluster extension");
+}
+
+fn install_test_cluster_wasm_store(
+    store: &SqliteStore,
+    name: &str,
+    path: &std::path::Path,
+    config: serde_json::Value,
+    allowed_dirs: Vec<String>,
+    filter_env: Vec<String>,
+) {
+    let sha256 = compute_sha256_file(path);
+    store
+        .upsert_cluster_extension(ClusterExtensionSpec {
+            id: CanonicalExtensionId::parse(name).unwrap(),
+            kind: ExtensionKind::SessionWasm,
+            version: SemVer::parse("1.0.0").unwrap(),
+            version_track: None,
+            wasm_url: format!("file://{}", path.display()),
+            mirrors: vec![],
+            sha256,
+            wit_version: "^1.0.0".to_string(),
+            enabled: true,
+            config,
+            allowed_dirs,
+            filter_env,
+        })
+        .expect("upsert cluster extension");
 }
 
 #[tokio::test]
@@ -143,6 +203,7 @@ async fn test_multi_daemon_floating_failover_and_context_continuity() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello turn 1")),
         })
@@ -337,20 +398,31 @@ async fn test_daemon_model_interceptor_mutates_params_headers_and_vendor_fields(
     let tmp = tempfile::tempdir().unwrap();
     let mut cfg = DaemonConfig::default_local("node_intercept", &server_url);
     cfg.temp_root_dir = tmp.path().join("tmp");
-    cfg.interceptors.push(DaemonInterceptorSpec {
-        id: "uds-model-tuner".to_string(),
-        driver: ExtensionDriverConfig::Webhook {
-            endpoint: format!("unix://{}", sock_path.display()),
-        },
-        hooks: vec![
-            DaemonHookKind::BeforeModelRequest,
-            DaemonHookKind::AfterModelResponse,
-        ],
-        priority: 10,
-        timeout_ms: 2000,
-        fail_policy: ExtensionFailPolicy::FailClosed,
-        config: serde_json::json!({}),
-    });
+    cfg.extensions_dir = tmp.path().join("extensions");
+
+    client
+        .upsert_cluster_interceptor(&UpsertClusterInterceptorRequest {
+            id: "uds-model-tuner".to_string(),
+            extension_id: None,
+            version_req: None,
+            wasm_url: None,
+            mirrors: vec![],
+            sha256: None,
+            version: None,
+            allowed_dirs: vec![],
+            webhook_endpoint: Some(format!("unix://{}", sock_path.display())),
+            hooks: vec![
+                DaemonHookKind::BeforeModelRequest,
+                DaemonHookKind::AfterModelResponse,
+            ],
+            priority: Some(10),
+            timeout_ms: Some(2000),
+            fail_policy: Some(ExtensionFailPolicy::FailClosed),
+            enabled: Some(true),
+            config: Some(serde_json::json!({})),
+        })
+        .await
+        .unwrap();
 
     let captured_ep = Arc::new(Mutex::new(None));
     let captured_json = Arc::new(Mutex::new(None));
@@ -380,6 +452,7 @@ async fn test_daemon_model_interceptor_mutates_params_headers_and_vendor_fields(
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "test model interceptor",
@@ -470,15 +543,18 @@ async fn test_background_process_lifecycle_logs_stop_and_multi_block_realtime_qu
     std::fs::create_dir_all(&ws_root).unwrap();
 
     let mut cfg = DaemonConfig::default_local("node-bg", &server_url);
+    cfg.temp_root_dir = base_tmp.join("tmp");
+    cfg.extensions_dir = base_tmp.join("extensions");
     cfg.executor_mode = ExecutorMode::Subprocess;
-    cfg.extensions.push(ExtensionSpec {
-        name: "shell".to_string(),
-        path: shell_wasm_path.to_string_lossy().to_string(),
-        enabled: true,
-        config: serde_json::json!({}),
-        allowed_dirs: vec![],
-        filter_env: vec![],
-    });
+    install_test_cluster_wasm(
+        &client,
+        "shell",
+        &shell_wasm_path,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
 
     struct BgTestBackend {
         step_counter: std::sync::atomic::AtomicUsize,
@@ -719,6 +795,7 @@ async fn test_background_process_lifecycle_logs_stop_and_multi_block_realtime_qu
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: None,
         })
@@ -1057,28 +1134,29 @@ async fn test_three_session_context_compaction_and_multi_generation_chain() {
 
     let mut cfg = DaemonConfig::default_local("node_compact", &server_url);
     cfg.temp_root_dir = tmp.path().join("tmp");
-    cfg.extensions = vec![
-        ExtensionSpec {
-            name: "file_editor".into(),
-            path: file_editor_wasm.to_string_lossy().to_string(),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
-        },
-        ExtensionSpec {
-            name: "compaction".into(),
-            path: compaction_wasm.to_string_lossy().to_string(),
-            enabled: true,
-            config: serde_json::json!({
-                "enabled": true,
-                "trigger_tokens": 400,
-                "keep_recent_tokens": 25
-            }),
-            allowed_dirs: vec![],
-            filter_env: vec![],
-        },
-    ];
+    cfg.extensions_dir = tmp.path().join("extensions");
+    install_test_cluster_wasm(
+        &client,
+        "file_editor",
+        &file_editor_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
+    install_test_cluster_wasm(
+        &client,
+        "compaction",
+        &compaction_wasm,
+        serde_json::json!({
+            "enabled": true,
+            "trigger_tokens": 400,
+            "keep_recent_tokens": 25
+        }),
+        vec![],
+        vec![],
+    )
+    .await;
 
     let daemon = AgentDaemon::new(cfg).with_model_backend(Arc::new(CompactionTestBackend {
         step: Mutex::new(0),
@@ -1106,6 +1184,7 @@ async fn test_three_session_context_compaction_and_multi_generation_chain() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Please inspect config.toml and write output_v1.txt with the initial payload.",
@@ -1374,14 +1453,16 @@ async fn test_daemon_auto_reconnect_and_session_close_process_cleanup() {
     let captured_pid = Arc::new(Mutex::new(None));
     let mut cfg = DaemonConfig::default_local("node_reconn", &server_url);
     cfg.temp_root_dir = base_tmp.join("tmp");
-    cfg.extensions = vec![ExtensionSpec {
-        name: "shell".into(),
-        path: shell_wasm.to_string_lossy().to_string(),
-        enabled: true,
-        config: serde_json::json!({}),
-        allowed_dirs: vec![],
-        filter_env: vec![],
-    }];
+    cfg.extensions_dir = base_tmp.join("extensions");
+    install_test_cluster_wasm(
+        &client,
+        "shell",
+        &shell_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
 
     let daemon = AgentDaemon::new(cfg).with_model_backend(Arc::new(ReconnectTestBackend {
         step: Mutex::new(0),
@@ -1408,6 +1489,7 @@ async fn test_daemon_auto_reconnect_and_session_close_process_cleanup() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Start session background sleep",
@@ -1637,6 +1719,7 @@ async fn test_daemon_auto_discover_models_from_v1_models_endpoint() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "hello discovered model",
@@ -1772,6 +1855,7 @@ async fn test_daemon_allowed_workspace_dirs_restriction_and_default_tmp() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: None,
         })
@@ -1800,6 +1884,7 @@ async fn test_daemon_allowed_workspace_dirs_restriction_and_default_tmp() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: None,
         })
@@ -1851,24 +1936,22 @@ async fn test_four_segment_system_prompt_ssot_permissions_and_disabled_tools() {
     cfg.executor_mode = ExecutorMode::InProcess;
     cfg.default_system_prompt = "Node Environment Prompt (macOS)".to_string();
     cfg.allowed_workspace_dirs.push(tmp.path().to_path_buf());
-    cfg.extensions = vec![
-        ExtensionSpec {
-            name: "agents_md".to_string(),
-            path: agents_md_wasm.to_string_lossy().to_string(),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
-        },
-        ExtensionSpec {
-            name: "file_editor".to_string(),
-            path: editor_wasm.to_string_lossy().to_string(),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
-        },
-    ];
+    install_test_cluster_wasm_store(
+        &store,
+        "agents_md",
+        &agents_md_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    );
+    install_test_cluster_wasm_store(
+        &store,
+        "file_editor",
+        &editor_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    );
 
     struct InspectingBackend {
         seen_instructions: Mutex<Vec<String>>,
@@ -1932,6 +2015,7 @@ async fn test_four_segment_system_prompt_ssot_permissions_and_disabled_tools() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest {
                 content: vec![openresponses_rust::MessageContent::InputText {
@@ -2193,6 +2277,7 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Investigate OOM in train_model.py",
@@ -2221,6 +2306,7 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Secret task in other workspace",
@@ -2233,6 +2319,15 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
     // 3. Create and run `sess_beta` in `ws_shared` with `session_history` extension
     let mut beta_labels = BTreeMap::new();
     beta_labels.insert("ragents.chat.agent_name".into(), "Beta".into());
+    install_test_cluster_wasm(
+        &client,
+        "session_history",
+        &session_history_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
     let created_beta = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_beta")),
@@ -2247,17 +2342,11 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
                 desired_phase: DesiredSessionPhase::Open,
                 system_prompt: Some("Beta prompt".into()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![ExtensionSpec {
-                    name: "session_history".into(),
-                    path: session_history_wasm.to_string_lossy().to_string(),
-                    enabled: true,
-                    config: serde_json::json!({}),
-                    allowed_dirs: vec![],
-                    filter_env: vec![],
-                }],
+                extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Check what Alpha found",
@@ -2446,6 +2535,7 @@ async fn test_centralized_cluster_models_direct_invocation_and_local_override() 
             default_max_output_tokens: Some(4096),
         }],
         models: BTreeMap::new(),
+        extensions: Default::default(),
     };
     let catalog = Arc::new(ClusterModelCatalog::from_config(apiserver_cfg));
     let store = SqliteStore::open_in_memory().unwrap();
@@ -2506,6 +2596,7 @@ async fn test_centralized_cluster_models_direct_invocation_and_local_override() 
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "hello cluster default",
@@ -2540,6 +2631,7 @@ async fn test_centralized_cluster_models_direct_invocation_and_local_override() 
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "hello local override",
@@ -2746,6 +2838,24 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
     let client = RagentsClient::new(server_url);
     let mut watch = client.watch_events(None, 0).await.unwrap();
 
+    install_test_cluster_wasm(
+        &client,
+        "permissions",
+        &perms_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
+    install_test_cluster_wasm(
+        &client,
+        "file_editor",
+        &file_editor_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_perm_one_shot")),
@@ -2760,27 +2870,11 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
                 desired_phase: DesiredSessionPhase::Open,
                 system_prompt: None,
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![
-                    ExtensionSpec {
-                        name: "permissions".into(),
-                        path: perms_wasm.to_string_lossy().to_string(),
-                        enabled: true,
-                        config: serde_json::json!({}),
-                        allowed_dirs: vec![],
-                        filter_env: vec![],
-                    },
-                    ExtensionSpec {
-                        name: "file_editor".into(),
-                        path: file_editor_wasm.to_string_lossy().to_string(),
-                        enabled: true,
-                        config: serde_json::json!({}),
-                        allowed_dirs: vec![],
-                        filter_env: vec![],
-                    },
-                ],
+                extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("run activation 1")),
         })
@@ -3098,6 +3192,15 @@ async fn test_concurrent_reads_same_external_dir_deduplicates_permission_ask() {
     let client = RagentsClient::new(server_url);
     let mut watch = client.watch_events(None, 0).await.unwrap();
 
+    install_test_cluster_wasm(
+        &client,
+        "file_editor",
+        &editor_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_dedup_ask")),
@@ -3112,17 +3215,11 @@ async fn test_concurrent_reads_same_external_dir_deduplicates_permission_ask() {
                 desired_phase: DesiredSessionPhase::Open,
                 system_prompt: None,
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![ExtensionSpec {
-                    name: "file_editor".into(),
-                    path: editor_wasm.to_string_lossy().into_owned(),
-                    enabled: true,
-                    config: serde_json::json!({}),
-                    allowed_dirs: vec![],
-                    filter_env: vec![],
-                }],
+                extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("read both files")),
         })
@@ -3413,6 +3510,15 @@ async fn test_allow_session_write_covers_subsequent_read_without_extra_prompt() 
     let daemon_cancel = CancellationToken::new();
     daemon.start(daemon_cancel.clone()).await.unwrap();
 
+    install_test_cluster_wasm(
+        &client,
+        "file_editor",
+        &editor_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
     let mut watch = client.watch_events(None, 0).await.unwrap();
     let created = client
         .create_session(CreateSessionRequest {
@@ -3428,17 +3534,11 @@ async fn test_allow_session_write_covers_subsequent_read_without_extra_prompt() 
                 desired_phase: DesiredSessionPhase::Open,
                 system_prompt: None,
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![ExtensionSpec {
-                    name: "file_editor".into(),
-                    path: editor_wasm.to_string_lossy().into_owned(),
-                    enabled: true,
-                    config: serde_json::json!({}),
-                    allowed_dirs: vec![],
-                    filter_env: vec![],
-                }],
+                extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "write then read external file",
@@ -3683,6 +3783,15 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
     daemon.start(daemon_cancel.clone()).await.unwrap();
 
     // Create idle session first, subscribe SSE, then enqueue initial Pending with `write` disabled
+    install_test_cluster_wasm(
+        &client,
+        "file_editor",
+        &editor_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_dual_q")),
@@ -3697,14 +3806,7 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
                 desired_phase: DesiredSessionPhase::Open,
                 system_prompt: None,
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![ExtensionSpec {
-                    name: "file_editor".into(),
-                    path: editor_wasm.to_string_lossy().into_owned(),
-                    enabled: true,
-                    config: serde_json::json!({}),
-                    allowed_dirs: vec![],
-                    filter_env: vec![],
-                }],
+                extensions: vec![],
                 permissions: PermissionPolicyLayer {
                     file_write: Some(RuleSet {
                         allow: Some(vec![".".into()]),
@@ -3715,6 +3817,7 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
                 },
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: None,
         })
@@ -3825,14 +3928,15 @@ async fn test_session_background_process_api_list_and_manual_stop_across_idle_ac
     );
     cfg.executor_mode = ExecutorMode::Subprocess;
     cfg.allowed_workspace_dirs.push(ws_root.clone());
-    cfg.extensions.push(ExtensionSpec {
-        name: "shell".to_string(),
-        path: shell_wasm_path.to_string_lossy().to_string(),
-        enabled: true,
-        config: serde_json::json!({}),
-        allowed_dirs: vec![],
-        filter_env: vec![],
-    });
+    install_test_cluster_wasm(
+        &client,
+        "shell",
+        &shell_wasm_path,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
 
     struct StartOneBgBackend {
         step: std::sync::atomic::AtomicUsize,
@@ -3898,6 +4002,7 @@ async fn test_session_background_process_api_list_and_manual_stop_across_idle_ac
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("launch bg")),
         })
@@ -4102,6 +4207,24 @@ async fn permission_deny_with_optional_message_reaches_events_and_tools() {
     let client = RagentsClient::new(server_url);
     let mut watch = client.watch_events(None, 0).await.unwrap();
 
+    install_test_cluster_wasm(
+        &client,
+        "permissions",
+        &perms_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
+    install_test_cluster_wasm(
+        &client,
+        "file_editor",
+        &file_editor_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_deny_msg")),
@@ -4116,27 +4239,11 @@ async fn permission_deny_with_optional_message_reaches_events_and_tools() {
                 desired_phase: DesiredSessionPhase::Open,
                 system_prompt: Some("System".into()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![
-                    ExtensionSpec {
-                        name: "permissions".into(),
-                        path: perms_wasm.to_string_lossy().into(),
-                        enabled: true,
-                        config: serde_json::json!({}),
-                        allowed_dirs: vec![],
-                        filter_env: vec![],
-                    },
-                    ExtensionSpec {
-                        name: "file_editor".into(),
-                        path: file_editor_wasm.to_string_lossy().into(),
-                        enabled: true,
-                        config: serde_json::json!({}),
-                        allowed_dirs: vec![],
-                        filter_env: vec![],
-                    },
-                ],
+                extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("test deny msg")),
         })
@@ -4292,7 +4399,7 @@ async fn test_recent_three_ancestor_session_tmp_dirs_e2e() {
             BTreeMap::new(),
             vec!["gpt-4.1".to_string()],
             Some("gpt-4.1".to_string()),
-            vec!["file_editor".to_string()],
+            vec![],
             4,
             30_000,
         )
@@ -4306,6 +4413,15 @@ async fn test_recent_three_ancestor_session_tmp_dirs_e2e() {
     let server_url = format!("http://{addr}");
     let client = RagentsClient::new(server_url.clone());
 
+    install_test_cluster_wasm(
+        &client,
+        "file_editor",
+        &file_editor_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
     let mk_spec = |sources: Vec<SessionSource>| SessionSpec {
         scheduling: SchedulingMode::Pinned {
             node_id: NodeId::new("node_anc_e2e"),
@@ -4316,17 +4432,11 @@ async fn test_recent_three_ancestor_session_tmp_dirs_e2e() {
         desired_phase: DesiredSessionPhase::Open,
         system_prompt: Some("System".into()),
         model: Some(ModelRequestSpec::new("gpt-4.1")),
-        extensions: vec![ExtensionSpec {
-            name: "file_editor".into(),
-            path: file_editor_wasm.to_string_lossy().into(),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
-        }],
+        extensions: vec![],
         permissions: PermissionPolicyLayer::default(),
         extra_tmp_dirs: vec![],
         tolerations: vec![],
+        local_dev_extensions: vec![],
     };
 
     for (idx, sid) in anc_ids.iter().enumerate() {
@@ -4602,6 +4712,15 @@ async fn test_deny_on_ask_prevents_interactive_wait() {
     daemon.start(daemon_cancel.clone()).await.unwrap();
 
     let mut watch = client.watch_events(None, 0).await.unwrap();
+    install_test_cluster_wasm(
+        &client,
+        "file_editor",
+        &file_editor_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_doa")),
@@ -4616,20 +4735,14 @@ async fn test_deny_on_ask_prevents_interactive_wait() {
                 desired_phase: DesiredSessionPhase::Open,
                 system_prompt: None,
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![ExtensionSpec {
-                    name: "file_editor".into(),
-                    path: file_editor_wasm.to_string_lossy().into(),
-                    enabled: true,
-                    config: serde_json::json!({}),
-                    allowed_dirs: vec![],
-                    filter_env: vec![],
-                }],
+                extensions: vec![],
                 permissions: PermissionPolicyLayer {
                     deny_on_ask: Some(true),
                     ..Default::default()
                 },
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "try reading outside",
@@ -4666,71 +4779,44 @@ async fn test_deny_on_ask_prevents_interactive_wait() {
 }
 
 #[test]
-fn test_strict_extensions_dir_isolates_wasm_resolution() {
+fn test_parallel_profile_isolates_extensions_dir_and_config_dir() {
     let tmp = tempfile::tempdir().unwrap();
-    let ext_dir = tmp.path().join("profile_wasm");
-    let other_dir = tmp.path().join("other_wasm");
-    std::fs::create_dir_all(&ext_dir).unwrap();
-    std::fs::create_dir_all(&other_dir).unwrap();
-    let other_wasm = other_dir.join("ragent_other_extension.wasm");
-    std::fs::write(&other_wasm, b"fake").unwrap();
+    let root = tmp.path().join("profiles");
+    let prof = root.join("exp-iso");
+    std::fs::create_dir_all(&prof).unwrap();
+    std::fs::write(
+        prof.join("daemon.toml"),
+        r#"
+node_id = "exp-iso-node"
+extensions_dir = "../../escape-attempt"
 
-    let mut cfg = make_daemon_cfg(
-        "node_strict_ext",
+[[taints]]
+key = "ragents.io/parallel"
+value = "exp-iso"
+effect = "no_schedule"
+"#,
+    )
+    .unwrap();
+
+    let mut main_cfg = make_daemon_cfg(
+        "main-iso",
         "http://127.0.0.1:8080",
         vec!["gpt-4.1"],
-        tmp.path().join("tmp"),
+        tmp.path().join("main-tmp"),
     );
-    cfg.extensions_dir = ext_dir.clone();
-    cfg.strict_extensions_dir = true;
+    main_cfg.parallel.enabled = true;
+    main_cfg.parallel.trusted_roots = vec![root.clone()];
 
-    // Session passing an arbitrary absolute path outside `extensions_dir` must be forced back
-    // inside `extensions_dir` and disabled when missing!
-    let sess = Session {
-        metadata: ObjectMeta::new("sess_strict", ResourceVersion::new(1)),
-        spec: SessionSpec {
-            scheduling: SchedulingMode::Floating {
-                node_selector: BTreeMap::new(),
-            },
-            sources: vec![],
-            producer: None,
-            desired_phase: DesiredSessionPhase::Open,
-            system_prompt: None,
-            model: Some(ModelRequestSpec::new("gpt-4.1")),
-            extensions: vec![ExtensionSpec {
-                name: "other".into(),
-                path: other_wasm.to_string_lossy().into_owned(),
-                enabled: true,
-                config: serde_json::json!({}),
-                allowed_dirs: vec![],
-                filter_env: vec![],
-            }],
-            permissions: PermissionPolicyLayer::default(),
-            extra_tmp_dirs: vec![],
-            tolerations: vec![],
-        },
-        status: SessionStatus::initial(None, 0),
-    };
-    let act = Activation {
-        metadata: ObjectMeta::new("act_strict", ResourceVersion::new(1)),
-        spec: ActivationSpec {
-            session_id: SessionId::new("sess_strict"),
-            submission_kind: SubmissionKind::Normal,
-            input: vec![],
-            model_override: None,
-            tool_policy: QueueToolPolicy::default(),
-            desired_phase: DesiredActivationPhase::Running,
-            interaction_responses: BTreeMap::new(),
-        },
-        status: ActivationStatus::initial_queued(),
-    };
-    let (rev, _, _) = cfg.merge_for_activation(&sess, &act).unwrap();
-    assert_eq!(rev.extensions.len(), 1);
-    assert_eq!(
-        rev.extensions[0].path,
-        ext_dir
-            .join("ragent_other_extension.wasm")
-            .to_string_lossy()
+    let err = crate::supervisor::prepare_effective_profile_config(
+        &main_cfg,
+        "exp-iso",
+        &std::fs::canonicalize(&prof).unwrap(),
+        &[],
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("must stay isolated inside profile directory"),
+        "unexpected error: {err}"
     );
 }
 
@@ -4770,7 +4856,6 @@ async fn test_parallel_supervisor_security_ceiling_and_lifecycle() {
         security: ParallelSecurityCeiling {
             require_distinct_node_id: true,
             require_taint: true,
-            enforce_strict_extensions_dir: true,
             protect_main_config_dir: true,
             max_concurrent_runners_limit: Some(2),
             allowed_workspace_roots: vec![trusted_root.clone()],
@@ -4834,7 +4919,10 @@ effect = "no_schedule"
     )
     .unwrap();
     assert_eq!(prepared.effective_config.max_concurrent_runners, 2);
-    assert!(prepared.effective_config.strict_extensions_dir);
+    assert_eq!(
+        prepared.effective_config.extensions_dir,
+        std::fs::canonicalize(&prof_ok).unwrap().join("extensions")
+    );
     assert_eq!(
         prepared.effective_config.server_url,
         "https://apiserver.example.test"
@@ -4992,37 +5080,22 @@ fn test_parallel_profile_toml_serialization_without_explicit_config_tables() {
         prof.join("tmp"),
     );
     scaffold.models.clear();
+    scaffold.extensions_dir = default_extensions_dir();
     scaffold.taints.push(Taint::new(
         "ragents.io/parallel",
         Some("exp-toml".to_string()),
         TaintEffect::NoSchedule,
     ));
-    let mut rendered = toml::to_string_pretty(&scaffold).unwrap();
+    let rendered = toml::to_string_pretty(&scaffold).unwrap();
     assert!(
-        !rendered.contains("extensions = []"),
+        !rendered.contains("[[extensions]]"),
         "rendered:\n{rendered}"
     );
     assert!(
-        !rendered.contains("interceptors = []"),
+        !rendered.contains("[[interceptors]]"),
         "rendered:\n{rendered}"
     );
     assert!(!rendered.contains("[parallel]"), "rendered:\n{rendered}");
-
-    // Appending [[extensions]] and [[interceptors]] without `config = {}` must parse & re-serialize cleanly
-    rendered.push_str(
-        r#"
-[[extensions]]
-name = "shell"
-enabled = true
-
-[[interceptors]]
-id = "rsi-webhook"
-driver = "webhook"
-endpoint = "http://127.0.0.1:8787/hook"
-hooks = ["before_model_request", "after_model_response"]
-fail_policy = "fail_open"
-"#,
-    );
     std::fs::write(prof.join("daemon.toml"), &rendered).unwrap();
 
     let mut main_cfg = make_daemon_cfg(
@@ -5041,15 +5114,13 @@ fail_policy = "fail_open"
         &[],
     )
     .unwrap();
-    assert_eq!(prepared.effective_config.interceptors.len(), 1);
-    assert_eq!(
-        prepared.effective_config.interceptors[0].config,
-        serde_json::json!({})
-    );
     let effective_toml = toml::to_string_pretty(&prepared.effective_config).unwrap();
     let reparsed: DaemonConfig = toml::from_str(&effective_toml).unwrap();
-    assert_eq!(reparsed.interceptors.len(), 1);
-    assert_eq!(reparsed.extensions.len(), 1);
+    assert_eq!(reparsed.max_cached_extension_versions, 3);
+    assert_eq!(
+        reparsed.extensions_dir,
+        std::fs::canonicalize(&prof).unwrap().join("extensions")
+    );
 }
 
 #[tokio::test]
@@ -5151,18 +5222,20 @@ async fn test_cross_activation_usage_anchor_and_image_compaction_rollover() {
 
     let mut cfg = DaemonConfig::default_local("node_anchor_compact", &server_url);
     cfg.temp_root_dir = tmp.path().join("tmp");
-    cfg.extensions = vec![ExtensionSpec {
-        name: "compaction".into(),
-        path: compaction_wasm.to_string_lossy().to_string(),
-        enabled: true,
-        config: serde_json::json!({
+    cfg.extensions_dir = tmp.path().join("extensions");
+    install_test_cluster_wasm(
+        &client,
+        "compaction",
+        &compaction_wasm,
+        serde_json::json!({
             "enabled": true,
             "trigger_tokens": 400,
             "keep_recent_tokens": 20
         }),
-        allowed_dirs: vec![],
-        filter_env: vec![],
-    }];
+        vec![],
+        vec![],
+    )
+    .await;
 
     let daemon = AgentDaemon::new(cfg).with_model_backend(Arc::new(AnchorCompactionBackend {
         step: Mutex::new(0),
@@ -5190,6 +5263,7 @@ async fn test_cross_activation_usage_anchor_and_image_compaction_rollover() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest {
                 content: vec![
@@ -5372,6 +5446,7 @@ async fn test_daemon_fetches_context_with_daemon_only_token_scope() {
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
                 tolerations: vec![],
+                local_dev_extensions: vec![],
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "verify daemon scope",
@@ -5432,4 +5507,392 @@ max_tool_calls_per_turn = 0
     let parsed_unlimited: DaemonConfig = toml::from_str(unlimited_toml).unwrap();
     assert_eq!(parsed_unlimited.max_tool_calls_per_turn, 0);
     assert_eq!(parsed_unlimited.effective_max_tool_calls_per_turn(), None);
+}
+
+#[tokio::test]
+async fn test_extension_cache_manager_sha256_mirrors_and_gc_pins() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src_dir = tmp.path().join("sources");
+    std::fs::create_dir_all(&src_dir).unwrap();
+
+    let v1_bytes = b"wasm-blob-v1.0.0";
+    let v2_bytes = b"wasm-blob-v1.1.0";
+    let v3_bytes = b"wasm-blob-v1.2.0";
+    let v4_bytes = b"wasm-blob-v2.0.0";
+    let bad_bytes = b"tampered-wasm-blob";
+
+    let p_v1 = src_dir.join("v1.wasm");
+    let p_v2 = src_dir.join("v2.wasm");
+    let p_v3 = src_dir.join("v3.wasm");
+    let p_v4 = src_dir.join("v4.wasm");
+    let p_bad = src_dir.join("bad.wasm");
+    std::fs::write(&p_v1, v1_bytes).unwrap();
+    std::fs::write(&p_v2, v2_bytes).unwrap();
+    std::fs::write(&p_v3, v3_bytes).unwrap();
+    std::fs::write(&p_v4, v4_bytes).unwrap();
+    std::fs::write(&p_bad, bad_bytes).unwrap();
+
+    let sha1 = compute_sha256_file(&p_v1);
+    let sha2 = compute_sha256_file(&p_v2);
+    let sha3 = compute_sha256_file(&p_v3);
+    let sha4 = compute_sha256_file(&p_v4);
+
+    let cache = crate::extension_cache::ExtensionCacheManager::new(tmp.path().join("cache"), 2);
+    let shell_id = CanonicalExtensionId::parse("shell").unwrap();
+
+    // Primary serves tampered bytes -> mirror fallback succeeds!
+    let art1 = ResolvedExtensionArtifact {
+        id: shell_id.clone(),
+        kind: ExtensionKind::SessionWasm,
+        version: SemVer::parse("1.0.0").unwrap(),
+        wasm_url: format!("file://{}", p_bad.display()),
+        mirrors: vec![format!("file://{}", p_v1.display())],
+        sha256: sha1.clone(),
+    };
+    let blob1 = cache.ensure_artifact(&art1).await.unwrap();
+    assert_eq!(blob1, cache.blob_path_for_sha(&sha1));
+    assert_eq!(std::fs::read(&blob1).unwrap(), v1_bytes);
+
+    // Pin v1 under an active activation, then sync v2, v3, and desired v4
+    let _pin_guard =
+        cache.acquire_activation_pins(&ActivationId::new("act_active"), vec![sha1.clone()]);
+    for (ver, p, sha) in [("1.1.0", &p_v2, &sha2), ("1.2.0", &p_v3, &sha3)] {
+        cache
+            .ensure_artifact(&ResolvedExtensionArtifact {
+                id: shell_id.clone(),
+                kind: ExtensionKind::SessionWasm,
+                version: SemVer::parse(ver).unwrap(),
+                wasm_url: format!("file://{}", p.display()),
+                mirrors: vec![],
+                sha256: sha.clone(),
+            })
+            .await
+            .unwrap();
+    }
+
+    cache
+        .sync_artifacts(&[ResolvedExtensionArtifact {
+            id: shell_id.clone(),
+            kind: ExtensionKind::SessionWasm,
+            version: SemVer::parse("2.0.0").unwrap(),
+            wasm_url: format!("file://{}", p_v4.display()),
+            mirrors: vec![],
+            sha256: sha4.clone(),
+        }])
+        .await;
+
+    assert!(
+        cache.blob_path_for_sha(&sha1).is_file(),
+        "active pin must not be GC'd"
+    );
+    assert!(
+        cache.blob_path_for_sha(&sha4).is_file(),
+        "desired blob must be kept"
+    );
+    assert!(
+        cache.blob_path_for_sha(&sha3).is_file(),
+        "newest inactive v1.2.0 must be kept"
+    );
+    assert!(
+        cache.blob_path_for_sha(&sha2).is_file(),
+        "2nd inactive v1.1.0 must be kept"
+    );
+
+    drop(_pin_guard);
+    cache.gc_old_versions();
+    assert!(
+        !cache.blob_path_for_sha(&sha1).exists(),
+        "unpinned oldest v1.0.0 should now be evicted"
+    );
+    assert!(cache.blob_path_for_sha(&sha4).is_file());
+    assert!(cache.blob_path_for_sha(&sha3).is_file());
+    assert!(cache.blob_path_for_sha(&sha2).is_file());
+}
+
+#[tokio::test]
+async fn test_extension_cache_rollback_to_cached_version_updates_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let p_v1 = tmp.path().join("shell-1.0.0.wasm");
+    let p_v2 = tmp.path().join("shell-2.0.0.wasm");
+    std::fs::write(&p_v1, b"wasm-bytes-v1").unwrap();
+    std::fs::write(&p_v2, b"wasm-bytes-v2").unwrap();
+
+    let sha_v1 = compute_sha256_file(&p_v1);
+    let sha_v2 = compute_sha256_file(&p_v2);
+    let shell_id = CanonicalExtensionId::parse("shell").unwrap();
+
+    let cache = crate::extension_cache::ExtensionCacheManager::new(tmp.path().join("cache"), 3);
+
+    let art_v1 = ResolvedExtensionArtifact {
+        id: shell_id.clone(),
+        kind: ExtensionKind::SessionWasm,
+        version: SemVer::parse("1.0.0").unwrap(),
+        wasm_url: format!("file://{}", p_v1.display()),
+        mirrors: vec![],
+        sha256: sha_v1.clone(),
+    };
+    let art_v2 = ResolvedExtensionArtifact {
+        id: shell_id.clone(),
+        kind: ExtensionKind::SessionWasm,
+        version: SemVer::parse("2.0.0").unwrap(),
+        wasm_url: format!("file://{}", p_v2.display()),
+        mirrors: vec![],
+        sha256: sha_v2.clone(),
+    };
+
+    // Install 1.0.0 -> upgrade to 2.0.0
+    cache.sync_artifacts(&[art_v1.clone()]).await;
+    let st_v1 = cache.statuses();
+    assert_eq!(st_v1.len(), 1);
+    assert_eq!(st_v1[0].version, "1.0.0");
+    assert_eq!(st_v1[0].sha256, sha_v1);
+    assert_eq!(st_v1[0].state, NodeExtensionState::Ready);
+
+    cache.sync_artifacts(&[art_v2]).await;
+    let st_v2 = cache.statuses();
+    assert_eq!(st_v2.len(), 1);
+    assert_eq!(st_v2[0].version, "2.0.0");
+    assert_eq!(st_v2[0].sha256, sha_v2);
+    assert_eq!(st_v2[0].state, NodeExtensionState::Ready);
+
+    // Rollback to already-cached 1.0.0: statuses & resolved path MUST switch back to 1.0.0!
+    cache.sync_artifacts(&[art_v1]).await;
+    let st_rb = cache.statuses();
+    assert_eq!(st_rb.len(), 1);
+    assert_eq!(st_rb[0].version, "1.0.0");
+    assert_eq!(st_rb[0].sha256, sha_v1);
+    assert_eq!(st_rb[0].state, NodeExtensionState::Ready);
+    assert!(st_rb[0].error.is_none());
+    assert_eq!(
+        cache.resolve_node_extension_wasm("shell"),
+        Ok(cache.blob_path_for_sha(&sha_v1))
+    );
+}
+
+#[tokio::test]
+async fn test_session_extension_hot_reload_at_activation_boundary_without_interrupting_inflight() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let editor_wasm = manifest_dir.join(
+        "../../extensions/file_editor/target/wasm32-wasip2/release/ragent_file_editor_extension.wasm",
+    );
+    let shell_wasm = manifest_dir
+        .join("../../extensions/shell/target/wasm32-wasip2/release/ragent_shell_extension.wasm");
+    if !editor_wasm.exists() || !shell_wasm.exists() {
+        return;
+    }
+
+    let store = SqliteStore::open_in_memory().unwrap();
+    let state = ApiServerState::new(store.clone(), 5_000);
+    let s_cancel = CancellationToken::new();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = serve_tcp(listener, state, s_cancel.clone()).await.unwrap();
+    let server_url = format!("http://{addr}");
+    let client = RagentsClient::new(server_url.clone());
+
+    install_test_cluster_wasm(
+        &client,
+        "file_editor",
+        &editor_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
+
+    let act1_entered_tx = Arc::new(tokio::sync::Notify::new());
+    let allow_act1_finish_tx = Arc::new(tokio::sync::Notify::new());
+    let seen_tools: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+    struct BoundaryBackend {
+        step: std::sync::atomic::AtomicUsize,
+        act1_entered: Arc<tokio::sync::Notify>,
+        allow_act1_finish: Arc<tokio::sync::Notify>,
+        seen_tools: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+    #[async_trait]
+    impl ModelBackend for BoundaryBackend {
+        async fn create_response(
+            &self,
+            _endpoint: &ModelEndpointConfig,
+            request: CreateResponseBody,
+        ) -> Result<ResponseResource, CoreError> {
+            let names: Vec<String> = request
+                .tools
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|t| match t {
+                    openresponses_rust::Tool::Function { name, .. } => Some(name),
+                    _ => None,
+                })
+                .collect();
+            self.seen_tools.lock().unwrap().push(names);
+            let n = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                self.act1_entered.notify_one();
+                self.allow_act1_finish.notified().await;
+            }
+            Ok(make_openresponses_resource(
+                &format!("resp_hr_{n}"),
+                "gpt-4.1",
+                vec![Item::assistant_message(format!("done_{n}"))],
+                None,
+            ))
+        }
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut cfg = make_daemon_cfg(
+        "node_hr",
+        &server_url,
+        vec!["gpt-4.1"],
+        tmp.path().join("d"),
+    );
+    cfg.executor_mode = ExecutorMode::InProcess;
+    cfg.allowed_workspace_dirs.push(ws.clone());
+
+    let daemon = AgentDaemon::new(cfg).with_model_backend(Arc::new(BoundaryBackend {
+        step: std::sync::atomic::AtomicUsize::new(0),
+        act1_entered: act1_entered_tx.clone(),
+        allow_act1_finish: allow_act1_finish_tx.clone(),
+        seen_tools: seen_tools.clone(),
+    }));
+    let d_cancel = CancellationToken::new();
+    daemon.start(d_cancel.clone()).await.unwrap();
+
+    let mut watch = client.watch_events(None, 0).await.unwrap();
+    let created = client
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_hot_reload")),
+            labels: BTreeMap::new(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Pinned {
+                    node_id: NodeId::new("node_hr"),
+                    workspace_path: ws,
+                },
+                sources: vec![],
+                producer: None,
+                desired_phase: DesiredSessionPhase::Open,
+                system_prompt: None,
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![],
+                permissions: PermissionPolicyLayer::default(),
+                extra_tmp_dirs: vec![],
+                tolerations: vec![],
+                local_dev_extensions: vec![],
+            },
+            initial_message: Some(EnqueueSessionMessageRequest::from_text("act 1")),
+        })
+        .await
+        .unwrap();
+    let sess_id = SessionId::new(created.session.metadata.id);
+    let act1 = created.spawned_activation_id.unwrap();
+
+    act1_entered_tx.notified().await;
+
+    install_test_cluster_wasm(
+        &client,
+        "shell",
+        &shell_wasm,
+        serde_json::json!({}),
+        vec![],
+        vec![],
+    )
+    .await;
+
+    allow_act1_finish_tx.notify_one();
+    while let Some(Ok(env)) = watch.next().await {
+        if env.activation_id.as_ref() == Some(&act1)
+            && matches!(env.event, SessionEvent::ActivationCompleted { .. })
+        {
+            break;
+        }
+    }
+
+    let enq2 = client
+        .enqueue_session_message(
+            &sess_id,
+            QueueKind::Pending,
+            EnqueueSessionMessageRequest::from_text("act 2"),
+        )
+        .await
+        .unwrap();
+    let act2 = enq2.spawned_activation_id.unwrap();
+    while let Some(Ok(env)) = watch.next().await {
+        if env.activation_id.as_ref() == Some(&act2) {
+            match env.event {
+                SessionEvent::ActivationCompleted { .. } => break,
+                SessionEvent::ActivationFailed { error, .. } => panic!("act2 failed: {error}"),
+                _ => {}
+            }
+        }
+    }
+
+    let tools_history = seen_tools.lock().unwrap();
+    assert_eq!(tools_history.len(), 2);
+    assert!(!tools_history[0].contains(&"shell".to_string()));
+    assert!(tools_history[1].contains(&"shell".to_string()));
+
+    d_cancel.cancel();
+    s_cancel.cancel();
+}
+
+#[tokio::test]
+async fn test_local_dev_extensions_hot_debug_skips_cache_and_sha256() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let editor_wasm = manifest_dir.join(
+        "../../extensions/file_editor/target/wasm32-wasip2/release/ragent_file_editor_extension.wasm",
+    );
+    if !editor_wasm.exists() {
+        return;
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dev_dir = tmp.path().join("my_dev_ext");
+    std::fs::create_dir_all(&dev_dir).unwrap();
+    std::fs::copy(
+        &editor_wasm,
+        dev_dir.join("ragent_file_editor_extension.wasm"),
+    )
+    .unwrap();
+    std::fs::write(
+        dev_dir.join("ragent-ext.toml"),
+        r#"
+[package]
+name = "file_editor"
+version = "0.1.0"
+kind = "session_wasm"
+wasm_file = "ragent_file_editor_extension.wasm"
+"#,
+    )
+    .unwrap();
+
+    let cache = crate::extension_cache::ExtensionCacheManager::new(tmp.path().join("cache"), 3);
+    let eff = EffectiveExtensionSpec {
+        id: CanonicalExtensionId::local_dev("my_editor").unwrap(),
+        source: ExtensionArtifactSource::LocalDev {
+            dir: dev_dir.clone(),
+        },
+        enabled: true,
+        config: serde_json::json!({}),
+        allowed_dirs: vec![],
+        filter_env: vec![],
+    };
+    let (resolved, _guard) = cache
+        .resolve_effective_extensions(&[eff], &ActivationId::new("act_local_dev"))
+        .await
+        .unwrap();
+    assert_eq!(resolved.len(), 1);
+    assert_eq!(
+        resolved[0].path,
+        dev_dir
+            .join("ragent_file_editor_extension.wasm")
+            .to_string_lossy()
+    );
+    assert!(resolved[0].sha256.is_empty());
+    assert!(
+        cache.list_cached_entries().is_empty(),
+        "local_dev must NOT enter global cache"
+    );
 }

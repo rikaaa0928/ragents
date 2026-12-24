@@ -59,6 +59,81 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ApiserverInstallExtensionConfig {
+    pub id: ragents_protocol::CanonicalExtensionId,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub wasm_url: Option<String>,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub wit_version: Option<String>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub config: Option<serde_json::Value>,
+    #[serde(default)]
+    pub allowed_dirs: Option<Vec<String>>,
+    #[serde(default)]
+    pub filter_env: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ApiserverInstallInterceptorConfig {
+    pub id: String,
+    #[serde(default)]
+    pub extension_id: Option<ragents_protocol::CanonicalExtensionId>,
+    #[serde(default)]
+    pub version: Option<String>,
+    #[serde(default)]
+    pub wasm_url: Option<String>,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+    #[serde(default)]
+    pub sha256: Option<String>,
+    #[serde(default)]
+    pub allowed_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub webhook_endpoint: Option<String>,
+    #[serde(default)]
+    pub hooks: Vec<ragents_protocol::DaemonHookKind>,
+    #[serde(default)]
+    pub priority: Option<i32>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub fail_policy: Option<ragents_protocol::ExtensionFailPolicy>,
+    #[serde(default)]
+    pub enabled: Option<bool>,
+    #[serde(default)]
+    pub config: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ApiserverExtensionsConfig {
+    #[serde(default)]
+    pub repo_collections: Vec<String>,
+    #[serde(default)]
+    pub repositories: Vec<ragents_protocol::ExtensionRepoEntry>,
+    #[serde(default)]
+    pub install: Vec<ApiserverInstallExtensionConfig>,
+    #[serde(default)]
+    pub interceptors: Vec<ApiserverInstallInterceptorConfig>,
+}
+
+impl ApiserverExtensionsConfig {
+    pub fn is_empty(&self) -> bool {
+        self.repo_collections.is_empty()
+            && self.repositories.is_empty()
+            && self.install.is_empty()
+            && self.interceptors.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ApiserverConfig {
     #[serde(default = "default_true")]
@@ -69,6 +144,8 @@ pub struct ApiserverConfig {
     pub providers: Vec<ApiserverProviderConfig>,
     #[serde(default)]
     pub models: BTreeMap<String, ApiserverModelConfig>,
+    #[serde(default)]
+    pub extensions: ApiserverExtensionsConfig,
 }
 
 impl Default for ApiserverConfig {
@@ -78,6 +155,7 @@ impl Default for ApiserverConfig {
             default_model: None,
             providers: Vec::new(),
             models: BTreeMap::new(),
+            extensions: ApiserverExtensionsConfig::default(),
         }
     }
 }
@@ -273,6 +351,10 @@ impl ClusterModelCatalog {
 
     pub fn from_env() -> Self {
         Self::from_config(ApiserverConfig::load_from_env())
+    }
+
+    pub fn extensions_config(&self) -> &ApiserverExtensionsConfig {
+        &self.config.extensions
     }
 
     pub fn effective_default_model(&self) -> Option<String> {

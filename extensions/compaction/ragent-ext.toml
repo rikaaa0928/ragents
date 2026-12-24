@@ -1,0 +1,11 @@
+[package]
+name = "compaction"
+version = "0.1.0"
+kind = "session_wasm"
+wit_version = "^1.0.0"
+description = "Automatic context compaction and rollover continuation across long-running sessions"
+wasm_file = "target/wasm32-wasip2/release/ragent_compaction_extension.wasm"
+
+[defaults]
+enabled = true
+config = { enabled = true, trigger_tokens = 400000, keep_recent_tokens = 64000, reserve_tokens = 8192 }

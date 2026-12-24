@@ -677,8 +677,64 @@ write_apiserver_toml() {
         done
       fi
     fi
+
+    printf '\n[[extensions.repositories]]\n'
+    printf 'name = "default"\n'
+    printf 'index_url = "https://rikaaa0928.github.io/ragents/index.json"\n'
+    printf 'enabled = true\n'
+
+    local ext wasm_local wasm_source_url sha
+    for ext in "${RUNTIME_EXTENSIONS[@]}"; do
+      wasm_local="${wasm_dir_host}/ragent_${ext}_extension.wasm"
+      wasm_source_url="file://${wasm_dir_runtime}/ragent_${ext}_extension.wasm"
+      sha=$(sha256_of_file "$wasm_local")
+      printf '\n[[extensions.install]]\n'
+      printf 'id = "%s"\n' "$ext"
+      printf 'version = "0.1.0"\n'
+      printf 'wasm_url = "%s"\n' "$(toml_escape "$wasm_source_url")"
+      printf 'sha256 = "%s"\n' "$sha"
+      printf 'enabled = true\n'
+      case "$ext" in
+        shell)
+          printf 'config = { default_timeout_seconds = %s, max_output_lines = 2000, max_output_bytes = 51200 }\n' "$shell_timeout"
+          ;;
+        image_viewer)
+          printf 'config = { max_file_size_bytes = 20971520, max_decode_pixels = 64000000, max_output_bytes = 5242880, max_images_per_turn = 16 }\n'
+          ;;
+        agents_md)
+          printf 'config = { filenames = ["AGENTS.md", "CLAUDE.md"] }\n'
+          ;;
+        skills)
+          if [ ${#skills_allowed_arr[@]} -gt 0 ]; then
+            printf 'allowed_dirs = %s\n' "$(format_toml_string_array "${skills_allowed_arr[@]}")"
+          fi
+          if [ ${#skills_dirs_arr[@]} -gt 0 ]; then
+            printf 'config = { include_workspace = true, include_global = %s, skill_dirs = %s }\n' \
+              "$include_global_skills" "$(format_toml_string_array "${skills_dirs_arr[@]}")"
+          else
+            printf 'config = { include_workspace = true, include_global = %s }\n' "$include_global_skills"
+          fi
+          ;;
+        compaction)
+          printf 'config = { enabled = true, trigger_tokens = %s, keep_recent_tokens = %s, reserve_tokens = 8192 }\n' \
+            "$compaction_trigger" "$compaction_keep"
+          ;;
+        *)
+          printf 'config = {}\n'
+          ;;
+      esac
+    done
   } > "$out_path"
   chmod 0600 "$out_path"
+}
+
+sha256_of_file() {
+  local f="$1"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "$f" | awk '{print $1}'
+  else
+    shasum -a 256 "$f" | awk '{print $1}'
+  fi
 }
 
 format_toml_string_array() {
@@ -809,6 +865,7 @@ write_daemon_toml() {
     fi
     printf 'temp_root_dir = "%s"\n' "$(toml_escape "$temp_root_dir")"
     printf 'extensions_dir = "%s"\n' "$(toml_escape "$extensions_dir")"
+    printf 'max_cached_extension_versions = 3\n'
     if [ ${#allowed_ws_arr[@]} -gt 0 ]; then
       printf 'allowed_workspace_dirs = %s\n' "$(format_toml_string_array "${allowed_ws_arr[@]}")"
     else
@@ -816,60 +873,6 @@ write_daemon_toml() {
     fi
     printf 'use_cluster_models = true\n'
     printf 'auto_discover_models = %s\n' "$auto_discover"
-
-    printf '\n[[extensions]]\n'
-    printf 'name = "shell"\n'
-    printf 'path = "%s"\n' "$(toml_escape "${extensions_dir}/ragent_shell_extension.wasm")"
-    printf 'enabled = true\n'
-    printf 'config = { default_timeout_seconds = %s, max_output_lines = 2000, max_output_bytes = 51200 }\n' "$shell_timeout"
-
-    printf '\n[[extensions]]\n'
-    printf 'name = "file_editor"\n'
-    printf 'path = "%s"\n' "$(toml_escape "${extensions_dir}/ragent_file_editor_extension.wasm")"
-    printf 'enabled = true\n'
-
-    printf '\n[[extensions]]\n'
-    printf 'name = "image_viewer"\n'
-    printf 'path = "%s"\n' "$(toml_escape "${extensions_dir}/ragent_image_viewer_extension.wasm")"
-    printf 'enabled = true\n'
-    printf 'config = { max_file_size_bytes = 20971520, max_decode_pixels = 64000000, max_output_bytes = 5242880, max_images_per_turn = 16 }\n'
-
-    printf '\n[[extensions]]\n'
-    printf 'name = "agents_md"\n'
-    printf 'path = "%s"\n' "$(toml_escape "${extensions_dir}/ragent_agents_md_extension.wasm")"
-    printf 'enabled = true\n'
-    printf 'config = { filenames = ["AGENTS.md", "CLAUDE.md"] }\n'
-
-    printf '\n[[extensions]]\n'
-    printf 'name = "skills"\n'
-    printf 'path = "%s"\n' "$(toml_escape "${extensions_dir}/ragent_skills_extension.wasm")"
-    printf 'enabled = true\n'
-    if [ ${#skills_allowed_arr[@]} -gt 0 ]; then
-      printf 'allowed_dirs = %s\n' "$(format_toml_string_array "${skills_allowed_arr[@]}")"
-    fi
-    if [ ${#skills_dirs_arr[@]} -gt 0 ]; then
-      printf 'config = { include_workspace = true, include_global = %s, skill_dirs = %s }\n' \
-        "$include_global_skills" "$(format_toml_string_array "${skills_dirs_arr[@]}")"
-    else
-      printf 'config = { include_workspace = true, include_global = %s }\n' "$include_global_skills"
-    fi
-
-    printf '\n[[extensions]]\n'
-    printf 'name = "compaction"\n'
-    printf 'path = "%s"\n' "$(toml_escape "${extensions_dir}/ragent_compaction_extension.wasm")"
-    printf 'enabled = true\n'
-    printf 'config = { enabled = true, trigger_tokens = %s, keep_recent_tokens = %s, reserve_tokens = 8192 }\n' \
-      "$compaction_trigger" "$compaction_keep"
-
-    printf '\n[[extensions]]\n'
-    printf 'name = "session_history"\n'
-    printf 'path = "%s"\n' "$(toml_escape "${extensions_dir}/ragent_session_history_extension.wasm")"
-    printf 'enabled = true\n'
-
-    printf '\n[[extensions]]\n'
-    printf 'name = "permissions"\n'
-    printf 'path = "%s"\n' "$(toml_escape "${extensions_dir}/ragent_permissions_extension.wasm")"
-    printf 'enabled = true\n'
 
     print_toml_rule_section "file_read" "$eff_fr_default" "$fr_allow_csv" "$eff_fr_deny"
     print_toml_rule_section "file_write" "$eff_fw_default" "$fw_allow_csv" "$eff_fw_deny"
@@ -1231,9 +1234,10 @@ main() {
   local config_dir="${data_dir}/config"
   local host_db_dir="${data_dir}/data"
   local host_tmp_dir="${data_dir}/tmp"
+  local host_ext_cache_dir="${data_dir}/extensions"
 
-  mkdir -p "$download_dir" "$config_dir" "$host_db_dir" "$host_tmp_dir"
-  chmod 0700 "$config_dir" "$host_db_dir" "$host_tmp_dir" 2>/dev/null || true
+  mkdir -p "$download_dir" "$config_dir" "$host_db_dir" "$host_tmp_dir" "$host_ext_cache_dir"
+  chmod 0700 "$config_dir" "$host_db_dir" "$host_tmp_dir" "$host_ext_cache_dir" 2>/dev/null || true
 
   download_and_verify_asset "$repo" "$tag" "$bin_archive" "$download_dir" "$force_download"
   download_and_verify_asset "$repo" "$tag" "$wasm_archive" "$download_dir" "$force_download"
@@ -1242,13 +1246,14 @@ main() {
   local apiserver_toml="${config_dir}/apiserver.toml"
   local daemon_toml="${config_dir}/daemon.toml"
 
-  local runtime_extensions_dir runtime_temp_root runtime_server_url
+  local runtime_extensions_dir runtime_wasm_dir runtime_temp_root runtime_server_url
   local runtime_allowed_ws_csv=""
   local runtime_skills_csv=""
   local container_mounts=()
 
   if [ "$use_container" = "true" ]; then
-    runtime_extensions_dir="/etc/ragents/wasm"
+    runtime_extensions_dir="/var/lib/ragents/extensions"
+    runtime_wasm_dir="/etc/ragents/wasm"
     runtime_temp_root="/var/lib/ragents/tmp"
     if [ "$container_network" = "host" ]; then
       runtime_server_url="http://${bind_addr}"
@@ -1256,7 +1261,8 @@ main() {
       runtime_server_url="http://127.0.0.1:${container_port}"
     fi
   else
-    runtime_extensions_dir="$wasm_dir"
+    runtime_extensions_dir="$host_ext_cache_dir"
+    runtime_wasm_dir="$wasm_dir"
     runtime_temp_root="$host_tmp_dir"
     runtime_server_url="http://${bind_addr}"
   fi
@@ -1322,6 +1328,20 @@ main() {
   if [ -n "$custom_apiserver_config" ]; then
     apiserver_toml=$(abs_file_path "$custom_apiserver_config")
   else
+    local wasm_dir_host="$wasm_dir"
+    local wasm_dir_runtime="$runtime_wasm_dir"
+    local skills_allowed_arr=()
+    if [ "$include_global_skills" = "true" ]; then
+      if [ "$use_container" = "true" ]; then
+        skills_allowed_arr+=("/root/.agents/skills")
+      else
+        skills_allowed_arr+=("~/.agents/skills")
+      fi
+    fi
+    local skills_dirs_arr=("${runtime_skills_list[@]+"${runtime_skills_list[@]}"}")
+    for sd in "${skills_dirs_arr[@]+"${skills_dirs_arr[@]}"}"; do
+      skills_allowed_arr+=("$sd")
+    done
     write_apiserver_toml \
       "$apiserver_toml" \
       "$auto_discover_models" \
@@ -1476,6 +1496,7 @@ main() {
   run_args+=(
     -v "${bin_dir}:/opt/ragents/bin:ro"
     -v "${wasm_dir}:/etc/ragents/wasm:ro"
+    -v "${host_ext_cache_dir}:/var/lib/ragents/extensions"
     -v "${apiserver_toml}:/etc/ragents/config/apiserver.toml:ro"
     -v "${daemon_toml}:/etc/ragents/config/daemon.toml:ro"
     -v "${host_db_dir}:/var/lib/ragents/data"

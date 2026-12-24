@@ -39,7 +39,7 @@ pub(crate) async fn handle_refresh_models(
     State(state): State<ApiServerState>,
     headers: HeaderMap,
 ) -> Result<Json<ClusterModelsResponse>, ApiError> {
-    state
+    let principal = state
         .extensions
         .authenticate(
             AuthScope::ClientHttp,
@@ -48,6 +48,7 @@ pub(crate) async fn handle_refresh_models(
             &headers,
         )
         .await?;
+    require_non_agent_principal(&principal)?;
     let catalog = state
         .model_catalog
         .refresh(Some(&state.store))
@@ -84,7 +85,7 @@ pub(crate) async fn handle_patch_node(
     Path(node_id): Path<String>,
     Json(patch): Json<PatchNodeSpecRequest>,
 ) -> Result<Json<Node>, ApiError> {
-    state
+    let principal = state
         .extensions
         .authenticate(
             AuthScope::ClientHttp,
@@ -93,9 +94,320 @@ pub(crate) async fn handle_patch_node(
             &headers,
         )
         .await?;
+    require_non_agent_principal(&principal)?;
+    let ext_changed = patch.extra_extensions.is_some()
+        || patch.extension_overrides.is_some()
+        || patch.extra_interceptors.is_some()
+        || patch.interceptor_overrides.is_some();
     let id = NodeId::new(node_id);
     let updated = state.store.patch_node(&id, patch)?;
+    if ext_changed {
+        state.broadcast_extension_sync();
+    }
     Ok(Json(updated))
+}
+
+fn require_non_agent_principal(principal: &Principal) -> Result<(), ApiError> {
+    if principal.roles.iter().any(|r| r == "agent") {
+        return Err(StoreError::Forbidden(
+            "agent callers cannot invoke cluster, node, or session write endpoints".to_string(),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+pub(crate) async fn handle_list_public_extensions(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ClusterExtensionPublicInfo>>, ApiError> {
+    state
+        .extensions
+        .authenticate(AuthScope::ClientHttp, "GET", "/api/v1/extensions", &headers)
+        .await?;
+    Ok(Json(state.store.list_public_cluster_extensions()?))
+}
+
+pub(crate) async fn handle_get_cluster_extensions(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+) -> Result<Json<ClusterExtensionsSnapshot>, ApiError> {
+    let principal = state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "GET",
+            "/api/v1/cluster/extensions",
+            &headers,
+        )
+        .await?;
+    require_non_agent_principal(&principal)?;
+    Ok(Json(state.store.get_cluster_extensions_snapshot()?))
+}
+
+pub(crate) async fn handle_install_cluster_extension(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Json(req): Json<InstallClusterExtensionRequest>,
+) -> Result<Json<InstallClusterExtensionResponse>, ApiError> {
+    let principal = state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "POST",
+            "/api/v1/cluster/extensions/install",
+            &headers,
+        )
+        .await?;
+    require_non_agent_principal(&principal)?;
+    let resp = state
+        .extension_catalog
+        .install_extension(&state.store, req)
+        .await?;
+    state.broadcast_extension_sync();
+    Ok(Json(resp))
+}
+
+pub(crate) async fn handle_upgrade_cluster_extensions(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Json(req): Json<UpgradeClusterExtensionRequest>,
+) -> Result<Json<UpgradeClusterExtensionResponse>, ApiError> {
+    let principal = state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "POST",
+            "/api/v1/cluster/extensions/upgrade",
+            &headers,
+        )
+        .await?;
+    require_non_agent_principal(&principal)?;
+    let resp = state
+        .extension_catalog
+        .upgrade_extensions(&state.store, req)
+        .await?;
+    if !resp.upgraded.is_empty() {
+        state.broadcast_extension_sync();
+    }
+    Ok(Json(resp))
+}
+
+pub(crate) async fn handle_patch_cluster_extension(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Path(ext_id): Path<String>,
+    Json(patch): Json<PatchClusterExtensionRequest>,
+) -> Result<Json<ClusterExtensionSpec>, ApiError> {
+    let principal = state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "PATCH",
+            &format!("/api/v1/cluster/extensions/{ext_id}"),
+            &headers,
+        )
+        .await?;
+    require_non_agent_principal(&principal)?;
+    let id = CanonicalExtensionId::parse(&ext_id)
+        .map_err(|e| ApiError::Store(StoreError::Validation(e)))?;
+    let (spec, _) = state.store.patch_cluster_extension(&id, patch)?;
+    state.broadcast_extension_sync();
+    Ok(Json(spec))
+}
+
+pub(crate) async fn handle_delete_cluster_extension(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Path(ext_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "DELETE",
+            &format!("/api/v1/cluster/extensions/{ext_id}"),
+            &headers,
+        )
+        .await?;
+    require_non_agent_principal(&principal)?;
+    let id = CanonicalExtensionId::parse(&ext_id)
+        .map_err(|e| ApiError::Store(StoreError::Validation(e)))?;
+    let (deleted, revision) = state.store.delete_cluster_extension(&id)?;
+    if deleted {
+        state.broadcast_extension_sync();
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "deleted": deleted,
+        "revision": revision,
+    })))
+}
+
+pub(crate) async fn handle_list_extension_repos(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<ExtensionRepoEntry>>, ApiError> {
+    let principal = state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "GET",
+            "/api/v1/cluster/extensions/repositories",
+            &headers,
+        )
+        .await?;
+    require_non_agent_principal(&principal)?;
+    Ok(Json(state.store.list_extension_repos()?))
+}
+
+pub(crate) async fn handle_upsert_extension_repo(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertExtensionRepoRequest>,
+) -> Result<Json<Vec<ExtensionRepoEntry>>, ApiError> {
+    let principal = state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "POST",
+            "/api/v1/cluster/extensions/repositories",
+            &headers,
+        )
+        .await?;
+    require_non_agent_principal(&principal)?;
+    let repos = state.store.upsert_extension_repo(ExtensionRepoEntry {
+        name: req.name,
+        index_url: req.index_url,
+        enabled: req.enabled,
+    })?;
+    Ok(Json(repos))
+}
+
+pub(crate) async fn handle_rename_extension_repo(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+    Json(req): Json<RenameExtensionRepoRequest>,
+) -> Result<Json<Vec<ExtensionRepoEntry>>, ApiError> {
+    let principal = state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "PATCH",
+            &format!("/api/v1/cluster/extensions/repositories/{name}"),
+            &headers,
+        )
+        .await?;
+    require_non_agent_principal(&principal)?;
+    Ok(Json(
+        state.store.rename_extension_repo(&name, &req.new_name)?,
+    ))
+}
+
+pub(crate) async fn handle_delete_extension_repo(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "DELETE",
+            &format!("/api/v1/cluster/extensions/repositories/{name}"),
+            &headers,
+        )
+        .await?;
+    require_non_agent_principal(&principal)?;
+    let deleted = state.store.delete_extension_repo(&name)?;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "deleted": deleted,
+    })))
+}
+
+pub(crate) async fn handle_import_repo_collection(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Json(req): Json<ImportRepoCollectionRequest>,
+) -> Result<Json<Vec<ExtensionRepoEntry>>, ApiError> {
+    let principal = state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "POST",
+            "/api/v1/cluster/extensions/repositories/import-collection",
+            &headers,
+        )
+        .await?;
+    require_non_agent_principal(&principal)?;
+    let collection = if let Some(coll) = req.collection {
+        coll
+    } else if let Some(url) = req.collection_url {
+        state.extension_catalog.fetch_collection(&url).await?
+    } else {
+        return Err(ApiError::Http(
+            StatusCode::BAD_REQUEST,
+            "import-collection requires either 'collection' or 'collection_url'".to_string(),
+        ));
+    };
+    let repos = state
+        .store
+        .import_repo_collection(collection, req.replace)?;
+    Ok(Json(repos))
+}
+
+pub(crate) async fn handle_upsert_cluster_interceptor(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Json(req): Json<UpsertClusterInterceptorRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "POST",
+            "/api/v1/cluster/interceptors",
+            &headers,
+        )
+        .await?;
+    require_non_agent_principal(&principal)?;
+    let (interceptor, revision) = state
+        .extension_catalog
+        .upsert_interceptor(&state.store, req)
+        .await?;
+    state.broadcast_extension_sync();
+    Ok(Json(serde_json::json!({
+        "interceptor": interceptor,
+        "revision": revision,
+    })))
+}
+
+pub(crate) async fn handle_delete_cluster_interceptor(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Path(ic_id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let principal = state
+        .extensions
+        .authenticate(
+            AuthScope::ClientHttp,
+            "DELETE",
+            &format!("/api/v1/cluster/interceptors/{ic_id}"),
+            &headers,
+        )
+        .await?;
+    require_non_agent_principal(&principal)?;
+    let (deleted, revision) = state.store.delete_cluster_interceptor(&ic_id)?;
+    if deleted {
+        state.broadcast_extension_sync();
+    }
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "deleted": deleted,
+        "revision": revision,
+    })))
 }
 
 pub(crate) async fn handle_delete_node(
@@ -103,7 +415,7 @@ pub(crate) async fn handle_delete_node(
     headers: HeaderMap,
     Path(node_id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state
+    let principal = state
         .extensions
         .authenticate(
             AuthScope::ClientHttp,
@@ -112,6 +424,7 @@ pub(crate) async fn handle_delete_node(
             &headers,
         )
         .await?;
+    require_non_agent_principal(&principal)?;
     let id = NodeId::new(node_id);
     let deleted = state.store.delete_node(&id)?;
     if let Some(peer) = state
@@ -134,7 +447,7 @@ pub(crate) async fn handle_node_extension_call(
     Path(node_id): Path<String>,
     Json(req): Json<NodeExtensionCallRequest>,
 ) -> Result<Json<NodeExtensionCallResponse>, ApiError> {
-    state
+    let principal = state
         .extensions
         .authenticate(
             AuthScope::ClientHttp,
@@ -143,6 +456,7 @@ pub(crate) async fn handle_node_extension_call(
             &headers,
         )
         .await?;
+    require_non_agent_principal(&principal)?;
     let id = NodeId::new(node_id);
     let _node = state
         .store
@@ -329,7 +643,7 @@ pub(crate) async fn handle_stop_session_process(
     headers: HeaderMap,
     Path((session_id, process_id)): Path<(String, String)>,
 ) -> Result<Json<StopSessionProcessResponse>, ApiError> {
-    state
+    let principal = state
         .extensions
         .authenticate(
             AuthScope::ClientHttp,
@@ -338,6 +652,7 @@ pub(crate) async fn handle_stop_session_process(
             &headers,
         )
         .await?;
+    require_non_agent_principal(&principal)?;
 
     let sid = SessionId::new(session_id);
     let session = state
@@ -438,10 +753,11 @@ pub(crate) async fn handle_create_session(
     headers: HeaderMap,
     Json(req): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<CreateSessionResponse>), ApiError> {
-    state
+    let principal = state
         .extensions
         .authenticate(AuthScope::ClientHttp, "POST", "/api/v1/sessions", &headers)
         .await?;
+    require_non_agent_principal(&principal)?;
     let (resp, _) = state.store.create_session(req)?;
     Ok((StatusCode::CREATED, Json(resp)))
 }
@@ -486,7 +802,7 @@ pub(crate) async fn handle_patch_session(
     Path(session_id): Path<String>,
     Json(patch): Json<PatchSessionSpecRequest>,
 ) -> Result<Json<Session>, ApiError> {
-    state
+    let principal = state
         .extensions
         .authenticate(
             AuthScope::ClientHttp,
@@ -495,6 +811,7 @@ pub(crate) async fn handle_patch_session(
             &headers,
         )
         .await?;
+    require_non_agent_principal(&principal)?;
     let id = SessionId::new(session_id);
     let session = state.store.patch_session(&id, patch)?;
     Ok(Json(session))
@@ -603,7 +920,7 @@ pub(crate) async fn handle_enqueue_session_message(
     Path((session_id, queue_kind_str)): Path<(String, String)>,
     Json(req): Json<EnqueueSessionMessageRequest>,
 ) -> Result<(StatusCode, Json<EnqueueSessionMessageResponse>), ApiError> {
-    state
+    let principal = state
         .extensions
         .authenticate(
             AuthScope::ClientHttp,
@@ -612,6 +929,7 @@ pub(crate) async fn handle_enqueue_session_message(
             &headers,
         )
         .await?;
+    require_non_agent_principal(&principal)?;
     let queue_kind = QueueKind::parse(&queue_kind_str).ok_or_else(|| {
         (
             StatusCode::BAD_REQUEST,
@@ -647,7 +965,7 @@ pub(crate) async fn handle_withdraw_session_queue_message(
     headers: HeaderMap,
     Path((session_id, target)): Path<(String, String)>,
 ) -> Result<Json<WithdrawSessionQueueMessageResponse>, ApiError> {
-    state
+    let principal = state
         .extensions
         .authenticate(
             AuthScope::ClientHttp,
@@ -656,6 +974,7 @@ pub(crate) async fn handle_withdraw_session_queue_message(
             &headers,
         )
         .await?;
+    require_non_agent_principal(&principal)?;
     let message_id: i64 = target.parse().map_err(|_| {
         (
             StatusCode::BAD_REQUEST,
@@ -674,7 +993,7 @@ pub(crate) async fn handle_resume_session(
     headers: HeaderMap,
     Path(session_id): Path<String>,
 ) -> Result<(StatusCode, Json<ResumeSessionResponse>), ApiError> {
-    state
+    let principal = state
         .extensions
         .authenticate(
             AuthScope::ClientHttp,
@@ -683,6 +1002,7 @@ pub(crate) async fn handle_resume_session(
             &headers,
         )
         .await?;
+    require_non_agent_principal(&principal)?;
     let id = SessionId::new(session_id);
     let (resp, _) = state.store.resume_session(&id)?;
     Ok((StatusCode::CREATED, Json(resp)))
@@ -716,7 +1036,7 @@ pub(crate) async fn handle_patch_activation(
     Path(activation_id): Path<String>,
     Json(patch): Json<PatchActivationSpecRequest>,
 ) -> Result<Json<Activation>, ApiError> {
-    state
+    let principal = state
         .extensions
         .authenticate(
             AuthScope::ClientHttp,
@@ -725,6 +1045,7 @@ pub(crate) async fn handle_patch_activation(
             &headers,
         )
         .await?;
+    require_non_agent_principal(&principal)?;
     let id = ActivationId::new(activation_id);
     let outcome = state.store.patch_activation(&id, patch)?;
     Ok(Json(outcome.activation))

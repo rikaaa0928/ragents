@@ -11,6 +11,16 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
+pub struct NodeRegistrationReply {
+    pub lease_ttl_ms: u64,
+    pub resource_version: ResourceVersion,
+    pub node_spec: NodeSpec,
+    pub cluster_default_model: Option<String>,
+    pub effective_interceptors: Vec<ResolvedInterceptorSpec>,
+    pub cluster_artifacts: Vec<ResolvedExtensionArtifact>,
+}
+
+#[derive(Debug, Clone)]
 pub enum DaemonPushEvent {
     DispatchActivation {
         session: Box<Session>,
@@ -20,6 +30,11 @@ pub enum DaemonPushEvent {
         node_spec: Box<NodeSpec>,
         cluster_default_model: Option<String>,
         cluster_model_provider: Option<ResolvedModelProvider>,
+        effective_extensions: Vec<EffectiveExtensionSpec>,
+    },
+    SyncClusterExtensions {
+        revision: u64,
+        artifacts: Vec<ResolvedExtensionArtifact>,
     },
     ReconcileActivation {
         session_id: SessionId,
@@ -311,7 +326,7 @@ impl DaemonTunnelHandle {
         labels: BTreeMap<String, String>,
         supported_models: Vec<String>,
         default_model: Option<String>,
-        installed_extensions: Vec<String>,
+        installed_extensions: Vec<NodeExtensionStatus>,
         max_concurrent_runners: u32,
     ) -> Result<(u64, ResourceVersion), ClientError> {
         let mut default_dirs = vec!["/tmp".to_string()];
@@ -344,7 +359,7 @@ impl DaemonTunnelHandle {
         labels: BTreeMap<String, String>,
         supported_models: Vec<String>,
         default_model: Option<String>,
-        installed_extensions: Vec<String>,
+        installed_extensions: Vec<NodeExtensionStatus>,
         allowed_workspace_dirs: Vec<String>,
         max_concurrent_runners: u32,
     ) -> Result<(u64, ResourceVersion), ClientError> {
@@ -378,7 +393,7 @@ impl DaemonTunnelHandle {
         default_model: Option<String>,
         default_system_prompt: Option<String>,
         default_permissions: PermissionPolicyLayer,
-        installed_extensions: Vec<String>,
+        installed_extensions: Vec<NodeExtensionStatus>,
         allowed_workspace_dirs: Vec<String>,
         max_concurrent_runners: u32,
     ) -> Result<(u64, ResourceVersion, NodeSpec), ClientError> {
@@ -412,7 +427,7 @@ impl DaemonTunnelHandle {
         default_model: Option<String>,
         default_system_prompt: Option<String>,
         default_permissions: PermissionPolicyLayer,
-        installed_extensions: Vec<String>,
+        installed_extensions: Vec<NodeExtensionStatus>,
         allowed_workspace_dirs: Vec<String>,
         max_concurrent_runners: u32,
         running_activation_ids: Option<Vec<ActivationId>>,
@@ -450,7 +465,7 @@ impl DaemonTunnelHandle {
         default_model: Option<String>,
         default_system_prompt: Option<String>,
         default_permissions: PermissionPolicyLayer,
-        installed_extensions: Vec<String>,
+        installed_extensions: Vec<NodeExtensionStatus>,
         allowed_workspace_dirs: Vec<String>,
         max_concurrent_runners: u32,
         running_activation_ids: Option<Vec<ActivationId>>,
@@ -489,11 +504,57 @@ impl DaemonTunnelHandle {
         default_model: Option<String>,
         default_system_prompt: Option<String>,
         default_permissions: PermissionPolicyLayer,
-        installed_extensions: Vec<String>,
+        installed_extensions: Vec<NodeExtensionStatus>,
         allowed_workspace_dirs: Vec<String>,
         max_concurrent_runners: u32,
         running_activation_ids: Option<Vec<ActivationId>>,
     ) -> Result<(u64, ResourceVersion, NodeSpec, Option<String>), ClientError> {
+        let reply = self
+            .register_node_full(
+                node_id,
+                hostname,
+                os,
+                arch,
+                labels,
+                taints,
+                local_models,
+                use_cluster_models,
+                default_model,
+                default_system_prompt,
+                default_permissions,
+                installed_extensions,
+                allowed_workspace_dirs,
+                max_concurrent_runners,
+                running_activation_ids,
+            )
+            .await?;
+        Ok((
+            reply.lease_ttl_ms,
+            reply.resource_version,
+            reply.node_spec,
+            reply.cluster_default_model,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_node_full(
+        &self,
+        node_id: NodeId,
+        hostname: String,
+        os: String,
+        arch: String,
+        labels: BTreeMap<String, String>,
+        taints: Vec<Taint>,
+        local_models: Vec<String>,
+        use_cluster_models: bool,
+        default_model: Option<String>,
+        default_system_prompt: Option<String>,
+        default_permissions: PermissionPolicyLayer,
+        installed_extensions: Vec<NodeExtensionStatus>,
+        allowed_workspace_dirs: Vec<String>,
+        max_concurrent_runners: u32,
+        running_activation_ids: Option<Vec<ActivationId>>,
+    ) -> Result<NodeRegistrationReply, ClientError> {
         let request_id = format!("req_{}", Uuid::now_v7());
         let resp = self
             .call(DaemonToServerMessage::RegisterNode {
@@ -522,13 +583,17 @@ impl DaemonTunnelHandle {
                 resource_version,
                 node_spec,
                 cluster_default_model,
+                effective_interceptors,
+                cluster_artifacts,
                 ..
-            } => Ok((
+            } => Ok(NodeRegistrationReply {
                 lease_ttl_ms,
                 resource_version,
                 node_spec,
                 cluster_default_model,
-            )),
+                effective_interceptors,
+                cluster_artifacts,
+            }),
             ServerToDaemonMessage::Ack {
                 ok: false, error, ..
             } => Err(ClientError::Tunnel(
@@ -652,6 +717,23 @@ impl DaemonTunnelHandle {
         running_activation_ids: Option<Vec<ActivationId>>,
         timeout: std::time::Duration,
     ) -> impl std::future::Future<Output = Result<ResourceVersion, ClientError>> + Send {
+        self.start_heartbeat_with_extensions_timeout(
+            node_id,
+            active_runners,
+            running_activation_ids,
+            None,
+            timeout,
+        )
+    }
+
+    pub fn start_heartbeat_with_extensions_timeout(
+        &self,
+        node_id: NodeId,
+        active_runners: u32,
+        running_activation_ids: Option<Vec<ActivationId>>,
+        installed_extensions: Option<Vec<NodeExtensionStatus>>,
+        timeout: std::time::Duration,
+    ) -> impl std::future::Future<Output = Result<ResourceVersion, ClientError>> + Send {
         let request_id = format!("req_{}", Uuid::now_v7());
         let prepared = self.enqueue_single_call(
             request_id.clone(),
@@ -660,6 +742,7 @@ impl DaemonTunnelHandle {
                 node_id,
                 active_runners,
                 running_activation_ids,
+                installed_extensions,
             },
         );
         async move {
@@ -1245,6 +1328,7 @@ pub async fn connect_daemon_tunnel_with_token(
                     node_spec,
                     cluster_default_model,
                     cluster_model_provider,
+                    effective_extensions,
                 } => {
                     let _ = push_tx.send(DaemonPushEvent::DispatchActivation {
                         session,
@@ -1254,6 +1338,16 @@ pub async fn connect_daemon_tunnel_with_token(
                         node_spec,
                         cluster_default_model,
                         cluster_model_provider,
+                        effective_extensions,
+                    });
+                }
+                ServerToDaemonMessage::SyncClusterExtensions {
+                    revision,
+                    artifacts,
+                } => {
+                    let _ = push_tx.send(DaemonPushEvent::SyncClusterExtensions {
+                        revision,
+                        artifacts,
                     });
                 }
                 ServerToDaemonMessage::ReconcileActivation {

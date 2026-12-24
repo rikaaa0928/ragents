@@ -42,7 +42,7 @@ pub trait DaemonInterceptor: Send + Sync {
 - **权限裁决链（`evaluate_permission`）**：位于本地策略校验与人工审批之前。首个返回非 `Abstain`（`Allow` / `Deny` / `Ask`）的拦截器直接截断后续评估。
 
 ### 1.2 声明式驱动：`ConfiguredDaemonInterceptor`
-运维人员可在 `daemon.toml` 的 `[[interceptors]]` 中零编码配置拦截器（`DaemonInterceptorSpec`），通过 `ControlPluginRunner`（`crates/ragents-core/src/control_plugin.rs`）支持两种运行时驱动：
+运维人员可在 `apiserver.toml` `[extensions.interceptors]`（或集群/节点 API）中集中声明拦截器（`ClusterInterceptorSpec` / `ResolvedInterceptorSpec`，不再配置在 `daemon.toml`），`ragents-daemon` 在启动 `RegisterNode` 时同步拉取并校验 `.wasm` 制品后构建 `DaemonInterceptorChain`，通过 `ControlPluginRunner`（`crates/ragents-core/src/control_plugin.rs`）支持两种运行时驱动：
 - **`driver = "wasm"`**：加载 Wasmtime Component（`.wasm` / `.cwasm`），传入 `ControlHookInvocation { hook_name, plugin_config, payload }`，支持直接返回 `ControlHookResult` 或标准 `ragent-extension` `{ "action": "continue", "payload": ... }`。
 - **`driver = "webhook"`**：支持 `http://`、`https://`（HTTP POST JSON）以及 `unix://` / `unix:`（UDS 单行 NDJSON 请求/响应）。
 
@@ -73,11 +73,11 @@ pub trait DaemonInterceptor: Send + Sync {
 
 ---
 
-## 2. 会话扩展挂载解析（`ExtensionSpec`）
+## 2. 会话扩展挂载解析（`EffectiveExtensionSpec` → `ExtensionSpec`）
 
-`ragents-daemon` 在启动及 `DispatchActivation` 时负责解析 `[[extensions]]` 配置与来自 `SessionSpec` 的覆盖项：
-- **本地路径映射**：基于 `daemon.toml` 中的 `extensions_dir` 自动把扩展短名 `<name>` 解析为 `ragent_<name>_extension.wasm` 或 `<name>.wasm`；本地 `.wasm` 路径仅由节点本地决定。
-- **配置融合规则**：控制面 `SessionSpec.extensions` 中的 `enabled` 与 `config` 与节点本地 `[[extensions]]` 合并；敏感密钥本地配置不会反向污染 `ConfigRevision`。
+`ragents-api-server` 在 `DispatchActivation` 时将三层配置（Cluster → Node → Session/Agent）合并为 `Vec<EffectiveExtensionSpec>`（携带锁定 `version`、`wasm_url`/`mirrors`、`sha256`、合并后的 `config`/`allowed_dirs`/`filter_env` 以及 `local:<ext>` 热调试路径）；`ragents-daemon` 的 `ExtensionCacheManager` 负责本地落盘解析与激活期保护：
+- **本地内容寻址缓存**：从 `wasm_url`/`mirrors` 下载并校验 `sha256`，写入 `<extensions_dir>/blobs/<sha256>.wasm`；每次激活通过 `ActivationExtensionGuard` 锁定活跃版本防止并发 GC 驱逐，保留激活/期望版本及每 ID 最多 `max_cached_extension_versions`（默认 `3`）个历史版本。
+- **本地热调试（`local:<ext>`）**：仅 `Pinned` 会话允许在 `local_dev_extensions` 中声明本地构建目录，跳过 `sha256` 与全局缓存直连加载。
 - **环境变量隔离（`filter_env`）**：收集已启用扩展声明的 `filter_env` 精确变量名与 `*` 通配模式，在启动 `ragents-core-worker` 及子进程前从环境剥离。
 
 ---
@@ -88,7 +88,7 @@ pub trait DaemonInterceptor: Send + Sync {
 
 ```rust
 pub struct NodeExtensionCallRequest {
-    pub extension: String,          // 插件名或相对路径，经 config.resolve_extension_wasm_path 解析
+    pub extension: String,          // 规范扩展 ID（如 "chatroom:chatroom"），经 ExtensionCacheManager::resolve_node_extension_wasm 解析
     pub config: serde_json::Value,  // 初始化配置及目录控制键
     pub payload: serde_json::Value, // 透传给 hook="node.call" 的业务载荷
 }

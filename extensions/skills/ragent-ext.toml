@@ -1,0 +1,14 @@
+[package]
+name = "skills"
+version = "0.1.0"
+kind = "session_wasm"
+wit_version = "^1.0.0"
+description = "Discovers and loads SKILL.md agent skill bundles"
+wasm_file = "target/wasm32-wasip2/release/ragent_skills_extension.wasm"
+
+[defaults]
+enabled = true
+config = { include_workspace = true, include_global = false }
+
+[security.permissions_hint]
+allowed_dirs = ["~/.agents/skills"]

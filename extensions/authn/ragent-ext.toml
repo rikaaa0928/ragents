@@ -1,0 +1,11 @@
+[package]
+name = "authn"
+version = "0.1.0"
+kind = "session_wasm"
+wit_version = "^1.0.0"
+description = "Example WASM authentication extension for ragents-apiserver"
+wasm_file = "target/wasm32-wasip2/release/ragent_authn_extension.wasm"
+
+[defaults]
+enabled = false
+config = {}
