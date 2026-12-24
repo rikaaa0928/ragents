@@ -1910,6 +1910,8 @@ async fn test_extension_registry_pinning_upgrade_and_three_tier_activation_merge
             name: "default".to_string(),
             index_url,
             enabled: true,
+            allow: vec![],
+            deny: vec![],
         })
         .unwrap();
 
@@ -2426,4 +2428,146 @@ async fn test_seed_extensions_from_apiserver_config_and_interceptors() {
     assert_eq!(artifacts.len(), 1);
     assert_eq!(artifacts[0].id.name, "guard");
     assert_eq!(artifacts[0].sha256, "d".repeat(64));
+}
+
+#[tokio::test]
+async fn test_extension_repo_allow_deny_filters_install_upgrade_seed_and_http() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (index_url, _coll_url) = write_mock_registry_files(tmp.path());
+
+    // 1. ApiserverConfig TOML parsing supports allow / deny on [[extensions.repositories]]
+    let cfg_path = tmp.path().join("apiserver.toml");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+auto_discover_models = false
+
+[[extensions.repositories]]
+name = "default"
+index_url = "{index_url}"
+enabled = true
+allow = ["sh*", "guard"]
+deny = ["guard"]
+
+[[extensions.install]]
+id = "shell"
+version = "1.0.0"
+"#
+        ),
+    )
+    .unwrap();
+    let cfg = ApiserverConfig::load_from_file(&cfg_path).unwrap();
+    assert_eq!(cfg.extensions.repositories[0].allow, vec!["sh*", "guard"]);
+    assert_eq!(cfg.extensions.repositories[0].deny, vec!["guard"]);
+
+    // 2. Seed succeeds for `shell` (matched by "sh*" and not in deny)
+    let store = SqliteStore::open_in_memory().unwrap();
+    let catalog = ClusterExtensionCatalog::new();
+    catalog
+        .seed_from_config(&cfg.extensions, &store)
+        .await
+        .unwrap();
+
+    // 3. `guard` interceptor is in both allow and deny -> deny wins -> rejected
+    let denied_ic = catalog
+        .upsert_interceptor(
+            &store,
+            UpsertClusterInterceptorRequest {
+                id: "guard".to_string(),
+                extension_id: Some(CanonicalExtensionId::parse("guard").unwrap()),
+                hooks: vec![DaemonHookKind::EvaluatePermission],
+                ..Default::default()
+            },
+        )
+        .await;
+    assert!(matches!(
+        denied_ic,
+        Err(ExtensionCatalogError::BadRequest(ref msg)) if msg.contains("allow/deny filter")
+    ));
+
+    // 4. Narrowing repo allowlist to exclude `shell` skips it during upgrade_extensions
+    store
+        .upsert_extension_repo(ExtensionRepoEntry {
+            name: "default".to_string(),
+            index_url: index_url.clone(),
+            enabled: true,
+            allow: vec!["guard".to_string()],
+            deny: vec![],
+        })
+        .unwrap();
+    let up = catalog
+        .upgrade_extensions(
+            &store,
+            UpgradeClusterExtensionRequest {
+                id: None,
+                allow_major: None,
+                to_latest: true,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(up.upgraded.is_empty());
+    assert!(up
+        .skipped
+        .iter()
+        .any(|s| s.contains("shell") && s.contains("allow/deny filter")));
+
+    // 5. HTTP API persists and returns allow / deny on repository upsert & collection import
+    let state = ApiServerState::new(store, 30_000);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let addr = crate::server::serve_tcp(listener, state, cancel.clone())
+        .await
+        .unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let upsert_resp = http
+        .post(format!("{base}/api/v1/cluster/extensions/repositories"))
+        .json(&UpsertExtensionRepoRequest {
+            name: "custom".to_string(),
+            index_url: index_url.clone(),
+            enabled: true,
+            allow: vec!["shell".to_string(), "file_*".to_string()],
+            deny: vec!["file_bad".to_string()],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(upsert_resp.status(), reqwest::StatusCode::OK);
+    let repos: Vec<ExtensionRepoEntry> = upsert_resp.json().await.unwrap();
+    let custom = repos.iter().find(|r| r.name == "custom").unwrap();
+    assert_eq!(custom.allow, vec!["shell", "file_*"]);
+    assert_eq!(custom.deny, vec!["file_bad"]);
+
+    // Verify GET returns the persisted allow / deny lists
+    let list_repos: Vec<ExtensionRepoEntry> = http
+        .get(format!("{base}/api/v1/cluster/extensions/repositories"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let custom_listed = list_repos.iter().find(|r| r.name == "custom").unwrap();
+    assert_eq!(custom_listed.allow, vec!["shell", "file_*"]);
+    assert_eq!(custom_listed.deny, vec!["file_bad"]);
+
+    // Verify invalid filter pattern is rejected via HTTP 400
+    let bad_resp = http
+        .post(format!("{base}/api/v1/cluster/extensions/repositories"))
+        .json(&UpsertExtensionRepoRequest {
+            name: "custom".to_string(),
+            index_url,
+            enabled: true,
+            allow: vec!["default:shell".to_string()],
+            deny: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    cancel.cancel();
 }

@@ -58,7 +58,7 @@
 | `PATCH /api/v1/cluster/extensions/{ext_id}` | `patch_cluster_extension(id, &PatchClusterExtensionRequest)` | `enabled?`, `config?`, `config_patch?`, `allowed_dirs?`, `filter_env?` | `ClusterExtensionSpec` | 修改集群扩展开关、配置（支持 RFC 7396 `config_patch`）及目录/环境变量过滤 |
 | `DELETE /api/v1/cluster/extensions/{ext_id}` | `delete_cluster_extension(id)` | 无 | `{ ok, deleted, revision }` | 从集群目录卸载指定扩展并触发节点缓存同步 |
 | `GET /api/v1/cluster/extensions/repositories` | `list_extension_repos()` | 无 | `Vec<ExtensionRepoEntry>` | 列出已注册静态扩展仓库（禁止 `"agent"` 角色调用） |
-| `POST /api/v1/cluster/extensions/repositories` | `upsert_extension_repo(&UpsertExtensionRepoRequest)` | `{ name, index_url, enabled }` | `Vec<ExtensionRepoEntry>` | 新增或更新静态仓库 `index_url`（支持重命名避冲突） |
+| `POST /api/v1/cluster/extensions/repositories` | `upsert_extension_repo(&UpsertExtensionRepoRequest)` | `{ name, index_url, enabled, allow?, deny? }` | `Vec<ExtensionRepoEntry>` | 新增或更新静态仓库 `index_url` 与包名白/黑名单过滤（`deny` 优先于 `allow`，支持 `*`/`?` 通配符） |
 | `POST /api/v1/cluster/extensions/repositories/import-collection` | `import_repo_collection(&ImportRepoCollectionRequest)` | `{ collection_url?, collection?, replace? }` | `Vec<ExtensionRepoEntry>` | 从 L4 `collection.toml` / JSON 批量导入仓库集合 |
 | `PATCH /api/v1/cluster/extensions/repositories/{name}` | `rename_extension_repo(old, new)` | `{ new_name }` | `Vec<ExtensionRepoEntry>` | 重命名集群仓库映射名称 |
 | `DELETE /api/v1/cluster/extensions/repositories/{name}` | `delete_extension_repo(name)` | 无 | `{ ok, deleted }` | 删除集群扩展仓库 |

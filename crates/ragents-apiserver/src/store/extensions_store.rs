@@ -31,20 +31,27 @@ impl SqliteStore {
         tx: &Transaction<'_>,
     ) -> Result<Vec<ExtensionRepoEntry>, StoreError> {
         let mut stmt = tx.prepare(
-            "SELECT name, index_url, enabled FROM cluster_extension_repos
+            "SELECT name, index_url, enabled, allow_json, deny_json FROM cluster_extension_repos
              ORDER BY sort_order ASC, name ASC",
         )?;
         let rows = stmt.query_map([], |r| {
             let enabled_i: i64 = r.get(2)?;
-            Ok(ExtensionRepoEntry {
-                name: r.get(0)?,
-                index_url: r.get(1)?,
-                enabled: enabled_i != 0,
-            })
+            let allow_raw: String = r.get(3)?;
+            let deny_raw: String = r.get(4)?;
+            Ok((r.get(0)?, r.get(1)?, enabled_i != 0, allow_raw, deny_raw))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            out.push(row?);
+            let (name, index_url, enabled, allow_raw, deny_raw) = row?;
+            let allow: Vec<String> = serde_json::from_str(&allow_raw)?;
+            let deny: Vec<String> = serde_json::from_str(&deny_raw)?;
+            out.push(ExtensionRepoEntry {
+                name,
+                index_url,
+                enabled,
+                allow,
+                deny,
+            });
         }
         Ok(out)
     }
@@ -200,17 +207,23 @@ impl SqliteStore {
                 |r| r.get(0),
             )
             .unwrap_or(0);
+        let allow_json = serde_json::to_string(&repo.allow)?;
+        let deny_json = serde_json::to_string(&repo.deny)?;
         tx.execute(
-            "INSERT INTO cluster_extension_repos (name, index_url, enabled, sort_order, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)
+            "INSERT INTO cluster_extension_repos (name, index_url, enabled, allow_json, deny_json, sort_order, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
              ON CONFLICT(name) DO UPDATE SET
                 index_url = excluded.index_url,
                 enabled = excluded.enabled,
+                allow_json = excluded.allow_json,
+                deny_json = excluded.deny_json,
                 updated_at = excluded.updated_at",
             params![
                 repo.name,
                 repo.index_url,
                 if repo.enabled { 1i64 } else { 0i64 },
+                allow_json,
+                deny_json,
                 next_order,
                 now
             ],
@@ -229,6 +242,8 @@ impl SqliteStore {
             name: new_name.to_string(),
             index_url: "https://example.com/index.json".to_string(),
             enabled: true,
+            allow: vec![],
+            deny: vec![],
         };
         check.validate()?;
         if old_name == new_name {
@@ -294,18 +309,24 @@ impl SqliteStore {
             tx.execute("DELETE FROM cluster_extension_repos", [])?;
         }
         for (idx, repo) in collection.repositories.into_iter().enumerate() {
+            let allow_json = serde_json::to_string(&repo.allow)?;
+            let deny_json = serde_json::to_string(&repo.deny)?;
             tx.execute(
-                "INSERT INTO cluster_extension_repos (name, index_url, enabled, sort_order, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5)
+                "INSERT INTO cluster_extension_repos (name, index_url, enabled, allow_json, deny_json, sort_order, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
                  ON CONFLICT(name) DO UPDATE SET
                     index_url = excluded.index_url,
                     enabled = excluded.enabled,
+                    allow_json = excluded.allow_json,
+                    deny_json = excluded.deny_json,
                     sort_order = excluded.sort_order,
                     updated_at = excluded.updated_at",
                 params![
                     repo.name,
                     repo.index_url,
                     if repo.enabled { 1i64 } else { 0i64 },
+                    allow_json,
+                    deny_json,
                     idx as i64,
                     now
                 ],

@@ -55,6 +55,8 @@ default_temperature = 0.1
 # name = "default"
 # index_url = "https://rikaaa0928.github.io/ragents/index.json"
 # enabled = true
+# allow = ["shell", "file_*", "compaction"] # 可选白名单（空=不限；支持 * 和 ? 通配符）
+# deny = ["authn"]                          # 可选黑名单（优先级高于 allow）
 #
 # [[extensions.install]]
 # id = "shell"

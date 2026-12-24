@@ -573,6 +573,8 @@ pub fn build_and_publish_registry(opts: &BuildRegistryOptions) -> Result<Registr
             name: repo_manifest.repo.name,
             index_url: collection_index_url,
             enabled: true,
+            allow: vec![],
+            deny: vec![],
         }],
     };
     std::fs::write(

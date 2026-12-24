@@ -280,6 +280,8 @@ pub(crate) async fn handle_upsert_extension_repo(
         name: req.name,
         index_url: req.index_url,
         enabled: req.enabled,
+        allow: req.allow,
+        deny: req.deny,
     })?;
     Ok(Json(repos))
 }

@@ -156,6 +156,10 @@ pub struct UpsertExtensionRepoRequest {
     pub index_url: String,
     #[serde(default = "default_true_flag")]
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

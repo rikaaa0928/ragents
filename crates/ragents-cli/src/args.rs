@@ -416,6 +416,12 @@ pub enum ExtRepoSubcommand {
         index_url: String,
         #[arg(long, default_value_t = false)]
         disabled: bool,
+        /// Optional allowlist patterns of extension package names (repeatable, supports `*` and `?`)
+        #[arg(long = "allow")]
+        allow: Vec<String>,
+        /// Optional blocklist patterns of extension package names (repeatable, takes precedence over `--allow`)
+        #[arg(long = "deny")]
+        deny: Vec<String>,
     },
     List,
     Rename {

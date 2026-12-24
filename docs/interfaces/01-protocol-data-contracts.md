@@ -130,7 +130,7 @@ pub struct PromptParts {
   - L1：裸 `wasm32-wasip2` `.wasm` 二进制与 `.sha256`；
   - L2：`packages/<name>.json`（`RegistryPackageJson` / `RegistryPackageVersion`，含 `wit_version`、`wasm_url`（支持相对仓库根目录的 `blobs/...`）、`mirrors`、`sha256`、`defaults` 与纯建议性 `security.permissions_hint`）；
   - L3：`index.json`（`RegistryIndexJson`，映射包名到 `latest` / `kind` / `package_path`）；
-  - L4：`collection.toml`（`RepoCollectionSpec`，支持重命名并聚合多个仓库 `ExtensionRepoEntry`）。
+  - L4：`collection.toml`（`RepoCollectionSpec`，支持重命名并聚合多个仓库 `ExtensionRepoEntry { name, index_url, enabled, allow?, deny? }`；其中 `allow` / `deny` 为按扩展包名匹配的白/黑名单，支持 `*` 与 `?` 通配符且 `deny` 优先级高于 `allow`）。
 - **三层合并与控制面隔离**：
   - `ClusterExtensionSpec`（Tier 1，包含已锁定的 `version` / `wasm_url` / `sha256` / `allowed_dirs` / `filter_env`） $\rightarrow$ `NodeExtensionOverride` / `NodeSpec.extra_extensions`（Tier 2） $\rightarrow$ `SessionExtensionOverride { id, enabled?, config_patch? }`（Tier 3，仅通过 RFC 7396 `json_merge_patch` 合并配置与开关）。
   - 在 `DispatchActivation` 时统一合并为 `Vec<EffectiveExtensionSpec>`（含 `ExtensionArtifactSource::Remote` 与 `LocalDev`），Node 与 Session 层物理无法篡改远程包 URL / SHA-256 / 拦截器链。

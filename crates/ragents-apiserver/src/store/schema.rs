@@ -17,6 +17,8 @@ impl SqliteStore {
                 name       TEXT PRIMARY KEY,
                 index_url  TEXT NOT NULL,
                 enabled    INTEGER NOT NULL DEFAULT 1,
+                allow_json TEXT NOT NULL DEFAULT '[]',
+                deny_json  TEXT NOT NULL DEFAULT '[]',
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 updated_at TEXT NOT NULL
             );

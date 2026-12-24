@@ -139,6 +139,13 @@ impl ClusterExtensionCatalog {
                 ))
             })?;
 
+        if !repo.allows_extension(&id.name) {
+            return Err(ExtensionCatalogError::BadRequest(format!(
+                "extension '{}' is excluded by repository '{}' allow/deny filter",
+                id, repo.name
+            )));
+        }
+
         let index = self.fetch_index(&repo.index_url).await?;
         let summary = index.extensions.get(&id.name).ok_or_else(|| {
             ExtensionCatalogError::BadRequest(format!(
@@ -282,6 +289,13 @@ impl ClusterExtensionCatalog {
                 ));
                 continue;
             };
+            if !repo.allows_extension(&ext.id.name) {
+                skipped.push(format!(
+                    "{}: excluded by repository '{}' allow/deny filter",
+                    ext.id, repo.name
+                ));
+                continue;
+            }
             let index = self.fetch_index(&repo.index_url).await?;
             let Some(summary) = index.extensions.get(&ext.id.name) else {
                 skipped.push(format!(

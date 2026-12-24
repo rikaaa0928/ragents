@@ -376,13 +376,63 @@ impl ExtensionRepoManifest {
 // 4-Layer Static Registry Index Schemas
 // ============================================================================
 
-/// L4: Repository collection entry (supports renaming `name` when composing a collection).
+/// L4: Repository collection entry (supports renaming `name` when composing a collection,
+/// plus optional `allow` / `deny` extension-name filter lists).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExtensionRepoEntry {
     pub name: String,
     pub index_url: String,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Optional allowlist of extension package names (supports `*` and `?` wildcards).
+    /// When non-empty, only matching packages from this repository are visible/installable.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allow: Vec<String>,
+    /// Optional blocklist of extension package names (supports `*` and `?` wildcards).
+    /// Takes precedence over `allow`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deny: Vec<String>,
+}
+
+fn is_valid_repo_filter_pattern(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw.chars().all(|c| {
+            c.is_ascii_lowercase()
+                || c.is_ascii_digit()
+                || c == '-'
+                || c == '_'
+                || c == '*'
+                || c == '?'
+        })
+}
+
+fn wildcard_matches(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_idx, mut match_ti) = (None, 0usize);
+
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_idx = Some(pi);
+            match_ti = ti;
+            pi += 1;
+        } else if let Some(si) = star_idx {
+            pi = si + 1;
+            match_ti += 1;
+            ti = match_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 impl ExtensionRepoEntry {
@@ -404,7 +454,35 @@ impl ExtensionRepoEntry {
                 self.name
             )));
         }
+        for pat in &self.allow {
+            if !is_valid_repo_filter_pattern(pat) {
+                return Err(ProtocolValidationError::InvalidExtensionId(format!(
+                    "repository '{}' invalid allow filter pattern '{}' (expected package name or wildcard matching [a-z0-9_-*?])",
+                    self.name, pat
+                )));
+            }
+        }
+        for pat in &self.deny {
+            if !is_valid_repo_filter_pattern(pat) {
+                return Err(ProtocolValidationError::InvalidExtensionId(format!(
+                    "repository '{}' invalid deny filter pattern '{}' (expected package name or wildcard matching [a-z0-9_-*?])",
+                    self.name, pat
+                )));
+            }
+        }
         Ok(())
+    }
+
+    /// Returns `true` when package `ext_name` in this repository passes the configured
+    /// `deny` (highest priority) and `allow` (allowlist when non-empty) filters.
+    pub fn allows_extension(&self, ext_name: &str) -> bool {
+        if self.deny.iter().any(|p| wildcard_matches(p, ext_name)) {
+            return false;
+        }
+        if self.allow.is_empty() {
+            return true;
+        }
+        self.allow.iter().any(|p| wildcard_matches(p, ext_name))
     }
 }
 

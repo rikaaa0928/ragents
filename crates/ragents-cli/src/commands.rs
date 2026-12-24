@@ -1065,12 +1065,16 @@ async fn run_ext_command(client: &RagentsClient, cmd: ExtSubcommand) -> Result<(
                 name,
                 index_url,
                 disabled,
+                allow,
+                deny,
             } => {
                 let repos = client
                     .upsert_extension_repo(&UpsertExtensionRepoRequest {
                         name,
                         index_url,
                         enabled: !disabled,
+                        allow,
+                        deny,
                     })
                     .await?;
                 println!("{}", serde_json::to_string_pretty(&repos)?);
@@ -1110,68 +1114,13 @@ async fn run_ext_command(client: &RagentsClient, cmd: ExtSubcommand) -> Result<(
         },
         ExtSubcommand::Search { query, repo } => {
             let repos = client.list_extension_repos().await?;
-            let cat = ClusterExtensionCatalog::new();
-            let q = query.trim().to_ascii_lowercase();
-            let mut results = Vec::new();
-            for r in repos {
-                if !r.enabled {
-                    continue;
-                }
-                if let Some(ref target_repo) = repo {
-                    if &r.name != target_repo {
-                        continue;
-                    }
-                }
-                let index = cat
-                    .fetch_index(&r.index_url)
-                    .await
-                    .map_err(|e| anyhow!(e))?;
-                for (name, summary) in index.extensions {
-                    if !q.is_empty()
-                        && !name.to_ascii_lowercase().contains(&q)
-                        && !summary.description.to_ascii_lowercase().contains(&q)
-                    {
-                        continue;
-                    }
-                    let id = CanonicalExtensionId {
-                        repo: r.name.clone(),
-                        name: name.clone(),
-                    };
-                    results.push(serde_json::json!({
-                        "id": id.display_name(),
-                        "canonical_id": id.canonical_full(),
-                        "kind": summary.kind,
-                        "latest": summary.latest,
-                        "description": summary.description,
-                    }));
-                }
-            }
+            let results = search_extensions_in_repos(&repos, &query, repo.as_deref()).await?;
             println!("{}", serde_json::to_string_pretty(&results)?);
             Ok(())
         }
         ExtSubcommand::Info { id } => {
-            let parsed_id = CanonicalExtensionId::parse(&id).map_err(|e| anyhow!(e))?;
             let repos = client.list_extension_repos().await?;
-            let repo_entry = repos
-                .into_iter()
-                .find(|r| r.name == parsed_id.repo)
-                .ok_or_else(|| anyhow!("repository '{}' is not configured", parsed_id.repo))?;
-            let cat = ClusterExtensionCatalog::new();
-            let idx = cat
-                .fetch_index(&repo_entry.index_url)
-                .await
-                .map_err(|e| anyhow!(e))?;
-            let summary = idx.extensions.get(&parsed_id.name).ok_or_else(|| {
-                anyhow!(
-                    "extension '{}' not found in repo '{}'",
-                    parsed_id.name,
-                    repo_entry.name
-                )
-            })?;
-            let pkg = cat
-                .fetch_package(&repo_entry.index_url, &summary.package_path)
-                .await
-                .map_err(|e| anyhow!(e))?;
+            let pkg = fetch_repo_package_info(&repos, &id).await?;
             println!("{}", serde_json::to_string_pretty(&pkg)?);
             Ok(())
         }
@@ -1396,5 +1345,212 @@ async fn run_ext_command(client: &RagentsClient, cmd: ExtSubcommand) -> Result<(
                 _ => bail!("specify exactly one of --node <node_id> or --session <session_id>"),
             }
         }
+    }
+}
+
+async fn search_extensions_in_repos(
+    repos: &[ExtensionRepoEntry],
+    query: &str,
+    target_repo: Option<&str>,
+) -> Result<Vec<serde_json::Value>> {
+    let cat = ClusterExtensionCatalog::new();
+    let q = query.trim().to_ascii_lowercase();
+    let mut results = Vec::new();
+    for r in repos {
+        if !r.enabled {
+            continue;
+        }
+        if let Some(repo_name) = target_repo {
+            if r.name != repo_name {
+                continue;
+            }
+        }
+        let index = cat
+            .fetch_index(&r.index_url)
+            .await
+            .map_err(|e| anyhow!(e))?;
+        for (name, summary) in index.extensions {
+            if !r.allows_extension(&name) {
+                continue;
+            }
+            if !q.is_empty()
+                && !name.to_ascii_lowercase().contains(&q)
+                && !summary.description.to_ascii_lowercase().contains(&q)
+            {
+                continue;
+            }
+            let id = CanonicalExtensionId {
+                repo: r.name.clone(),
+                name: name.clone(),
+            };
+            results.push(serde_json::json!({
+                "id": id.display_name(),
+                "canonical_id": id.canonical_full(),
+                "kind": summary.kind,
+                "latest": summary.latest,
+                "description": summary.description,
+            }));
+        }
+    }
+    Ok(results)
+}
+
+async fn fetch_repo_package_info(
+    repos: &[ExtensionRepoEntry],
+    id: &str,
+) -> Result<RegistryPackageJson> {
+    let parsed_id = CanonicalExtensionId::parse(id).map_err(|e| anyhow!(e))?;
+    let repo_entry = repos
+        .iter()
+        .find(|r| r.name == parsed_id.repo)
+        .ok_or_else(|| anyhow!("repository '{}' is not configured", parsed_id.repo))?;
+    if !repo_entry.allows_extension(&parsed_id.name) {
+        anyhow::bail!(
+            "extension '{}' is excluded by repository '{}' allow/deny filter",
+            parsed_id,
+            repo_entry.name
+        );
+    }
+    let cat = ClusterExtensionCatalog::new();
+    let idx = cat
+        .fetch_index(&repo_entry.index_url)
+        .await
+        .map_err(|e| anyhow!(e))?;
+    let summary = idx.extensions.get(&parsed_id.name).ok_or_else(|| {
+        anyhow!(
+            "extension '{}' not found in repo '{}'",
+            parsed_id.name,
+            repo_entry.name
+        )
+    })?;
+    cat.fetch_package(&repo_entry.index_url, &summary.package_path)
+        .await
+        .map_err(|e| anyhow!(e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn test_cli_ext_repo_add_allow_and_deny_flags() {
+        let cli = Cli::try_parse_from([
+            "ragents",
+            "ext",
+            "repo",
+            "add",
+            "default",
+            "https://example.com/index.json",
+            "--allow",
+            "shell",
+            "--allow",
+            "file_*",
+            "--deny",
+            "authn",
+        ])
+        .unwrap();
+        let Commands::Ext {
+            cmd:
+                ExtSubcommand::Repo {
+                    cmd:
+                        ExtRepoSubcommand::Add {
+                            name,
+                            index_url,
+                            disabled,
+                            allow,
+                            deny,
+                        },
+                },
+        } = cli.command
+        else {
+            panic!("expected Ext Repo Add");
+        };
+        assert_eq!(name, "default");
+        assert_eq!(index_url, "https://example.com/index.json");
+        assert!(!disabled);
+        assert_eq!(allow, vec!["shell", "file_*"]);
+        assert_eq!(deny, vec!["authn"]);
+    }
+
+    #[tokio::test]
+    async fn test_cli_ext_search_and_info_honor_repo_allow_deny() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg_dir = tmp.path().join("packages");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("shell.json"),
+            serde_json::json!({
+                "name": "shell",
+                "kind": "session_wasm",
+                "latest": "0.1.0",
+                "versions": {
+                    "0.1.0": {
+                        "wasm_url": "blobs/shell-0.1.0.wasm",
+                        "sha256": "a".repeat(64)
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_dir.join("authn.json"),
+            serde_json::json!({
+                "name": "authn",
+                "kind": "session_wasm",
+                "latest": "0.1.0",
+                "versions": {
+                    "0.1.0": {
+                        "wasm_url": "blobs/authn-0.1.0.wasm",
+                        "sha256": "b".repeat(64)
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let index_path = tmp.path().join("index.json");
+        std::fs::write(
+            &index_path,
+            serde_json::json!({
+                "schema_version": 1,
+                "repo": { "name": "default" },
+                "extensions": {
+                    "shell": {
+                        "latest": "0.1.0",
+                        "kind": "session_wasm",
+                        "description": "Shell runner",
+                        "package_path": "packages/shell.json"
+                    },
+                    "authn": {
+                        "latest": "0.1.0",
+                        "kind": "session_wasm",
+                        "description": "Auth plugin",
+                        "package_path": "packages/authn.json"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let repos = vec![ExtensionRepoEntry {
+            name: "default".to_string(),
+            index_url: format!("file://{}", index_path.display()),
+            enabled: true,
+            allow: vec!["sh*".to_string(), "authn".to_string()],
+            deny: vec!["authn".to_string()],
+        }];
+
+        let found = search_extensions_in_repos(&repos, "", None).await.unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0]["id"], "shell");
+
+        let shell_pkg = fetch_repo_package_info(&repos, "shell").await.unwrap();
+        assert_eq!(shell_pkg.name, "shell");
+
+        let blocked_err = fetch_repo_package_info(&repos, "authn").await.unwrap_err();
+        assert!(blocked_err.to_string().contains("allow/deny filter"));
     }
 }

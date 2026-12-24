@@ -761,6 +761,8 @@ fn test_session_local_dev_requires_pinned_and_repo_collection_rejects_local() {
             name: "local".to_string(),
             index_url: "https://example.com/index.json".to_string(),
             enabled: true,
+            allow: vec![],
+            deny: vec![],
         }],
     };
     assert!(bad_coll.validate().is_err());
@@ -794,4 +796,91 @@ fn test_session_local_dev_requires_pinned_and_repo_collection_rejects_local() {
         floating_with_dev.validate(),
         Err(ProtocolValidationError::LocalDevRequiresPinnedNode(_))
     ));
+}
+
+#[test]
+fn test_extension_repo_allow_and_deny_filter_matching_and_validation() {
+    // 1. Empty allow & deny permits everything
+    let open_repo = ExtensionRepoEntry {
+        name: "default".to_string(),
+        index_url: "https://example.com/index.json".to_string(),
+        enabled: true,
+        allow: vec![],
+        deny: vec![],
+    };
+    assert!(open_repo.validate().is_ok());
+    assert!(open_repo.allows_extension("shell"));
+    assert!(open_repo.allows_extension("authn"));
+
+    // 2. Allowlist + blocklist precedence (deny overrides allow; wildcards * and ? supported)
+    let filtered = ExtensionRepoEntry {
+        name: "default".to_string(),
+        index_url: "https://example.com/index.json".to_string(),
+        enabled: true,
+        allow: vec!["file_*".to_string(), "shell".to_string(), "sh?".to_string()],
+        deny: vec!["file_danger*".to_string(), "sha".to_string()],
+    };
+    assert!(filtered.validate().is_ok());
+    assert!(filtered.allows_extension("file_editor"));
+    assert!(filtered.allows_extension("shell"));
+    assert!(filtered.allows_extension("sh1"));
+    assert!(!filtered.allows_extension("file_danger"));
+    assert!(!filtered.allows_extension("file_danger_x"));
+    assert!(!filtered.allows_extension("sha"));
+    assert!(!filtered.allows_extension("compaction"));
+
+    // 3. Deny-only acts as pure blocklist
+    let deny_only = ExtensionRepoEntry {
+        name: "default".to_string(),
+        index_url: "https://example.com/index.json".to_string(),
+        enabled: true,
+        allow: vec![],
+        deny: vec!["authn".to_string(), "*_beta".to_string()],
+    };
+    assert!(deny_only.allows_extension("shell"));
+    assert!(!deny_only.allows_extension("authn"));
+    assert!(!deny_only.allows_extension("tool_beta"));
+
+    // 4. Validation rejects invalid patterns (empty, whitespace, ':', '@', uppercase)
+    for bad_pat in ["", " ", "default:shell", "shell@1.0.0", "Shell", "a/b"] {
+        let bad_allow = ExtensionRepoEntry {
+            name: "default".to_string(),
+            index_url: "https://example.com/index.json".to_string(),
+            enabled: true,
+            allow: vec![bad_pat.to_string()],
+            deny: vec![],
+        };
+        assert!(
+            bad_allow.validate().is_err(),
+            "expected invalid allow pattern '{bad_pat}'"
+        );
+        let bad_deny = ExtensionRepoEntry {
+            name: "default".to_string(),
+            index_url: "https://example.com/index.json".to_string(),
+            enabled: true,
+            allow: vec![],
+            deny: vec![bad_pat.to_string()],
+        };
+        assert!(
+            bad_deny.validate().is_err(),
+            "expected invalid deny pattern '{bad_pat}'"
+        );
+    }
+
+    // 5. JSON default omission & roundtrip
+    let parsed: RepoCollectionSpec = serde_json::from_value(serde_json::json!({
+        "repositories": [{
+            "name": "default",
+            "index_url": "https://example.com/index.json",
+            "enabled": true,
+            "allow": ["shell", "file_*"],
+            "deny": ["file_secret"]
+        }]
+    }))
+    .unwrap();
+    assert_eq!(parsed.repositories[0].allow, vec!["shell", "file_*"]);
+    assert_eq!(parsed.repositories[0].deny, vec!["file_secret"]);
+    let raw_open = serde_json::to_string(&open_repo).unwrap();
+    assert!(!raw_open.contains("\"allow\""));
+    assert!(!raw_open.contains("\"deny\""));
 }
