@@ -20,6 +20,14 @@ struct SyncQueueState {
     pending: Option<SyncPayload>,
 }
 
+struct WorkerFlagGuard(Arc<AtomicBool>);
+
+impl Drop for WorkerFlagGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Coalescing, ordered background sync coordinator for cluster/node artifacts and interceptors.
 /// Ensures:
 /// 1) Stale out-of-order `SyncClusterExtensions` revisions never overwrite newer state.
@@ -79,7 +87,11 @@ impl ExtensionSyncCoordinator {
         }
         let coord = self.clone();
         tokio::spawn(async move {
+            let _reset_guard = WorkerFlagGuard(coord.worker_started.clone());
             loop {
+                if shutdown.is_cancelled() {
+                    return;
+                }
                 let notified = coord.notify_worker.notified();
                 let next = {
                     let mut guard = coord.state.lock().expect("extension_sync state poisoned");
@@ -91,7 +103,10 @@ impl ExtensionSyncCoordinator {
                     continue;
                 }
                 tokio::select! {
-                    _ = shutdown.cancelled() => return,
+                    _ = shutdown.cancelled() => {
+                        coord.worker_started.store(false, Ordering::SeqCst);
+                        return;
+                    }
                     _ = notified => {}
                 }
             }
@@ -175,7 +190,6 @@ async fn apply_sync_payload(daemon: &AgentDaemon, payload: &SyncPayload) {
         .extension_cache
         .sync_artifacts_without_gc(&payload.artifacts)
         .await;
-    daemon.apply_resolved_interceptors(&payload.effective_interceptors);
     for ic in &payload.effective_interceptors {
         if let ClusterInterceptorDriver::Wasm { sha256, .. } = &ic.driver {
             let blob = daemon.extension_cache.blob_path_for_sha(sha256);
@@ -187,5 +201,50 @@ async fn apply_sync_payload(daemon: &AgentDaemon, payload: &SyncPayload) {
             }
         }
     }
+    daemon.apply_resolved_interceptors(&payload.effective_interceptors);
     daemon.extension_cache.gc_old_versions();
+}
+
+impl AgentDaemon {
+    pub(super) fn apply_resolved_interceptors(&self, resolved: &[ResolvedInterceptorSpec]) {
+        let mut specs = Vec::with_capacity(resolved.len());
+        for ic in resolved {
+            let (driver, sha256) = match &ic.driver {
+                ClusterInterceptorDriver::Wasm {
+                    sha256,
+                    allowed_dirs,
+                    ..
+                } => {
+                    let blob = self.extension_cache.blob_path_for_sha(sha256);
+                    (
+                        ExtensionDriverConfig::Wasm {
+                            path: blob,
+                            allowed_dirs: allowed_dirs.clone(),
+                        },
+                        Some(sha256.clone()),
+                    )
+                }
+                ClusterInterceptorDriver::Webhook { endpoint } => (
+                    ExtensionDriverConfig::Webhook {
+                        endpoint: endpoint.clone(),
+                    },
+                    None,
+                ),
+            };
+            specs.push((
+                DaemonInterceptorSpec {
+                    id: ic.id.clone(),
+                    driver,
+                    hooks: ic.hooks.clone(),
+                    priority: ic.priority,
+                    timeout_ms: ic.timeout_ms,
+                    fail_policy: ic.fail_policy,
+                    config: ic.config.clone(),
+                },
+                sha256,
+            ));
+        }
+        self.interceptor_chain
+            .replace_configured_with_runner(&specs, &self.control_runner);
+    }
 }

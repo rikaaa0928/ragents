@@ -569,46 +569,4 @@ impl AgentDaemon {
 
         Ok(())
     }
-
-    fn apply_resolved_interceptors(&self, resolved: &[ResolvedInterceptorSpec]) {
-        let mut specs = Vec::with_capacity(resolved.len());
-        for ic in resolved {
-            let (driver, sha256) = match &ic.driver {
-                ClusterInterceptorDriver::Wasm {
-                    sha256,
-                    allowed_dirs,
-                    ..
-                } => {
-                    let blob = self.extension_cache.blob_path_for_sha(sha256);
-                    (
-                        ExtensionDriverConfig::Wasm {
-                            path: blob,
-                            allowed_dirs: allowed_dirs.clone(),
-                        },
-                        Some(sha256.clone()),
-                    )
-                }
-                ClusterInterceptorDriver::Webhook { endpoint } => (
-                    ExtensionDriverConfig::Webhook {
-                        endpoint: endpoint.clone(),
-                    },
-                    None,
-                ),
-            };
-            specs.push((
-                DaemonInterceptorSpec {
-                    id: ic.id.clone(),
-                    driver,
-                    hooks: ic.hooks.clone(),
-                    priority: ic.priority,
-                    timeout_ms: ic.timeout_ms,
-                    fail_policy: ic.fail_policy,
-                    config: ic.config.clone(),
-                },
-                sha256,
-            ));
-        }
-        self.interceptor_chain
-            .replace_configured_with_runner(&specs, &self.control_runner);
-    }
 }

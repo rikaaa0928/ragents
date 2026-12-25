@@ -127,6 +127,18 @@ impl ComponentLruCache {
         comp
     }
 
+    fn get_if_present(&self, sha256: &str) -> Option<Component> {
+        let key = sha256.trim().to_ascii_lowercase();
+        let mut guard = self.inner.lock().expect("component cache poisoned");
+        let comp = guard.entries.get(&key).cloned();
+        if comp.is_some() {
+            guard.order.retain(|k| k != &key);
+            guard.order.push_back(key);
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        comp
+    }
+
     pub fn insert(&self, sha256: String, component: Component) {
         let key = sha256.trim().to_ascii_lowercase();
         let mut guard = self.inner.lock().expect("component cache poisoned");
@@ -196,6 +208,9 @@ impl ComponentLruCache {
                     return Err(CoreError::ToolError(format!(
                         "WebAssembly component sha256 mismatch at {path_owned:?}: expected {exp}, got {actual_sha}"
                     )));
+                }
+                if let Some(cached) = cache.get_if_present(&actual_sha) {
+                    return Ok(cached);
                 }
             } else if let Some(cached) = cache.get(&actual_sha) {
                 return Ok(cached);

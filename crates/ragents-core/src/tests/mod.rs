@@ -828,6 +828,7 @@ async fn test_wasm_external_file_dynamic_mount_and_http_fetch_permission_unifica
 }
 
 mod batches_and_streaming;
+mod control_plugin;
 mod image_and_tool_limits;
 mod policy_and_context;
 mod sandbox_and_permissions;
