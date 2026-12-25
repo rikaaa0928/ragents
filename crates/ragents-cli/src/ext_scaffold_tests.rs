@@ -113,9 +113,8 @@ fn test_ext_repo_init_scaffold_and_build_registry_roundtrip() {
         out_dir: dist.clone(),
         base_url: "https://acme.example.com/exts".to_string(),
         relative_urls: true,
-        only: None,
-        version_override: None,
         skip_cargo: true,
+        ..Default::default()
     })
     .unwrap();
 
@@ -190,9 +189,8 @@ async fn test_ext_scaffold_real_wasm_compile_and_runtime_invoke_if_target_instal
         out_dir: dist.clone(),
         base_url: "https://example.com/acme".to_string(),
         relative_urls: true,
-        only: None,
-        version_override: None,
         skip_cargo: false,
+        ..Default::default()
     })
     .unwrap();
     assert_eq!(index.extensions.len(), 2);
@@ -283,4 +281,206 @@ async fn test_ext_scaffold_real_wasm_compile_and_runtime_invoke_if_target_instal
     assert!(ic_res.ok);
     let outcome: PermissionInterceptOutcome = serde_json::from_value(ic_res.output).unwrap();
     assert!(matches!(outcome, PermissionInterceptOutcome::Abstain));
+}
+
+#[test]
+fn test_ext_build_github_release_mode_stage_and_prune_blobs() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("repo");
+    init_extension_repo(&root, "acme", "ACME extensions", None, false).unwrap();
+    let tool_dir = scaffold_new_extension(
+        &root,
+        "hello_tool",
+        ExtensionKind::SessionWasm,
+        "0.1.0",
+        "Hello tool",
+    )
+    .unwrap();
+    let tool_wasm = tool_dir.join("target/wasm32-wasip2/release/ragent_hello_tool_extension.wasm");
+    std::fs::create_dir_all(tool_wasm.parent().unwrap()).unwrap();
+    std::fs::write(&tool_wasm, b"mock-wasm-v1").unwrap();
+
+    // 1. Conflicting flags fail fast
+    let dist = tmp.path().join("gh-pages");
+    let conflict_err = build_and_publish_registry(&BuildRegistryOptions {
+        extensions_root: root.clone(),
+        out_dir: dist.clone(),
+        relative_urls: true,
+        wasm_base_url: Some("https://github.com/org/repo/releases/download/v1".to_string()),
+        skip_cargo: true,
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(conflict_err
+        .to_string()
+        .contains("relative_urls cannot be combined with wasm_base_url"));
+
+    let missing_base_err = build_and_publish_registry(&BuildRegistryOptions {
+        extensions_root: root.clone(),
+        out_dir: dist.clone(),
+        relative_urls: false,
+        skip_cargo: true,
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert!(missing_base_err
+        .to_string()
+        .contains("requires --base-url or --wasm-base-url"));
+
+    // 2. Stage-only copies .wasm and .sha256 without creating dist metadata
+    let assets_dir = tmp.path().join("assets");
+    let staged_idx = build_and_publish_registry(&BuildRegistryOptions {
+        extensions_root: root.clone(),
+        out_dir: dist.clone(),
+        artifacts_dir: Some(assets_dir.clone()),
+        stage_only: true,
+        skip_cargo: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(staged_idx.extensions.len(), 1);
+    assert!(assets_dir.join("hello_tool-0.1.0.wasm").is_file());
+    assert!(assets_dir.join("hello_tool-0.1.0.wasm.sha256").is_file());
+    assert!(!dist.exists());
+
+    // 3. Seed legacy blobs (one orphan, one referenced legacy version, one current version)
+    let blobs_dir = dist.join("blobs");
+    let pkgs_dir = dist.join("packages");
+    std::fs::create_dir_all(&blobs_dir).unwrap();
+    std::fs::create_dir_all(&pkgs_dir).unwrap();
+    std::fs::write(blobs_dir.join("hello_tool-0.1.0.wasm"), b"legacy-local").unwrap();
+    std::fs::write(blobs_dir.join("hello_tool-0.1.0.wasm.sha256"), "old").unwrap();
+    std::fs::write(blobs_dir.join("hello_tool-0.0.9.wasm"), b"kept-old").unwrap();
+    std::fs::write(blobs_dir.join("hello_tool-0.0.9.wasm.sha256"), "old9").unwrap();
+    std::fs::write(blobs_dir.join("orphan-0.0.1.wasm"), b"orphan").unwrap();
+    std::fs::write(
+        pkgs_dir.join("hello_tool.json"),
+        serde_json::json!({
+            "name": "hello_tool",
+            "kind": "session_wasm",
+            "description": "Hello tool",
+            "latest": "0.1.0",
+            "versions": {
+                "0.0.9": {
+                    "wit_version": "^1.0.0",
+                    "wasm_url": "blobs/hello_tool-0.0.9.wasm",
+                    "mirrors": [],
+                    "sha256": "0".repeat(64),
+                    "size_bytes": 8,
+                    "yanked": false,
+                    "defaults": { "enabled": true, "config": {} },
+                    "security": { "permissions_hint": {} }
+                },
+                "0.1.0": {
+                    "wit_version": "^1.0.0",
+                    "wasm_url": "blobs/hello_tool-0.1.0.wasm",
+                    "mirrors": [],
+                    "sha256": "1".repeat(64),
+                    "size_bytes": 12,
+                    "yanked": false,
+                    "defaults": { "enabled": true, "config": {} },
+                    "security": { "permissions_hint": {} }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Publish 0.1.0 hosted on GitHub Release + prune unreferenced blobs
+    let release_dl = "https://github.com/acme/exts/releases/download/ext%2Fhello_tool-v0.1.0";
+    build_and_publish_registry(&BuildRegistryOptions {
+        extensions_root: root.clone(),
+        out_dir: dist.clone(),
+        base_url: "https://acme.github.io/exts".to_string(),
+        relative_urls: false,
+        wasm_base_url: Some(release_dl.to_string()),
+        prune_unreferenced_blobs: true,
+        skip_cargo: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let pkg: RegistryPackageJson =
+        serde_json::from_str(&std::fs::read_to_string(pkgs_dir.join("hello_tool.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        pkg.versions["0.1.0"].wasm_url,
+        format!("{release_dl}/hello_tool-0.1.0.wasm")
+    );
+    assert!(!blobs_dir.join("hello_tool-0.1.0.wasm").exists());
+    assert!(!blobs_dir.join("hello_tool-0.1.0.wasm.sha256").exists());
+    assert!(!blobs_dir.join("orphan-0.0.1.wasm").exists());
+    assert!(blobs_dir.join("hello_tool-0.0.9.wasm").is_file());
+    assert!(blobs_dir.join("hello_tool-0.0.9.wasm.sha256").is_file());
+
+    // 3b. copy_blobs + prune_unreferenced_blobs keeps freshly copied blobs AND mirror-referenced blobs
+    std::fs::write(blobs_dir.join("mirror-0.0.8.wasm"), b"mirror").unwrap();
+    std::fs::write(blobs_dir.join("mirror-0.0.8.wasm.sha256"), "m8").unwrap();
+    std::fs::write(
+        pkgs_dir.join("hello_tool.json"),
+        serde_json::json!({
+            "name": "hello_tool",
+            "kind": "session_wasm",
+            "description": "Hello tool",
+            "latest": "0.1.0",
+            "versions": {
+                "0.0.8": {
+                    "wit_version": "^1.0.0",
+                    "wasm_url": "https://cdn.example.com/mirror-0.0.8.wasm",
+                    "mirrors": ["blobs/mirror-0.0.8.wasm"],
+                    "sha256": "8".repeat(64),
+                    "size_bytes": 6,
+                    "yanked": false,
+                    "defaults": { "enabled": true, "config": {} },
+                    "security": { "permissions_hint": {} }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    build_and_publish_registry(&BuildRegistryOptions {
+        extensions_root: root.clone(),
+        out_dir: dist.clone(),
+        base_url: "https://acme.github.io/exts".to_string(),
+        relative_urls: false,
+        wasm_base_url: Some(release_dl.to_string()),
+        copy_blobs: true,
+        prune_unreferenced_blobs: true,
+        skip_cargo: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(blobs_dir.join("hello_tool-0.1.0.wasm").is_file());
+    assert!(blobs_dir.join("hello_tool-0.1.0.wasm.sha256").is_file());
+    assert!(blobs_dir.join("mirror-0.0.8.wasm").is_file());
+    assert!(blobs_dir.join("mirror-0.0.8.wasm.sha256").is_file());
+    assert!(!blobs_dir.join("hello_tool-0.0.9.wasm").exists());
+
+    // 4. Removing the last blobs reference (and copy_blobs=false) removes blobs/ directory completely
+    std::fs::write(
+        pkgs_dir.join("hello_tool.json"),
+        serde_json::json!({
+            "name": "hello_tool",
+            "kind": "session_wasm",
+            "description": "Hello tool",
+            "latest": "0.1.0",
+            "versions": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    build_and_publish_registry(&BuildRegistryOptions {
+        extensions_root: root,
+        out_dir: dist.clone(),
+        base_url: "https://acme.github.io/exts".to_string(),
+        relative_urls: false,
+        wasm_base_url: Some(release_dl.to_string()),
+        prune_unreferenced_blobs: true,
+        skip_cargo: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!blobs_dir.exists());
 }

@@ -346,12 +346,27 @@ pub enum ExtSubcommand {
         /// Output directory for generated static registry (`index.json`, `packages/`, `blobs/`, `collection.toml`)
         #[arg(long, default_value = "dist-registry")]
         out_dir: PathBuf,
-        /// Optional public base URL for `collection.toml` (and `wasm_url` unless `--relative-urls`)
+        /// Optional public base URL for `collection.toml` (and `wasm_url` when `--absolute-urls`)
         #[arg(long, default_value = "")]
         base_url: String,
         /// Emit absolute `{base_url}/blobs/...` URLs instead of relative `blobs/...` URLs
         #[arg(long, default_value_t = false)]
         absolute_urls: bool,
+        /// External base URL hosting `.wasm` assets (e.g. GitHub Release download URL); skips copying blobs to `out_dir`
+        #[arg(long)]
+        wasm_base_url: Option<String>,
+        /// Optional directory to stage `<name>-<version>.wasm` and `.sha256` files for Release upload
+        #[arg(long)]
+        artifacts_dir: Option<PathBuf>,
+        /// Only stage `.wasm` and `.sha256` into `--artifacts-dir` without emitting registry metadata
+        #[arg(long, default_value_t = false)]
+        stage_only: bool,
+        /// Force copying `.wasm`/`.sha256` into `<out_dir>/blobs` even when `--wasm-base-url` is set
+        #[arg(long, default_value_t = false)]
+        copy_blobs: bool,
+        /// Remove files in `<out_dir>/blobs` not referenced by any package version in `<out_dir>/packages/*.json`
+        #[arg(long, default_value_t = false)]
+        prune_unreferenced_blobs: bool,
         /// Build/publish only the named extension subdirectory
         #[arg(long)]
         only: Option<String>,

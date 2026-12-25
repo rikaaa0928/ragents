@@ -1,19 +1,26 @@
+#[path = "ext_scaffold_templates.rs"]
+mod templates;
+
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
 use ragents_protocol::*;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use templates::{render_extension_cargo_toml, render_extension_lib_rs, WIT_EXTENSION_CONTRACT};
 
-const WIT_EXTENSION_CONTRACT: &str = include_str!("../../../wit/ragent-extension.wit");
-
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct BuildRegistryOptions {
     pub extensions_root: PathBuf,
     pub out_dir: PathBuf,
     pub base_url: String,
     pub relative_urls: bool,
+    pub wasm_base_url: Option<String>,
+    pub artifacts_dir: Option<PathBuf>,
+    pub stage_only: bool,
+    pub copy_blobs: bool,
+    pub prune_unreferenced_blobs: bool,
     pub only: Option<String>,
     pub version_override: Option<String>,
     pub skip_cargo: bool,
@@ -129,23 +136,10 @@ pub fn scaffold_new_extension(
         ext_dir.join("wit/ragent-extension.wit"),
         WIT_EXTENSION_CONTRACT,
     )?;
-
-    let cargo_toml = format!(
-        r#"[package]
-name = "{pkg_name}"
-version = "{version}"
-edition = "2021"
-
-[lib]
-crate-type = ["cdylib"]
-
-[dependencies]
-serde = {{ version = "1.0", features = ["derive"] }}
-serde_json = "1.0"
-wit-bindgen = "0.46.0"
-"#
-    );
-    std::fs::write(ext_dir.join("Cargo.toml"), cargo_toml)?;
+    std::fs::write(
+        ext_dir.join("Cargo.toml"),
+        render_extension_cargo_toml(&pkg_name, version),
+    )?;
     std::fs::write(
         ext_dir.join("src/lib.rs"),
         render_extension_lib_rs(clean_name, &version.to_string(), kind),
@@ -154,213 +148,92 @@ wit-bindgen = "0.46.0"
     Ok(ext_dir)
 }
 
-fn render_extension_lib_rs(name: &str, _version: &str, kind: ExtensionKind) -> String {
-    match kind {
-        ExtensionKind::SessionWasm => format!(
-            r#"use serde::{{Deserialize, Serialize}};
-
-wit_bindgen::generate!({{
-    path: "wit",
-    world: "plugin",
-}});
-
-const AGENT_PREPARE_HOOK: &str = "agent.prepare";
-const TOOLS_CALL_HOOK: &str = "tools.call";
-
-struct ScaffoldExtension;
-
-#[derive(Serialize)]
-struct Metadata<'a> {{
-    id: &'a str,
-    version: &'a str,
-    subscriptions: Vec<Subscription<'a>>,
-}}
-
-#[derive(Serialize)]
-struct Subscription<'a> {{
-    hook: &'a str,
-    kind: &'a str,
-    priority: i32,
-    failure: &'a str,
-}}
-
-#[derive(Deserialize)]
-struct HookRequest {{
-    hook: String,
-    payload: serde_json::Value,
-}}
-
-#[derive(Deserialize)]
-struct ToolCallRequest {{
-    name: String,
-    arguments: serde_json::Value,
-}}
-
-#[derive(Serialize)]
-struct ToolResult {{
-    success: bool,
-    output: String,
-    error: Option<String>,
-}}
-
-impl exports::ragent::extension::lifecycle::Guest for ScaffoldExtension {{
-    fn metadata() -> String {{
-        serde_json::to_string(&Metadata {{
-            id: "{name}",
-            version: env!("CARGO_PKG_VERSION"),
-            subscriptions: vec![
-                Subscription {{
-                    hook: AGENT_PREPARE_HOOK,
-                    kind: "transform",
-                    priority: 100,
-                    failure: "abort",
-                }},
-                Subscription {{
-                    hook: TOOLS_CALL_HOOK,
-                    kind: "action",
-                    priority: 100,
-                    failure: "abort",
-                }},
-            ],
-        }})
-        .unwrap_or_default()
-    }}
-
-    fn initialize(_config: String) -> Result<(), String> {{
-        Ok(())
-    }}
-
-    fn invoke(request: String) -> Result<String, String> {{
-        let req: HookRequest =
-            serde_json::from_str(&request).map_err(|e| format!("invalid hook request: {{e}}"))?;
-        match req.hook.as_str() {{
-            AGENT_PREPARE_HOOK => {{
-                let tools = vec![serde_json::json!({{
-                    "enabled": true,
-                    "concurrency_safe": true,
-                    "name": "{name}_echo",
-                    "description": "Echo input payload from {name} extension",
-                    "parameters": {{
-                        "type": "object",
-                        "properties": {{
-                            "text": {{ "type": "string" }}
-                        }},
-                        "required": ["text"]
-                    }}
-                }})];
-                Ok(serde_json::json!({{
-                    "action": "continue",
-                    "payload": {{ "tools": tools }}
-                }})
-                .to_string())
-            }}
-            TOOLS_CALL_HOOK => {{
-                let call: ToolCallRequest = serde_json::from_value(req.payload)
-                    .map_err(|e| format!("invalid tool payload: {{e}}"))?;
-                if call.name != "{name}_echo" {{
-                    return Err(format!("unknown tool '{{}}'", call.name));
-                }}
-                let text = call
-                    .arguments
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or_default()
-                    .to_string();
-                let res = ToolResult {{
-                    success: true,
-                    output: text,
-                    error: None,
-                }};
-                Ok(serde_json::json!({{
-                    "action": "continue",
-                    "payload": res
-                }})
-                .to_string())
-            }}
-            other => Err(format!("unsupported hook: {{other}}")),
-        }}
-    }}
-
-    fn shutdown() {{}}
-}}
-
-export!(ScaffoldExtension);
-"#
-        ),
-        ExtensionKind::DaemonInterceptor => format!(
-            r#"use serde::{{Deserialize, Serialize}};
-
-wit_bindgen::generate!({{
-    path: "wit",
-    world: "plugin",
-}});
-
-const EVALUATE_PERMISSION_HOOK: &str = "evaluate_permission";
-
-struct ScaffoldInterceptor;
-
-#[derive(Serialize)]
-struct Metadata<'a> {{
-    id: &'a str,
-    version: &'a str,
-    subscriptions: Vec<Subscription<'a>>,
-}}
-
-#[derive(Serialize)]
-struct Subscription<'a> {{
-    hook: &'a str,
-    kind: &'a str,
-    priority: i32,
-    failure: &'a str,
-}}
-
-#[derive(Deserialize)]
-struct HookRequest {{
-    hook: String,
-    #[allow(dead_code)]
-    payload: serde_json::Value,
-}}
-
-impl exports::ragent::extension::lifecycle::Guest for ScaffoldInterceptor {{
-    fn metadata() -> String {{
-        serde_json::to_string(&Metadata {{
-            id: "{name}",
-            version: env!("CARGO_PKG_VERSION"),
-            subscriptions: vec![Subscription {{
-                hook: EVALUATE_PERMISSION_HOOK,
-                kind: "action",
-                priority: 100,
-                failure: "abort",
-            }}],
-        }})
-        .unwrap_or_default()
-    }}
-
-    fn initialize(_config: String) -> Result<(), String> {{
-        Ok(())
-    }}
-
-    fn invoke(request: String) -> Result<String, String> {{
-        let req: HookRequest =
-            serde_json::from_str(&request).map_err(|e| format!("invalid hook request: {{e}}"))?;
-        let _ = req.hook.as_str();
-        Ok(serde_json::json!({{
-            "action": "continue",
-            "payload": {{ "decision": "abstain" }}
-        }})
-        .to_string())
-    }}
-
-    fn shutdown() {{}}
-}}
-
-export!(ScaffoldInterceptor);
-"#
-        ),
+fn prune_unreferenced_blobs_in_dir(
+    out_dir: &Path,
+    base_url: &str,
+    extra_keep: &HashSet<String>,
+) -> Result<usize> {
+    let blobs_dir = out_dir.join("blobs");
+    if !blobs_dir.is_dir() {
+        return Ok(0);
     }
+    let packages_dir = out_dir.join("packages");
+    let abs_prefix = if base_url.is_empty() {
+        String::new()
+    } else {
+        format!("{base_url}/blobs/")
+    };
+    let mut referenced = extra_keep.clone();
+    if packages_dir.is_dir() {
+        for entry in std::fs::read_dir(&packages_dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path)?;
+            let pkg: RegistryPackageJson = serde_json::from_str(&raw)
+                .with_context(|| format!("parse '{}'", path.display()))?;
+            for meta in pkg.versions.values() {
+                for raw_url in std::iter::once(meta.wasm_url.as_str())
+                    .chain(meta.mirrors.iter().map(String::as_str))
+                {
+                    let url = raw_url.trim();
+                    let rel = if let Some(rest) = url.strip_prefix("blobs/") {
+                        rest
+                    } else if !abs_prefix.is_empty() {
+                        if let Some(rest) = url.strip_prefix(&abs_prefix) {
+                            rest
+                        } else {
+                            continue;
+                        }
+                    } else {
+                        continue;
+                    };
+                    if !rel.is_empty() && !rel.contains('/') && !rel.contains('\\') {
+                        referenced.insert(rel.to_string());
+                        referenced.insert(format!("{rel}.sha256"));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut removed = 0usize;
+    for entry in std::fs::read_dir(&blobs_dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !referenced.contains(name) {
+            std::fs::remove_file(&p)?;
+            removed += 1;
+        }
+    }
+    if std::fs::read_dir(&blobs_dir)?.next().is_none() {
+        std::fs::remove_dir(&blobs_dir)?;
+    }
+    Ok(removed)
 }
 
 pub fn build_and_publish_registry(opts: &BuildRegistryOptions) -> Result<RegistryIndexJson> {
+    let wasm_base_url = opts
+        .wasm_base_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_end_matches('/').to_string());
+    if opts.relative_urls && wasm_base_url.is_some() {
+        bail!("relative_urls cannot be combined with wasm_base_url");
+    }
+    if opts.stage_only && opts.artifacts_dir.is_none() {
+        bail!("stage_only requires artifacts_dir");
+    }
+
     let repo_toml_path = opts.extensions_root.join("ragents-repo.toml");
     let repo_raw = std::fs::read_to_string(&repo_toml_path)
         .with_context(|| format!("read '{}'", repo_toml_path.display()))?;
@@ -368,22 +241,34 @@ pub fn build_and_publish_registry(opts: &BuildRegistryOptions) -> Result<Registr
         .with_context(|| format!("parse '{}'", repo_toml_path.display()))?;
     repo_manifest.validate().map_err(|e| anyhow!(e))?;
 
+    let base_url = opts.base_url.trim().trim_end_matches('/').to_string();
+    if !opts.stage_only && !opts.relative_urls && wasm_base_url.is_none() && base_url.is_empty() {
+        bail!("--absolute-urls (relative_urls = false) requires --base-url or --wasm-base-url");
+    }
+    let should_copy_blobs = !opts.stage_only && (opts.copy_blobs || wasm_base_url.is_none());
+
+    if let Some(ref artifacts_dir) = opts.artifacts_dir {
+        std::fs::create_dir_all(artifacts_dir)?;
+    }
+
     let packages_dir = opts.out_dir.join("packages");
     let blobs_dir = opts.out_dir.join("blobs");
-    std::fs::create_dir_all(&packages_dir)?;
-    std::fs::create_dir_all(&blobs_dir)?;
-
     let index_path = opts.out_dir.join("index.json");
-    let mut extensions_index: BTreeMap<String, RegistryExtensionSummary> = if index_path.is_file() {
-        let existing_raw = std::fs::read_to_string(&index_path)?;
-        let existing: RegistryIndexJson = serde_json::from_str(&existing_raw)
-            .with_context(|| format!("parse existing '{}'", index_path.display()))?;
-        existing.extensions
-    } else {
-        BTreeMap::new()
-    };
+    let mut extensions_index: BTreeMap<String, RegistryExtensionSummary> = BTreeMap::new();
+    let mut copied_blobs: HashSet<String> = HashSet::new();
+    if !opts.stage_only {
+        std::fs::create_dir_all(&packages_dir)?;
+        if should_copy_blobs {
+            std::fs::create_dir_all(&blobs_dir)?;
+        }
+        if index_path.is_file() {
+            let existing_raw = std::fs::read_to_string(&index_path)?;
+            let existing: RegistryIndexJson = serde_json::from_str(&existing_raw)
+                .with_context(|| format!("parse existing '{}'", index_path.display()))?;
+            extensions_index = existing.extensions;
+        }
+    }
 
-    let base_url = opts.base_url.trim().trim_end_matches('/').to_string();
     let version_override = opts
         .version_override
         .as_deref()
@@ -397,10 +282,7 @@ pub fn build_and_publish_registry(opts: &BuildRegistryOptions) -> Result<Registr
     for entry in std::fs::read_dir(&opts.extensions_root)? {
         let entry = entry?;
         let p = entry.path();
-        if !p.is_dir() {
-            continue;
-        }
-        if !p.join("ragent-ext.toml").is_file() {
+        if !p.is_dir() || !p.join("ragent-ext.toml").is_file() {
             continue;
         }
         if let Some(ref only_name) = opts.only {
@@ -475,11 +357,33 @@ pub fn build_and_publish_registry(opts: &BuildRegistryOptions) -> Result<Registr
         let size_bytes = wasm_bytes.len() as u64;
 
         let blob_filename = format!("{name}-{version}.wasm");
-        std::fs::write(blobs_dir.join(&blob_filename), &wasm_bytes)?;
-        std::fs::write(
-            blobs_dir.join(format!("{blob_filename}.sha256")),
-            format!("{digest}  {blob_filename}\n"),
-        )?;
+        let sha_line = format!("{digest}  {blob_filename}\n");
+        if let Some(ref artifacts_dir) = opts.artifacts_dir {
+            std::fs::write(artifacts_dir.join(&blob_filename), &wasm_bytes)?;
+            std::fs::write(
+                artifacts_dir.join(format!("{blob_filename}.sha256")),
+                &sha_line,
+            )?;
+        }
+        if opts.stage_only {
+            extensions_index.insert(
+                name.clone(),
+                RegistryExtensionSummary {
+                    latest: version,
+                    kind: manifest.package.kind,
+                    description: manifest.package.description,
+                    package_path: format!("packages/{name}.json"),
+                },
+            );
+            continue;
+        }
+
+        if should_copy_blobs {
+            std::fs::write(blobs_dir.join(&blob_filename), &wasm_bytes)?;
+            std::fs::write(blobs_dir.join(format!("{blob_filename}.sha256")), &sha_line)?;
+            copied_blobs.insert(blob_filename.clone());
+            copied_blobs.insert(format!("{blob_filename}.sha256"));
+        }
 
         let pkg_json_path = packages_dir.join(format!("{name}.json"));
         let mut pkg_json: RegistryPackageJson = if pkg_json_path.is_file() {
@@ -496,7 +400,9 @@ pub fn build_and_publish_registry(opts: &BuildRegistryOptions) -> Result<Registr
         pkg_json.kind = manifest.package.kind;
         pkg_json.description = manifest.package.description.clone();
 
-        let wasm_url = if opts.relative_urls || base_url.is_empty() {
+        let wasm_url = if let Some(ref wbase) = wasm_base_url {
+            format!("{wbase}/{blob_filename}")
+        } else if opts.relative_urls || base_url.is_empty() {
             format!("blobs/{blob_filename}")
         } else {
             format!("{base_url}/blobs/{blob_filename}")
@@ -554,9 +460,17 @@ pub fn build_and_publish_registry(opts: &BuildRegistryOptions) -> Result<Registr
     repo_meta.updated_at = Some(Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
     let index_payload = RegistryIndexJson {
         schema_version: repo_manifest.schema_version,
-        repo: repo_meta,
+        repo: repo_meta.clone(),
         extensions: extensions_index,
     };
+    if opts.stage_only {
+        return Ok(index_payload);
+    }
+
+    if opts.prune_unreferenced_blobs {
+        let _ = prune_unreferenced_blobs_in_dir(&opts.out_dir, &base_url, &copied_blobs)?;
+    }
+
     std::fs::write(
         &index_path,
         format!("{}\n", serde_json::to_string_pretty(&index_payload)?),
@@ -570,7 +484,7 @@ pub fn build_and_publish_registry(opts: &BuildRegistryOptions) -> Result<Registr
     let collection = RepoCollectionSpec {
         schema_version: 1,
         repositories: vec![ExtensionRepoEntry {
-            name: repo_manifest.repo.name,
+            name: repo_meta.name,
             index_url: collection_index_url,
             enabled: true,
             allow: vec![],

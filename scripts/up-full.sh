@@ -2,11 +2,12 @@
 set -euo pipefail
 
 # Generic launcher that downloads the latest (or specified) ragents GitHub Release
-# (CLI + core worker binaries and all built-in WASM extensions), verifies SHA-256
-# checksums, generates a full-extension configuration, and runs `ragents up` either
-# directly on the host or inside a Docker/Podman container.
+# (CLI + core worker binaries), verifies SHA-256 checksums, generates a
+# full-extension configuration wired to the static 4-layer extension repository,
+# and runs `ragents up` either directly on the host or inside a Docker/Podman container.
 
 DEFAULT_REPO="rikaaa0928/ragents"
+DEFAULT_EXT_INDEX_URL="https://rikaaa0928.github.io/ragents/index.json"
 DEFAULT_VERSION="latest"
 DEFAULT_BIND="127.0.0.1:8080"
 DEFAULT_IMAGE_BASE="debian:bookworm-slim"
@@ -26,18 +27,6 @@ RUNTIME_EXTENSIONS=(
   "compaction"
   "session_history"
   "permissions"
-)
-
-ALL_RELEASE_WASMS=(
-  "ragent_shell_extension.wasm"
-  "ragent_file_editor_extension.wasm"
-  "ragent_image_viewer_extension.wasm"
-  "ragent_agents_md_extension.wasm"
-  "ragent_skills_extension.wasm"
-  "ragent_compaction_extension.wasm"
-  "ragent_session_history_extension.wasm"
-  "ragent_permissions_extension.wasm"
-  "ragent_authn_extension.wasm"
 )
 
 log_info() {
@@ -62,13 +51,15 @@ usage() {
   cat <<EOF
 Usage: $self_name [OPTIONS]
 
-Download a ragents GitHub Release (binaries + all WASM extensions), verify SHA-256
-checksums, generate a full-extension configuration, and start \`ragents up\` natively
-or inside a Linux container.
+Download a ragents GitHub Release (CLI + worker binaries), verify SHA-256 checksums,
+generate a full-extension configuration using the 4-layer static extension registry,
+and start \`ragents up\` natively or inside a Linux container.
 
 Release & Cache Options:
   --version <tag>                 Release tag or "latest" (env: RAGENTS_VERSION, default: latest)
   --repo <owner/repo>             GitHub repository (env: RAGENTS_GITHUB_REPO, default: $DEFAULT_REPO)
+  --ext-index-url <url>           Extension repository index.json URL
+                                  (env: RAGENTS_EXT_INDEX_URL, default: $DEFAULT_EXT_INDEX_URL)
   --data-dir <dir>                Cache/config/DB root directory
                                   (env: RAGENTS_DATA_DIR, default: \${XDG_DATA_HOME:-\$HOME/.local/share}/ragents-full)
   --force-download                Re-download and re-verify release assets even if cached
@@ -154,7 +145,7 @@ Examples:
     --workdir "\$PWD" \\
     --prompt "Summarize this repository structure"
 
-  # Containerized run (pulls Linux musl release + all WASM extensions automatically)
+  # Containerized run (pulls Linux musl release + auto-resolves WASM extensions from registry)
   $self_name --container \\
     --base-url https://api.openai.com/v1 \\
     --api-key "\$OPENAI_API_KEY" \\
@@ -332,23 +323,41 @@ resolve_latest_tag() {
     esac
   fi
 
-  if [ -z "$tag" ] || [ "$tag" = "latest" ]; then
+  # Ignore non-mainline tags (such as ext/* extension releases) if any marked as latest.
+  if ! printf '%s' "$tag" | grep -Eq '^v[0-9]'; then
+    tag=""
+  fi
+
+  if [ -z "$tag" ]; then
     local api_json=""
     local token="${GITHUB_TOKEN:-${GH_TOKEN:-}}"
     if [ -n "$token" ]; then
       api_json=$(curl -fsSL \
         -H "Accept: application/vnd.github+json" \
         -H "Authorization: Bearer ${token}" \
-        "https://api.github.com/repos/${repo}/releases/latest") || die "Failed to query GitHub releases API for ${repo}"
+        "https://api.github.com/repos/${repo}/releases?per_page=30" 2>/dev/null || true)
     else
       api_json=$(curl -fsSL \
         -H "Accept: application/vnd.github+json" \
-        "https://api.github.com/repos/${repo}/releases/latest") || die "Failed to query GitHub releases API for ${repo}"
+        "https://api.github.com/repos/${repo}/releases?per_page=30" 2>/dev/null || true)
     fi
-    tag=$(printf '%s\n' "$api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    if [ -n "$api_json" ]; then
+      if command -v python3 >/dev/null 2>&1; then
+        tag=$(printf '%s' "$api_json" | python3 -c '
+import json, re, sys
+for rel in json.load(sys.stdin):
+    if not rel.get("draft") and re.match(r"^v[0-9]", str(rel.get("tag_name") or "")):
+        print(rel["tag_name"])
+        break
+' 2>/dev/null || true)
+      fi
+      if [ -z "$tag" ]; then
+        tag=$(printf '%s\n' "$api_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | grep -E '^v[0-9]' | head -n 1)
+      fi
+    fi
   fi
 
-  [ -n "$tag" ] && [ "$tag" != "latest" ] || die "Could not determine latest release tag for repository '${repo}'. Pass --version <tag> explicitly."
+  [ -n "$tag" ] && [ "$tag" != "latest" ] || die "Could not determine latest mainline release tag (v*) for repository '${repo}'. Pass --version <tag> explicitly."
   printf '%s' "$tag"
 }
 
@@ -487,13 +496,11 @@ download_and_verify_asset() {
   log_info "Verified SHA-256 for ${asset_name}"
 }
 
-extract_release_assets() {
+extract_binary_archive() {
   local download_dir="$1"
   local bin_archive="$2"
-  local wasm_archive="$3"
-  local bin_dir="$4"
-  local wasm_dir="$5"
-  local force_dl="$6"
+  local bin_dir="$3"
+  local force_dl="$4"
 
   local bin_marker="${bin_dir}/.extracted.sha256"
   local bin_sha
@@ -505,35 +512,6 @@ extract_release_assets() {
     [ -x "${bin_dir}/ragents" ] || chmod 0755 "${bin_dir}/ragents"
     [ -x "${bin_dir}/ragents-core-worker" ] || chmod 0755 "${bin_dir}/ragents-core-worker"
     printf '%s\n' "$bin_sha" > "$bin_marker"
-  fi
-
-  local wasm_marker="${wasm_dir}/.extracted.sha256"
-  local wasm_sha
-  wasm_sha=$(awk 'NR==1 {print tolower($1)}' "${download_dir}/${wasm_archive}.sha256")
-  local need_wasm="false"
-  if [ "$force_dl" = "true" ] || [ ! -f "$wasm_marker" ] || [ "$(cat "$wasm_marker" 2>/dev/null || true)" != "$wasm_sha" ]; then
-    need_wasm="true"
-  else
-    local wasm_file
-    for wasm_file in "${ALL_RELEASE_WASMS[@]}"; do
-      if [ ! -f "${wasm_dir}/${wasm_file}" ]; then
-        need_wasm="true"
-        break
-      fi
-    done
-  fi
-
-  if [ "$need_wasm" = "true" ]; then
-    rm -rf "$wasm_dir"
-    mkdir -p "$wasm_dir"
-    tar -xzf "${download_dir}/${wasm_archive}" -C "$wasm_dir"
-    chmod 0644 "${wasm_dir}"/*.wasm 2>/dev/null || true
-    local ext_name
-    for ext_name in "${RUNTIME_EXTENSIONS[@]}"; do
-      [ -f "${wasm_dir}/ragent_${ext_name}_extension.wasm" ] \
-        || die "Expected WASM extension missing after extract: ${wasm_dir}/ragent_${ext_name}_extension.wasm"
-    done
-    printf '%s\n' "$wasm_sha" > "$wasm_marker"
   fi
 }
 
@@ -680,19 +658,14 @@ write_apiserver_toml() {
 
     printf '\n[[extensions.repositories]]\n'
     printf 'name = "default"\n'
-    printf 'index_url = "https://rikaaa0928.github.io/ragents/index.json"\n'
+    printf 'index_url = "%s"\n' "$(toml_escape "$ext_index_url")"
     printf 'enabled = true\n'
 
-    local ext wasm_local wasm_source_url sha
+    local ext
     for ext in "${RUNTIME_EXTENSIONS[@]}"; do
-      wasm_local="${wasm_dir_host}/ragent_${ext}_extension.wasm"
-      wasm_source_url="file://${wasm_dir_runtime}/ragent_${ext}_extension.wasm"
-      sha=$(sha256_of_file "$wasm_local")
       printf '\n[[extensions.install]]\n'
       printf 'id = "%s"\n' "$ext"
-      printf 'version = "0.1.0"\n'
-      printf 'wasm_url = "%s"\n' "$(toml_escape "$wasm_source_url")"
-      printf 'sha256 = "%s"\n' "$sha"
+      printf 'version = "latest"\n'
       printf 'enabled = true\n'
       case "$ext" in
         shell)
@@ -726,15 +699,6 @@ write_apiserver_toml() {
     done
   } > "$out_path"
   chmod 0600 "$out_path"
-}
-
-sha256_of_file() {
-  local f="$1"
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum "$f" | awk '{print $1}'
-  else
-    shasum -a 256 "$f" | awk '{print $1}'
-  fi
 }
 
 format_toml_string_array() {
@@ -887,6 +851,7 @@ main() {
   require_cmd tar
 
   local repo="${RAGENTS_GITHUB_REPO:-$DEFAULT_REPO}"
+  local ext_index_url="${RAGENTS_EXT_INDEX_URL:-}"
   local version="${RAGENTS_VERSION:-$DEFAULT_VERSION}"
   local default_data_dir="${XDG_DATA_HOME:-${HOME:-/tmp}/.local/share}/ragents-full"
   local data_dir="${RAGENTS_DATA_DIR:-$default_data_dir}"
@@ -962,6 +927,9 @@ main() {
       --repo)
         [ "$#" -ge 2 ] || die "Missing value for $1"
         repo="$2"; shift 2 ;;
+      --ext-index-url)
+        [ "$#" -ge 2 ] || die "Missing value for $1"
+        ext_index_url="$2"; shift 2 ;;
       --data-dir)
         [ "$#" -ge 2 ] || die "Missing value for $1"
         data_dir="$2"; shift 2 ;;
@@ -1216,7 +1184,18 @@ main() {
     resolved_platform=$(detect_container_platform "$resolved_runtime" "$container_platform")
   fi
 
-  local bin_archive wasm_archive="ragents-wasm-extensions.tar.gz"
+  if [ -z "$ext_index_url" ]; then
+    if [ "$repo" = "$DEFAULT_REPO" ]; then
+      ext_index_url="$DEFAULT_EXT_INDEX_URL"
+    else
+      local repo_owner repo_name
+      repo_owner=$(printf '%s' "${repo%%/*}" | tr '[:upper:]' '[:lower:]')
+      repo_name="${repo#*/}"
+      ext_index_url="https://${repo_owner}.github.io/${repo_name}/index.json"
+    fi
+  fi
+
+  local bin_archive
   bin_archive=$(resolve_binary_archive_name "$use_container" "$resolved_platform")
 
   local tag="$version"
@@ -1230,7 +1209,6 @@ main() {
   local download_dir="${release_root}/downloads"
   local arch_slug="${bin_archive%.tar.gz}"
   local bin_dir="${release_root}/bin-${arch_slug}"
-  local wasm_dir="${release_root}/wasm"
   local config_dir="${data_dir}/config"
   local host_db_dir="${data_dir}/data"
   local host_tmp_dir="${data_dir}/tmp"
@@ -1240,20 +1218,18 @@ main() {
   chmod 0700 "$config_dir" "$host_db_dir" "$host_tmp_dir" "$host_ext_cache_dir" 2>/dev/null || true
 
   download_and_verify_asset "$repo" "$tag" "$bin_archive" "$download_dir" "$force_download"
-  download_and_verify_asset "$repo" "$tag" "$wasm_archive" "$download_dir" "$force_download"
-  extract_release_assets "$download_dir" "$bin_archive" "$wasm_archive" "$bin_dir" "$wasm_dir" "$force_download"
+  extract_binary_archive "$download_dir" "$bin_archive" "$bin_dir" "$force_download"
 
   local apiserver_toml="${config_dir}/apiserver.toml"
   local daemon_toml="${config_dir}/daemon.toml"
 
-  local runtime_extensions_dir runtime_wasm_dir runtime_temp_root runtime_server_url
+  local runtime_extensions_dir runtime_temp_root runtime_server_url
   local runtime_allowed_ws_csv=""
   local runtime_skills_csv=""
   local container_mounts=()
 
   if [ "$use_container" = "true" ]; then
     runtime_extensions_dir="/var/lib/ragents/extensions"
-    runtime_wasm_dir="/etc/ragents/wasm"
     runtime_temp_root="/var/lib/ragents/tmp"
     if [ "$container_network" = "host" ]; then
       runtime_server_url="http://${bind_addr}"
@@ -1262,7 +1238,6 @@ main() {
     fi
   else
     runtime_extensions_dir="$host_ext_cache_dir"
-    runtime_wasm_dir="$wasm_dir"
     runtime_temp_root="$host_tmp_dir"
     runtime_server_url="http://${bind_addr}"
   fi
@@ -1328,8 +1303,6 @@ main() {
   if [ -n "$custom_apiserver_config" ]; then
     apiserver_toml=$(abs_file_path "$custom_apiserver_config")
   else
-    local wasm_dir_host="$wasm_dir"
-    local wasm_dir_runtime="$runtime_wasm_dir"
     local skills_allowed_arr=()
     if [ "$include_global_skills" = "true" ]; then
       if [ "$use_container" = "true" ]; then
@@ -1391,7 +1364,7 @@ main() {
 
   if [ "$print_config" = "true" ] || [ "$download_only" = "true" ]; then
     log_info "Binaries directory:   $bin_dir"
-    log_info "WASM extensions dir:  $wasm_dir"
+    log_info "Extension registry:   $ext_index_url"
     log_info "apiserver config:     $apiserver_toml"
     log_info "daemon config:        $daemon_toml"
     if [ "$print_config" = "true" ]; then
@@ -1414,7 +1387,7 @@ main() {
 
     export RAGENTS_APISERVER_CONFIG="$apiserver_toml"
     export RAGENTS_WORKER_BIN="${bin_dir}/ragents-core-worker"
-    export RAGENTS_EXTENSIONS_DIR="$wasm_dir"
+    export RAGENTS_EXTENSIONS_DIR="$host_ext_cache_dir"
     if [ -z "$custom_apiserver_config" ]; then
       # Providers/models are already written into generated apiserver.toml; avoid duplicate merges.
       unset RAGENTS_BASE_URL RAGENTS_MODEL || true
@@ -1495,7 +1468,6 @@ main() {
 
   run_args+=(
     -v "${bin_dir}:/opt/ragents/bin:ro"
-    -v "${wasm_dir}:/etc/ragents/wasm:ro"
     -v "${host_ext_cache_dir}:/var/lib/ragents/extensions"
     -v "${apiserver_toml}:/etc/ragents/config/apiserver.toml:ro"
     -v "${daemon_toml}:/etc/ragents/config/daemon.toml:ro"
@@ -1523,7 +1495,7 @@ main() {
   run_args+=(
     -e "RAGENTS_APISERVER_CONFIG=/etc/ragents/config/apiserver.toml"
     -e "RAGENTS_WORKER_BIN=/opt/ragents/bin/ragents-core-worker"
-    -e "RAGENTS_EXTENSIONS_DIR=/etc/ragents/wasm"
+    -e "RAGENTS_EXTENSIONS_DIR=/var/lib/ragents/extensions"
   )
 
   if [ -n "${RAGENTS_API_KEY:-}" ]; then

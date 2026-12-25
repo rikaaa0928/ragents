@@ -15,7 +15,7 @@
 无需本地安装 Rust 工具链，通过 [`scripts/up-full.sh`](./scripts/up-full.sh) 即可自动完成以下流程并启动全插件版 `ragents up`：
 
 1. 自动解析目标 GitHub Release（默认 `latest`，可通过 `--version` 指定版本）。
-2. 按宿主机或容器目标架构下载预编译二进制（`ragents` + `ragents-core-worker`）与全部内置 WASM 扩展包（`ragents-wasm-extensions.tar.gz`），并校验 `.sha256` 校验和。
+2. 按宿主机或容器目标架构下载预编译二进制（`ragents` + `ragents-core-worker`）并校验 `.sha256` 校验和；内置 WASM 扩展则由 `apiserver` 对接静态扩展仓库（默认 `https://rikaaa0928.github.io/ragents/index.json`，可通过 `--ext-index-url` 覆盖）解析版本后，由 `daemon` 按 SHA-256 从对应扩展 GitHub Release 自动拉取缓存（主版本 Release 不再打包 `ragents-wasm-extensions.tar.gz`）。
 3. 自动生成全扩展 `daemon.toml`（默认启用 `shell`、`file_editor`、`image_viewer`、`agents_md`、`skills`、`compaction`、`session_history`、`permissions` 共 8 个运行时扩展；权限默认采用无限制放行模式 `--permission-mode allow`，同时支持按需通过参数收敛为 `ask` / `strict` 及细粒度 `allow`/`deny` 规则）与 `apiserver.toml`（API Key 与集群 Token 仅通过环境变量注入，不落盘写入明文）。
 4. 支持在宿主机直接启动（macOS arm64 / Linux x86_64 / Linux aarch64），或通过 `--container` 在 Docker / Podman 容器中自动运行 Linux 静态 `musl` 版本。
 
@@ -103,8 +103,9 @@ curl -fsSL https://raw.githubusercontent.com/rikaaa0928/ragents/main/scripts/up-
 
 | 分类 | 参数 | 默认值 / 环境变量 | 说明 |
 | :--- | :--- | :--- | :--- |
-| **Release** | `--version <tag>` | `latest` (`RAGENTS_VERSION`) | 指定 Release Tag（如 `v0.1.11`）或 `latest` |
+| **Release** | `--version <tag>` | `latest` (`RAGENTS_VERSION`) | 指定 Release Tag（如 `v0.1.12`）或 `latest` |
 | | `--repo <owner/repo>` | `rikaaa0928/ragents` (`RAGENTS_GITHUB_REPO`) | GitHub 仓库 |
+| | `--ext-index-url <url>` | `https://rikaaa0928.github.io/ragents/index.json` (`RAGENTS_EXT_INDEX_URL`) | 默认 4 层静态扩展仓库 `index.json` 地址 |
 | | `--data-dir <dir>` | `${XDG_DATA_HOME:-~/.local/share}/ragents-full` | 缓存下载包、配置与 SQLite 数据目录 |
 | | `--force-download` / `--download-only` / `--print-config` | `false` | 强制重新下载校验 / 仅下载生成配置不启动 / 打印生成配置 |
 | **LLM** | `--base-url <url[,url2]>` | `RAGENTS_BASE_URL` | OpenResponses `/v1` 端点（支持逗号分隔多提供商） |
@@ -206,6 +207,13 @@ ragents --server http://127.0.0.1:8080 ext list
 ragents ext repo init ./my-ext-repo --name acme
 ragents ext new my_tool --dir ./my-ext-repo --kind session_wasm
 ragents ext build --extensions-root ./my-ext-repo --out-dir ./dist-registry
+
+# 若将 .wasm 二进制托管到 GitHub Release、仅将轻量 JSON 元数据发布到 gh-pages：
+ragents ext build --extensions-root ./my-ext-repo --artifacts-dir ./release-assets --stage-only
+ragents ext build --extensions-root ./my-ext-repo --out-dir ./gh-pages \
+  --base-url https://acme.github.io/exts \
+  --wasm-base-url https://github.com/acme/exts/releases/download/ext%2Fmy_tool-v0.1.0 \
+  --prune-unreferenced-blobs
 
 # Pinned 模式：固定节点与工作目录执行（扩展由集群/节点目录自动解析缓存）
 ragents run \

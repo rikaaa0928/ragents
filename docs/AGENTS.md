@@ -67,5 +67,5 @@ cargo test -p chatroom-server \
 ```
 
 ### 3.3 版本发布与上线纪律
-- 两个仓库均通过推送 `v*.*.*` Tag 触发 `.github/workflows/release.yml` 自动构建多平台静态 `musl` / macOS 二进制与 `.wasm` / `index.html` 发布包；若修改了 `ragents` 且需要 `ragents-chat` 引用新协议，必须**先推送 `ragents` 至 `main` 并打 Tag，再更新/构建 `ragents-chat`**（确保 CI 拉取到最新远端代码）。
+- `ragents` 通过推送 `v*.*.*` Tag 触发 `.github/workflows/release.yml` 构建多平台静态 `musl` / macOS 二进制，通过 `ext/*-v*.*.*` 触发 `.github/workflows/ext-publish.yml` 将 `.wasm` 二进制上传至 GitHub Release 并同步更新 `gh-pages` 静态仓库元数据；`ragents-chat` 通过 `v*.*.*` 构建多平台二进制与 `index.html` / bundle，通过 `ext/*-v*.*.*` 独立发布扩展 Release 与 `gh-pages` 元数据。若修改了 `ragents` 且需要 `ragents-chat` 引用新协议，必须**先推送 `ragents` 至 `main` 并打 Tag，再更新/构建 `ragents-chat`**（确保 CI 拉取到最新远端代码）。
 - 在部署重启线上服务或 `ragents-daemon` 前，必须先检查集群活跃会话/Runner 数（`active_runners == 0`），避免打断正在运行的 Agent 任务；下载 GitHub Release 产物后须校验 `.sha256`。

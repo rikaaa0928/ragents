@@ -110,57 +110,10 @@ jobs:
           name: ragents-darwin-aarch64
           path: dist/*
 
-  build-wasm:
-    name: Build WASM extensions
-    runs-on: ubuntu-24.04
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: wasm32-wasip2
-
-      - name: Cache Rust WASM artifacts
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: wasm32-wasip2
-          workspaces: |
-            extensions/shell
-            extensions/file_editor
-            extensions/image_viewer
-            extensions/agents_md
-            extensions/skills
-            extensions/compaction
-            extensions/session_history
-            extensions/permissions
-            extensions/authn
-
-      - name: Build all WASM extensions
-        run: ./scripts/build-extensions.sh
-
-      - name: Package WASM extensions archive
-        run: |
-          mkdir -p dist stage
-          for ext in shell file_editor image_viewer agents_md skills compaction session_history permissions authn; do
-            cp "extensions/${ext}/target/wasm32-wasip2/release/ragent_${ext}_extension.wasm" stage/
-          done
-          chmod 0644 stage/*.wasm
-          tar -czf dist/ragents-wasm-extensions.tar.gz -C stage .
-          (cd dist && sha256sum ragents-wasm-extensions.tar.gz > ragents-wasm-extensions.tar.gz.sha256)
-
-      - name: Upload WASM artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: ragents-wasm-extensions
-          path: dist/*
-
   release:
     name: Publish GitHub Release
-    needs: [build-linux, build-wasm, build-darwin]
-    if: ${{ always() && needs.build-linux.result == 'success' && needs.build-wasm.result == 'success' }}
+    needs: [build-linux, build-darwin]
+    if: ${{ always() && needs.build-linux.result == 'success' }}
     runs-on: ubuntu-24.04
 
     steps:

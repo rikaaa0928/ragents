@@ -129,3 +129,54 @@ async fn test_cli_ext_search_and_info_honor_repo_allow_deny() {
         .unwrap_err();
     assert!(blocked_err.to_string().contains("allow/deny filter"));
 }
+
+#[test]
+fn test_cli_ext_build_release_hosting_flags() {
+    let cli = Cli::try_parse_from([
+        "ragents",
+        "ext",
+        "build",
+        "--extensions-root",
+        "./exts",
+        "--out-dir",
+        "./pages",
+        "--base-url",
+        "https://acme.github.io/exts",
+        "--wasm-base-url",
+        "https://github.com/acme/exts/releases/download/ext%2Fall-v0.1.0",
+        "--artifacts-dir",
+        "./release-assets",
+        "--stage-only",
+        "--prune-unreferenced-blobs",
+    ])
+    .unwrap();
+    let Commands::Ext {
+        cmd:
+            ExtSubcommand::Build {
+                base_url,
+                absolute_urls,
+                wasm_base_url,
+                artifacts_dir,
+                stage_only,
+                copy_blobs,
+                prune_unreferenced_blobs,
+                ..
+            },
+    } = cli.command
+    else {
+        panic!("expected Ext Build");
+    };
+    assert_eq!(base_url, "https://acme.github.io/exts");
+    assert!(!absolute_urls);
+    assert_eq!(
+        wasm_base_url.as_deref(),
+        Some("https://github.com/acme/exts/releases/download/ext%2Fall-v0.1.0")
+    );
+    assert_eq!(
+        artifacts_dir.as_deref(),
+        Some(std::path::Path::new("./release-assets"))
+    );
+    assert!(stage_only);
+    assert!(!copy_blobs);
+    assert!(prune_unreferenced_blobs);
+}

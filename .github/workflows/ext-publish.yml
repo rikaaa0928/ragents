@@ -10,38 +10,100 @@ on:
         description: "Single extension directory name (blank = publish all extensions)"
         required: false
         default: ""
+      release_tag:
+        description: "Optional GitHub Release tag (defaults to ext/<name>-v<ver> or ext/all-r<run_number>)"
+        required: false
+        default: ""
+      clean_registry:
+        description: "Reset gh-pages packages/ and blobs/ before publishing all extensions"
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
+
+concurrency:
+  group: ext-publish-${{ github.repository }}
+  cancel-in-progress: false
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   publish-registry:
-    name: Build WASM & Update gh-pages Registry
+    name: Build WASM, Publish Release & Update gh-pages Registry
     runs-on: ubuntu-24.04
 
     steps:
       - name: Checkout main/tag
         uses: actions/checkout@v4
 
-      - name: Determine target extension & version
+      - name: Determine target extension, version, and release tag
         id: meta
+        env:
+          INPUT_EXTENSION: ${{ inputs.extension }}
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+          INPUT_CLEAN_REGISTRY: ${{ inputs.clean_registry }}
         run: |
-          EXT_NAME="${{ inputs.extension }}"
-          EXT_VER=""
-          if [[ "${GITHUB_REF}" == refs/tags/ext/* ]]; then
-            TAG="${GITHUB_REF#refs/tags/ext/}"
-            EXT_NAME="${TAG%-v*}"
-            EXT_VER="${TAG##*-v}"
-            if [ "${EXT_NAME}" = "all" ]; then
-              EXT_NAME=""
-              EXT_VER=""
-            fi
-          fi
-          echo "ext_name=${EXT_NAME}" >> "$GITHUB_OUTPUT"
-          echo "ext_ver=${EXT_VER}" >> "$GITHUB_OUTPUT"
+          python3 - <<'PY'
+          import os
+          import tomllib
+          import urllib.parse
+          from pathlib import Path
+
+          github_ref = os.environ["GITHUB_REF"]
+          input_ext = os.environ.get("INPUT_EXTENSION", "").strip()
+          input_tag = os.environ.get("INPUT_RELEASE_TAG", "").strip()
+          clean_registry = os.environ.get("INPUT_CLEAN_REGISTRY", "false").strip().lower() == "true"
+          run_number = os.environ.get("GITHUB_RUN_NUMBER", "1").strip()
+
+          ext_name = ""
+          ext_ver = ""
+          if github_ref.startswith("refs/tags/ext/"):
+              release_tag = github_ref.removeprefix("refs/tags/")
+              suffix = github_ref.removeprefix("refs/tags/ext/")
+              if "-v" not in suffix:
+                  raise SystemExit(f"Invalid extension tag format: {release_tag}")
+              raw_name, raw_ver = suffix.rsplit("-v", 1)
+              if raw_name == "all":
+                  release_name = f"Extensions Bundle ({release_tag})"
+              else:
+                  ext_name = raw_name
+                  ext_ver = raw_ver
+                  release_name = f"Extension: {ext_name} v{ext_ver}"
+          else:
+              ext_name = input_ext
+              if clean_registry and ext_name:
+                  raise SystemExit("clean_registry requires extension input to be blank (publish all)")
+              if ext_name:
+                  manifest_path = Path("extensions") / ext_name / "ragent-ext.toml"
+                  if not manifest_path.is_file():
+                      raise SystemExit(f"Missing extension manifest: {manifest_path}")
+                  with manifest_path.open("rb") as f:
+                      pkg_ver = str(tomllib.load(f)["package"]["version"]).strip()
+                  if input_tag:
+                      release_tag = input_tag
+                      if "-v" in input_tag:
+                          _, tag_ver = input_tag.rsplit("-v", 1)
+                          if tag_ver:
+                              ext_ver = tag_ver
+                  else:
+                      release_tag = f"ext/{ext_name}-v{pkg_ver}"
+                  release_name = f"Extension: {ext_name} v{ext_ver or pkg_ver}"
+              else:
+                  release_tag = input_tag or f"ext/all-r{run_number}"
+                  release_name = f"Extensions Bundle ({release_tag})"
+
+          encoded_tag = urllib.parse.quote(release_tag, safe="")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+              out.write(f"ext_name={ext_name}\n")
+              out.write(f"ext_ver={ext_ver}\n")
+              out.write(f"release_tag={release_tag}\n")
+              out.write(f"encoded_release_tag={encoded_tag}\n")
+              out.write(f"release_name={release_name}\n")
+              out.write(f"clean_registry={'true' if clean_registry else 'false'}\n")
+          PY
 
       - name: Install Rust toolchain with wasm32-wasip2
         uses: dtolnay/rust-toolchain@stable
@@ -56,27 +118,69 @@ jobs:
             ./scripts/build-extensions.sh
           fi
 
+      - name: Stage WASM & SHA-256 assets for GitHub Release
+        run: |
+          ASSETS_DIR="${{ runner.temp }}/ext_assets"
+          rm -rf "${ASSETS_DIR}"
+          ARGS=(
+            --extensions-root extensions
+            --artifacts-dir "${ASSETS_DIR}"
+            --stage-only
+          )
+          if [ -n "${{ steps.meta.outputs.ext_name }}" ]; then
+            ARGS+=(--only "${{ steps.meta.outputs.ext_name }}")
+          fi
+          if [ -n "${{ steps.meta.outputs.ext_ver }}" ]; then
+            ARGS+=(--version-override "${{ steps.meta.outputs.ext_ver }}")
+          fi
+          python3 scripts/publish-ext-registry.py "${ARGS[@]}"
+          (cd "${ASSETS_DIR}" && sha256sum *.wasm | sort > SHA256SUMS.txt)
+
+      - name: Publish GitHub Release with WASM assets
+        id: gh_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: ${{ steps.meta.outputs.release_name }}
+          prerelease: false
+          make_latest: "false"
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: ${{ runner.temp }}/ext_assets/*
+
       - name: Checkout gh-pages branch
         run: |
+          PAGES_DIR="${{ runner.temp }}/gh_pages"
+          rm -rf "${PAGES_DIR}"
           git fetch origin gh-pages || true
-          mkdir -p _gh_pages
           if git show-ref --verify --quiet refs/remotes/origin/gh-pages; then
-            git worktree add _gh_pages origin/gh-pages
+            git worktree add "${PAGES_DIR}" origin/gh-pages
           else
-            git worktree add --orphan -b gh-pages _gh_pages
-            rm -rf _gh_pages/*
+            git worktree add --orphan -b gh-pages "${PAGES_DIR}"
+            rm -rf "${PAGES_DIR:?}"/*
           fi
 
-      - name: Update static 4-layer registry files
+      - name: Update static 4-layer metadata on gh-pages
+        env:
+          GH_RELEASE_ASSETS: ${{ steps.gh_release.outputs.assets }}
         run: |
+          PAGES_DIR="${{ runner.temp }}/gh_pages"
+          ASSETS_JSON="${{ runner.temp }}/gh_release_assets.json"
+          printf '%s' "${GH_RELEASE_ASSETS:-[]}" > "${ASSETS_JSON}"
+          if [ "${{ steps.meta.outputs.clean_registry }}" = "true" ]; then
+            rm -rf "${PAGES_DIR}/packages" "${PAGES_DIR}/blobs" "${PAGES_DIR}/index.json" "${PAGES_DIR}/collection.toml"
+          fi
           OWNER="${GITHUB_REPOSITORY_OWNER,,}"
           REPO_NAME="${GITHUB_REPOSITORY#*/}"
           BASE_URL="https://${OWNER}.github.io/${REPO_NAME}"
+          WASM_BASE_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${{ steps.meta.outputs.encoded_release_tag }}"
           ARGS=(
             --extensions-root extensions
-            --out-dir _gh_pages
+            --out-dir "${PAGES_DIR}"
             --base-url "${BASE_URL}"
-            --relative-urls
+            --wasm-base-url "${WASM_BASE_URL}"
+            --github-release-assets "${ASSETS_JSON}"
+            --prune-unreferenced-blobs
           )
           if [ -n "${{ steps.meta.outputs.ext_name }}" ]; then
             ARGS+=(--only "${{ steps.meta.outputs.ext_name }}")
@@ -88,7 +192,8 @@ jobs:
 
       - name: Commit & push gh-pages
         run: |
-          cd _gh_pages
+          PAGES_DIR="${{ runner.temp }}/gh_pages"
+          cd "${PAGES_DIR}"
           touch .nojekyll
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -96,6 +201,6 @@ jobs:
           if git diff --cached --quiet; then
             echo "No registry changes to commit."
           else
-            git commit -m "chore(ext): publish ${GITHUB_REF_NAME:-registry}"
+            git commit -m "chore(ext): publish ${{ steps.meta.outputs.release_tag }}"
             git push origin HEAD:gh-pages
           fi

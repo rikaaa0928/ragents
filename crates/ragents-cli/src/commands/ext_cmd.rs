@@ -108,25 +108,55 @@ pub(super) async fn run_ext_command(client: &RagentsClient, cmd: ExtSubcommand) 
             out_dir,
             base_url,
             absolute_urls,
+            wasm_base_url,
+            artifacts_dir,
+            stage_only,
+            copy_blobs,
+            prune_unreferenced_blobs,
             only,
             version_override,
             skip_cargo,
         } => {
+            let has_wasm_base = wasm_base_url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|s| !s.is_empty());
+            if absolute_urls && has_wasm_base {
+                bail!("--absolute-urls cannot be combined with --wasm-base-url");
+            }
+            if absolute_urls && base_url.trim().is_empty() {
+                bail!("--absolute-urls requires --base-url");
+            }
             let idx = build_and_publish_registry(&BuildRegistryOptions {
                 extensions_root,
                 out_dir: out_dir.clone(),
                 base_url,
-                relative_urls: !absolute_urls,
+                relative_urls: !absolute_urls && !has_wasm_base,
+                wasm_base_url,
+                artifacts_dir: artifacts_dir.clone(),
+                stage_only,
+                copy_blobs,
+                prune_unreferenced_blobs,
                 only,
                 version_override,
                 skip_cargo,
             })?;
-            println!(
-                "Built static extension registry '{}' at {} ({} extension(s))",
-                idx.repo.name,
-                out_dir.display(),
-                idx.extensions.len()
-            );
+            if stage_only {
+                let target = artifacts_dir.unwrap_or_else(|| out_dir.clone());
+                println!(
+                    "Staged {} extension artifact(s) for '{}' into {}",
+                    idx.extensions.len(),
+                    idx.repo.name,
+                    target.display()
+                );
+            } else {
+                println!(
+                    "Built static extension registry '{}' at {} ({} extension(s))",
+                    idx.repo.name,
+                    out_dir.display(),
+                    idx.extensions.len()
+                );
+            }
             Ok(())
         }
         ExtSubcommand::Install {
