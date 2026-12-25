@@ -18,9 +18,9 @@
       "security": {
         "permissions_hint": {}
       },
-      "sha256": "5cf6f696dd8d3cc6977065b4f4f7707dc8621ddf7431b469d2ddf9bf9d9379da",
-      "size_bytes": 262060,
-      "wasm_url": "blobs/agents_md-0.1.0.wasm",
+      "sha256": "b79f466902e97bde4bb9b57e2baf234b32b66cfa5b86b4dec4280fe9644e55da",
+      "size_bytes": 263623,
+      "wasm_url": "https://github.com/rikaaa0928/ragents/releases/download/ext/all-r3/agents_md-0.1.0.wasm",
       "wit_version": "^1.0.0",
       "yanked": false
     }

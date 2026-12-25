@@ -17,9 +17,9 @@
       "security": {
         "permissions_hint": {}
       },
-      "sha256": "296d8f0ab683f899fba9f2c8ad3f3f7982468ad27cc8c6f4c7409f510d074987",
-      "size_bytes": 369913,
-      "wasm_url": "blobs/shell-0.1.0.wasm",
+      "sha256": "983732db192e327508e56eb9b08ece6e9d7b8b8649d7f28b4d6925ce6cdeed34",
+      "size_bytes": 368733,
+      "wasm_url": "https://github.com/rikaaa0928/ragents/releases/download/ext/all-r3/shell-0.1.0.wasm",
       "wit_version": "^1.0.0",
       "yanked": false
     }

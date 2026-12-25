@@ -13,9 +13,9 @@
       "security": {
         "permissions_hint": {}
       },
-      "sha256": "32fc945c1f07060c553b18dcd2c6cd2f38e288e9f2fd887d610d3ca9bb34426e",
-      "size_bytes": 372550,
-      "wasm_url": "blobs/session_history-0.1.0.wasm",
+      "sha256": "1074f62ec1c0c3ec4dcb9120087d1b4f809927ba0f1b6c11cd2c1367d3ecbd24",
+      "size_bytes": 372191,
+      "wasm_url": "https://github.com/rikaaa0928/ragents/releases/download/ext/all-r3/session_history-0.1.0.wasm",
       "wit_version": "^1.0.0",
       "yanked": false
     }

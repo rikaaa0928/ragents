@@ -18,9 +18,9 @@
       "security": {
         "permissions_hint": {}
       },
-      "sha256": "99b658fe15db8ce9d59c2a66d4300ef21736918bed56813553b4778f5c6b049e",
-      "size_bytes": 1446892,
-      "wasm_url": "blobs/image_viewer-0.1.0.wasm",
+      "sha256": "8136aa6b7606fc55e2e16d66d069772c851956c19a2610c4ddd7fff725040483",
+      "size_bytes": 1461336,
+      "wasm_url": "https://github.com/rikaaa0928/ragents/releases/download/ext/all-r3/image_viewer-0.1.0.wasm",
       "wit_version": "^1.0.0",
       "yanked": false
     }

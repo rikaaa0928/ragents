@@ -13,9 +13,9 @@
       "security": {
         "permissions_hint": {}
       },
-      "sha256": "8ed631c877e3d36934a8fc71e8c9c33edcf88fccc185524bfffa5dd8004bcd93",
-      "size_bytes": 280258,
-      "wasm_url": "blobs/permissions-0.1.0.wasm",
+      "sha256": "b7da9b7b589f16f4f53a2c4f15ec7e66e35323e01f65b140e33a04b03ed326be",
+      "size_bytes": 283612,
+      "wasm_url": "https://github.com/rikaaa0928/ragents/releases/download/ext/all-r3/permissions-0.1.0.wasm",
       "wit_version": "^1.0.0",
       "yanked": false
     }

@@ -20,9 +20,9 @@
           ]
         }
       },
-      "sha256": "7b83408b94169ee9b595b3776b76ced9d7ca3badf6e2d4739bd58178bff77cd7",
-      "size_bytes": 366249,
-      "wasm_url": "blobs/skills-0.1.0.wasm",
+      "sha256": "62416003bf6028bfbf58299cd6423356682aa4a092329992c8f5e98016716ab2",
+      "size_bytes": 371518,
+      "wasm_url": "https://github.com/rikaaa0928/ragents/releases/download/ext/all-r3/skills-0.1.0.wasm",
       "wit_version": "^1.0.0",
       "yanked": false
     }

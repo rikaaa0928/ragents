@@ -13,9 +13,9 @@
       "security": {
         "permissions_hint": {}
       },
-      "sha256": "4b667520b809bdc00c7299f9cb94a1bac17da67e7cb50f50a28fec21899c3298",
-      "size_bytes": 284177,
-      "wasm_url": "blobs/authn-0.1.0.wasm",
+      "sha256": "b1cfc8e30e9d9eddbd7d3bdb09983b4a23758ee00947ef6d0f4b9ab3ac032bae",
+      "size_bytes": 282855,
+      "wasm_url": "https://github.com/rikaaa0928/ragents/releases/download/ext/all-r3/authn-0.1.0.wasm",
       "wit_version": "^1.0.0",
       "yanked": false
     }
