@@ -25,7 +25,7 @@ impl AgentDaemon {
         activation: Activation,
         lease_epoch: LeaseEpoch,
         cluster_system_prompt: String,
-        node_spec: NodeSpec,
+        node: Node,
         cluster_default_model: Option<String>,
         cluster_model_provider: Option<ResolvedModelProvider>,
         effective_extensions_spec: Vec<EffectiveExtensionSpec>,
@@ -69,8 +69,8 @@ impl AgentDaemon {
                 .ensure_cached_shas(interceptor_snapshot.wasm_sha256s())
                 .await;
 
-            daemon.sync_grants_from_node_spec(&node_spec);
-            daemon.sync_session_grants(&sess_id, &session.spec.permissions);
+            daemon.apply_live_node(&node);
+            daemon.sync_session_grants(&sess_id, &session.mut_spec.permissions);
 
             let (resolved_extensions, _ext_pin_guard) = match daemon
                 .extension_cache
@@ -103,8 +103,8 @@ impl AgentDaemon {
                     .model_override
                     .as_ref()
                     .map(|m| m.name.clone())
-                    .or_else(|| session.spec.model.as_ref().map(|m| m.name.clone()))
-                    .or_else(|| daemon.config.default_model.clone());
+                    .or_else(|| session.mut_spec.model.as_ref().map(|m| m.name.clone()))
+                    .or_else(|| node.status.default_model.clone());
                 let is_local_model = explicit_model
                     .as_deref()
                     .map(|m| daemon.config.models.contains_key(m) || disc.contains_key(m))
@@ -113,7 +113,7 @@ impl AgentDaemon {
                             && (!daemon.config.models.is_empty() || !disc.is_empty())
                     });
 
-                let resolved_provider = if daemon.config.use_cluster_models && !is_local_model {
+                let resolved_provider = if node.status.use_cluster_models && !is_local_model {
                     let target_for_rpc = explicit_model
                         .clone()
                         .or_else(|| cluster_default_model.clone());
@@ -151,7 +151,7 @@ impl AgentDaemon {
                 match daemon.config.merge_for_activation_with_cluster_context(
                     &disc,
                     &cluster_system_prompt,
-                    &node_spec,
+                    &node,
                     cluster_default_model.as_deref(),
                     resolved_provider.as_ref(),
                     resolved_extensions,
@@ -181,7 +181,7 @@ impl AgentDaemon {
                 .temp_root_dir
                 .join("sessions")
                 .join(sess_id.as_str());
-            let extra_tmp_dirs = session.spec.extra_tmp_dirs.clone();
+            let extra_tmp_dirs = session.mut_spec.extra_tmp_dirs.clone();
             let ancestor_tmp_dirs: Vec<PathBuf> = session
                 .status
                 .ancestor_session_ids
@@ -210,7 +210,7 @@ impl AgentDaemon {
             }
 
             let task_cancel = daemon_shutdown.child_token();
-            if activation.spec.desired_phase == DesiredActivationPhase::Cancelled {
+            if activation.mut_spec.desired_phase == DesiredActivationPhase::Cancelled {
                 task_cancel.cancel();
             }
 
@@ -388,8 +388,9 @@ impl AgentDaemon {
                 effective_permissions: runtime_permissions,
                 tool_policy: activation.spec.tool_policy.clone(),
                 model_endpoint,
-                max_turns: daemon.config.max_turns,
-                max_tool_calls_per_turn: daemon.config.effective_max_tool_calls_per_turn(),
+                max_turns: node.status.max_turns,
+                max_tool_calls_per_turn: (node.status.max_tool_calls_per_turn > 0)
+                    .then_some(node.status.max_tool_calls_per_turn),
             };
 
             let effective_model_backend: Arc<dyn ModelBackend> = if interceptor_snapshot.is_empty()
@@ -542,6 +543,7 @@ pub(super) fn policy_layer_to_capability_grants(
 
 pub(super) async fn execute_node_extension_call(
     config: &DaemonConfig,
+    live_node: Option<&Node>,
     cache: &ExtensionCacheManager,
     req: NodeExtensionCallRequest,
 ) -> NodeExtensionCallResponse {
@@ -576,7 +578,10 @@ pub(super) async fn execute_node_extension_call(
     }
 
     let _ = std::fs::create_dir_all(&config.temp_root_dir);
-    let mut preopen_dirs: Vec<PathBuf> = config.effective_allowed_workspace_dirs();
+    let mut preopen_dirs: Vec<PathBuf> = match live_node {
+        Some(n) => config.effective_allowed_workspace_dirs_for_node(n),
+        None => config.effective_allowed_workspace_dirs(),
+    };
     if !preopen_dirs.contains(&config.temp_root_dir) {
         preopen_dirs.push(config.temp_root_dir.clone());
     }
@@ -584,6 +589,10 @@ pub(super) async fn execute_node_extension_call(
     if !preopen_dirs.contains(&sys_tmp) {
         preopen_dirs.push(sys_tmp);
     }
+    let validate_ws = |p: &PathBuf| match live_node {
+        Some(n) => config.validate_workspace_path_for_node(n, p).is_ok(),
+        None => config.validate_workspace_path(p).is_ok(),
+    };
 
     if let Some(arr) = req.config.get("preopen_dirs").and_then(|v| v.as_array()) {
         for item in arr {
@@ -594,7 +603,7 @@ pub(super) async fn execute_node_extension_call(
                         let _ = std::fs::create_dir_all(&p);
                     }
                 }
-                if config.validate_workspace_path(&p).is_ok() && !preopen_dirs.contains(&p) {
+                if validate_ws(&p) && !preopen_dirs.contains(&p) {
                     preopen_dirs.push(p);
                 }
             }
@@ -606,7 +615,7 @@ pub(super) async fn execute_node_extension_call(
         .get("primary_root")
         .and_then(|v| v.as_str())
         .map(PathBuf::from)
-        .filter(|p| config.validate_workspace_path(p).is_ok())
+        .filter(validate_ws)
         .or_else(|| preopen_dirs.first().cloned())
         .unwrap_or_else(|| config.temp_root_dir.clone());
 
@@ -632,9 +641,17 @@ pub(super) async fn execute_node_extension_call(
         serde_json::Value::Object(map) => map,
         _ => serde_json::Map::new(),
     };
+    let allowed_dir_strings: Vec<String> = match live_node {
+        Some(n) => config
+            .effective_allowed_workspace_dirs_for_node(n)
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect(),
+        None => config.effective_allowed_workspace_dir_strings(),
+    };
     init_cfg.insert(
         "node_allowed_workspace_dirs".to_string(),
-        serde_json::to_value(config.effective_allowed_workspace_dir_strings()).unwrap_or_default(),
+        serde_json::to_value(allowed_dir_strings).unwrap_or_default(),
     );
     init_cfg.insert(
         "node_temp_root_dir".to_string(),

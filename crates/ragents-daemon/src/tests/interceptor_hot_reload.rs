@@ -79,7 +79,7 @@ async fn create_pinned_session(
     client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new(sid)),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new(node_id),
@@ -87,14 +87,10 @@ async fn create_pinned_session(
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(prompt)),
         })
@@ -639,17 +635,20 @@ async fn test_node_interceptor_patch_and_evaluate_permission_hot_reload_without_
     client
         .patch_node(
             &NodeId::new("node_perm_hr"),
-            PatchNodeSpecRequest {
-                extra_interceptors: Some(vec![ClusterInterceptorSpec {
-                    id: "perm_dyn".to_string(),
-                    driver: ClusterInterceptorDriver::Webhook { endpoint: hook_url },
-                    hooks: vec![DaemonHookKind::EvaluatePermission],
-                    priority: 10,
-                    timeout_ms: 2000,
-                    fail_policy: ExtensionFailPolicy::FailClosed,
-                    enabled: true,
-                    config: serde_json::json!({ "mode": "allow" }),
-                }]),
+            PatchNodeRequest {
+                mut_spec: Some(NodeMutSpecPatch {
+                    extra_interceptors: Some(vec![ClusterInterceptorSpec {
+                        id: "perm_dyn".to_string(),
+                        driver: ClusterInterceptorDriver::Webhook { endpoint: hook_url },
+                        hooks: vec![DaemonHookKind::EvaluatePermission],
+                        priority: 10,
+                        timeout_ms: 2000,
+                        fail_policy: ExtensionFailPolicy::FailClosed,
+                        enabled: true,
+                        config: serde_json::json!({ "mode": "allow" }),
+                    }]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
@@ -670,12 +669,15 @@ async fn test_node_interceptor_patch_and_evaluate_permission_hot_reload_without_
     client
         .patch_node(
             &NodeId::new("node_perm_hr"),
-            PatchNodeSpecRequest {
-                interceptor_overrides: Some(vec![NodeInterceptorOverride {
-                    id: "perm_dyn".to_string(),
-                    enabled: None,
-                    config_patch: Some(serde_json::json!({ "mode": "deny" })),
-                }]),
+            PatchNodeRequest {
+                mut_spec: Some(NodeMutSpecPatch {
+                    interceptor_overrides: Some(vec![NodeInterceptorOverride {
+                        id: "perm_dyn".to_string(),
+                        enabled: None,
+                        config_patch: Some(serde_json::json!({ "mode": "deny" })),
+                    }]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
@@ -696,9 +698,12 @@ async fn test_node_interceptor_patch_and_evaluate_permission_hot_reload_without_
     client
         .patch_node(
             &NodeId::new("node_perm_hr"),
-            PatchNodeSpecRequest {
-                extra_interceptors: Some(vec![]),
-                interceptor_overrides: Some(vec![]),
+            PatchNodeRequest {
+                mut_spec: Some(NodeMutSpecPatch {
+                    extra_interceptors: Some(vec![]),
+                    interceptor_overrides: Some(vec![]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )

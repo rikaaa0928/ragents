@@ -217,22 +217,25 @@ async fn test_extension_registry_pinning_upgrade_and_three_tier_activation_merge
     store
         .patch_node(
             &NodeId::new("node_merge"),
-            PatchNodeSpecRequest {
-                extension_overrides: Some(vec![NodeExtensionOverride {
-                    id: CanonicalExtensionId::parse("shell").unwrap(),
-                    enabled: Some(true),
-                    config_patch: Some(serde_json::json!({ "shell_bin": "/bin/zsh" })),
-                    extra_allowed_dirs: vec!["/opt/tools".to_string()],
-                    extra_filter_env: vec!["SECRET_*".to_string()],
-                }]),
-                local_dev_extensions: Some(vec![LocalDevExtensionSpec {
-                    id: CanonicalExtensionId::local_dev("dbg").unwrap(),
-                    dir: PathBuf::from("/tmp/dbg_ext"),
-                    enabled: true,
-                    config: serde_json::json!({ "verbose": true }),
-                    allowed_dirs: vec![],
-                    filter_env: vec![],
-                }]),
+            PatchNodeRequest {
+                mut_spec: Some(NodeMutSpecPatch {
+                    extension_overrides: Some(vec![NodeExtensionOverride {
+                        id: CanonicalExtensionId::parse("shell").unwrap(),
+                        enabled: Some(true),
+                        config_patch: Some(serde_json::json!({ "shell_bin": "/bin/zsh" })),
+                        extra_allowed_dirs: vec!["/opt/tools".to_string()],
+                        extra_filter_env: vec!["SECRET_*".to_string()],
+                    }]),
+                    local_dev_extensions: Some(vec![LocalDevExtensionSpec {
+                        id: CanonicalExtensionId::local_dev("dbg").unwrap(),
+                        dir: PathBuf::from("/tmp/dbg_ext"),
+                        enabled: true,
+                        config: serde_json::json!({ "verbose": true }),
+                        allowed_dirs: vec![],
+                        filter_env: vec![],
+                    }]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
@@ -241,7 +244,7 @@ async fn test_extension_registry_pinning_upgrade_and_three_tier_activation_merge
     let (_created, dispatches) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_merge")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_merge"),
@@ -249,20 +252,43 @@ async fn test_extension_registry_pinning_upgrade_and_three_tier_activation_merge
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![SessionExtensionOverride {
-                    id: CanonicalExtensionId::parse("shell").unwrap(),
-                    enabled: Some(true),
-                    config_patch: Some(serde_json::json!({ "timeout_ms": 9999 })),
-                }],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                extensions: vec![
+                    SessionExtensionOverride::new(CanonicalExtensionId::parse("shell").unwrap())
+                        .with_enabled(true)
+                        .with_config_patch(serde_json::json!({ "timeout_ms": 9999 })),
+                    SessionExtensionOverride::new(CanonicalExtensionId::local_dev("dbg").unwrap())
+                        .with_config_patch(serde_json::json!({ "level": "trace" })),
+                ],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello")),
+        })
+        .unwrap();
+
+    // Floating session with node_selector validates node-level extensions even before bound_node_id is assigned
+    let (_created_float, _) = store
+        .create_session(CreateSessionRequest {
+            session_id: Some(SessionId::new("sess_merge_float")),
+            metadata: CreateMetadata::default(),
+            spec: SessionSpec {
+                scheduling: SchedulingMode::Floating {
+                    node_selector: BTreeMap::new(),
+                },
+                sources: vec![],
+                producer: None,
+            },
+            mut_spec: SessionMutSpec {
+                model: Some(ModelRequestSpec::new("gpt-4.1")),
+                extensions: vec![SessionExtensionOverride::new(
+                    CanonicalExtensionId::local_dev("dbg").unwrap(),
+                )
+                .with_config_patch(serde_json::json!({ "level": "info" }))],
+                ..Default::default()
+            },
+            initial_message: None,
         })
         .unwrap();
     assert_eq!(dispatches.len(), 1);
@@ -286,6 +312,8 @@ async fn test_extension_registry_pinning_upgrade_and_three_tier_activation_merge
         dbg_eff.source,
         ExtensionArtifactSource::LocalDev { .. }
     ));
+    assert_eq!(dbg_eff.config["verbose"], true);
+    assert_eq!(dbg_eff.config["level"], "trace");
 }
 
 #[tokio::test]
@@ -346,28 +374,31 @@ async fn test_agent_role_forbidden_on_write_endpoints_and_node_artifact_override
     store
         .patch_node(
             &NodeId::new("node_iso"),
-            PatchNodeSpecRequest {
-                extra_extensions: Some(vec![ClusterExtensionSpec {
-                    id: CanonicalExtensionId::parse("shell").unwrap(),
-                    kind: ExtensionKind::SessionWasm,
-                    version: SemVer::parse("1.2.0").unwrap(),
-                    version_track: None,
-                    wasm_url: "https://example.com/shell-1.2.0.wasm".to_string(),
-                    mirrors: vec![],
-                    sha256: "e".repeat(64),
-                    wit_version: "^1.0.0".to_string(),
-                    enabled: true,
-                    config: serde_json::json!({ "mode": "node" }),
-                    allowed_dirs: vec![],
-                    filter_env: vec![],
-                }]),
+            PatchNodeRequest {
+                mut_spec: Some(NodeMutSpecPatch {
+                    extra_extensions: Some(vec![ClusterExtensionSpec {
+                        id: CanonicalExtensionId::parse("shell").unwrap(),
+                        kind: ExtensionKind::SessionWasm,
+                        version: SemVer::parse("1.2.0").unwrap(),
+                        version_track: None,
+                        wasm_url: "https://example.com/shell-1.2.0.wasm".to_string(),
+                        mirrors: vec![],
+                        sha256: "e".repeat(64),
+                        wit_version: "^1.0.0".to_string(),
+                        enabled: true,
+                        config: serde_json::json!({ "mode": "node" }),
+                        allowed_dirs: vec![],
+                        filter_env: vec![],
+                    }]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
         .unwrap();
     let patched_node = store.get_node(&NodeId::new("node_iso")).unwrap().unwrap();
     let (_, _ics, node_artifacts) = store
-        .resolve_node_startup_extensions(&patched_node.spec)
+        .resolve_node_startup_extensions(&patched_node.mut_spec)
         .unwrap();
     assert_eq!(node_artifacts.len(), 1);
     assert_eq!(node_artifacts[0].version, SemVer::parse("1.2.0").unwrap());
@@ -377,21 +408,24 @@ async fn test_agent_role_forbidden_on_write_endpoints_and_node_artifact_override
     assert!(matches!(
         store.patch_node(
             &NodeId::new("node_iso"),
-            PatchNodeSpecRequest {
-                extra_extensions: Some(vec![ClusterExtensionSpec {
-                    id: CanonicalExtensionId::parse("shell").unwrap(),
-                    kind: ExtensionKind::SessionWasm,
-                    version: SemVer::parse("1.2.0").unwrap(),
-                    version_track: None,
-                    wasm_url: "https://example.com/shell-1.2.0.wasm".to_string(),
-                    mirrors: vec![],
-                    sha256: "not-hex".to_string(),
-                    wit_version: "^1.0.0".to_string(),
-                    enabled: true,
-                    config: serde_json::json!({}),
-                    allowed_dirs: vec![],
-                    filter_env: vec![],
-                }]),
+            PatchNodeRequest {
+                mut_spec: Some(NodeMutSpecPatch {
+                    extra_extensions: Some(vec![ClusterExtensionSpec {
+                        id: CanonicalExtensionId::parse("shell").unwrap(),
+                        kind: ExtensionKind::SessionWasm,
+                        version: SemVer::parse("1.2.0").unwrap(),
+                        version_track: None,
+                        wasm_url: "https://example.com/shell-1.2.0.wasm".to_string(),
+                        mirrors: vec![],
+                        sha256: "not-hex".to_string(),
+                        wit_version: "^1.0.0".to_string(),
+                        enabled: true,
+                        config: serde_json::json!({}),
+                        allowed_dirs: vec![],
+                        filter_env: vec![],
+                    }]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         ),
@@ -400,19 +434,22 @@ async fn test_agent_role_forbidden_on_write_endpoints_and_node_artifact_override
     assert!(matches!(
         store.patch_node(
             &NodeId::new("node_iso"),
-            PatchNodeSpecRequest {
-                extra_interceptors: Some(vec![ClusterInterceptorSpec {
-                    id: "  ".to_string(),
-                    driver: ClusterInterceptorDriver::Webhook {
-                        endpoint: "http://127.0.0.1:9999/hook".to_string(),
-                    },
-                    hooks: vec![DaemonHookKind::EvaluatePermission],
-                    priority: 100,
-                    timeout_ms: 1000,
-                    fail_policy: ExtensionFailPolicy::FailClosed,
-                    enabled: true,
-                    config: serde_json::json!({}),
-                }]),
+            PatchNodeRequest {
+                mut_spec: Some(NodeMutSpecPatch {
+                    extra_interceptors: Some(vec![ClusterInterceptorSpec {
+                        id: "  ".to_string(),
+                        driver: ClusterInterceptorDriver::Webhook {
+                            endpoint: "http://127.0.0.1:9999/hook".to_string(),
+                        },
+                        hooks: vec![DaemonHookKind::EvaluatePermission],
+                        priority: 100,
+                        timeout_ms: 1000,
+                        fail_policy: ExtensionFailPolicy::FailClosed,
+                        enabled: true,
+                        config: serde_json::json!({}),
+                    }]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         ),
@@ -437,7 +474,7 @@ async fn test_agent_role_forbidden_on_write_endpoints_and_node_artifact_override
         .bearer_auth("admin-tok")
         .json(&CreateSessionRequest {
             session_id: Some(SessionId::new("sess_iso")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_iso"),
@@ -445,14 +482,10 @@ async fn test_agent_role_forbidden_on_write_endpoints_and_node_artifact_override
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: None,
         })
@@ -481,8 +514,11 @@ async fn test_agent_role_forbidden_on_write_endpoints_and_node_artifact_override
         client
             .patch(format!("{base}/api/v1/nodes/node_iso"))
             .bearer_auth("agent-tok")
-            .json(&PatchNodeSpecRequest {
-                unschedulable: Some(true),
+            .json(&PatchNodeRequest {
+                mut_spec: Some(NodeMutSpecPatch {
+                    unschedulable: Some(true),
+                    ..Default::default()
+                }),
                 ..Default::default()
             })
             .send()
@@ -497,7 +533,7 @@ async fn test_agent_role_forbidden_on_write_endpoints_and_node_artifact_override
             .bearer_auth("agent-tok")
             .json(&CreateSessionRequest {
                 session_id: Some(SessionId::new("sess_agent_blocked")),
-                labels: BTreeMap::new(),
+                metadata: CreateMetadata::default(),
                 spec: SessionSpec {
                     scheduling: SchedulingMode::Pinned {
                         node_id: NodeId::new("node_iso"),
@@ -505,14 +541,10 @@ async fn test_agent_role_forbidden_on_write_endpoints_and_node_artifact_override
                     },
                     sources: vec![],
                     producer: None,
-                    desired_phase: DesiredSessionPhase::Open,
-                    system_prompt: None,
+                },
+                mut_spec: SessionMutSpec {
                     model: Some(ModelRequestSpec::new("gpt-4.1")),
-                    extensions: vec![],
-                    permissions: PermissionPolicyLayer::default(),
-                    extra_tmp_dirs: vec![],
-                    tolerations: vec![],
-                    local_dev_extensions: vec![],
+                    ..Default::default()
                 },
                 initial_message: None,
             })
@@ -526,11 +558,14 @@ async fn test_agent_role_forbidden_on_write_endpoints_and_node_artifact_override
         client
             .patch(format!("{base}/api/v1/sessions/sess_iso"))
             .bearer_auth("agent-tok")
-            .json(&PatchSessionSpecRequest {
-                extensions: Some(vec![SessionExtensionOverride::new(
-                    CanonicalExtensionId::parse("shell").unwrap()
-                )
-                .with_enabled(false)]),
+            .json(&PatchSessionRequest {
+                mut_spec: Some(SessionMutSpecPatch {
+                    extensions: Some(vec![SessionExtensionOverride::new(
+                        CanonicalExtensionId::parse("shell").unwrap()
+                    )
+                    .with_enabled(false)]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             })
             .send()
@@ -654,7 +689,9 @@ async fn test_seed_extensions_from_apiserver_config_and_interceptors() {
 
     // Node startup resolution collects remaining interceptor artifact cleanly
     let (node, _) = register_test_node(&store, "node_seed", vec!["gpt-4.1"], 30_000);
-    let (_, ics, artifacts) = store.resolve_node_startup_extensions(&node.spec).unwrap();
+    let (_, ics, artifacts) = store
+        .resolve_node_startup_extensions(&node.mut_spec)
+        .unwrap();
     assert_eq!(ics.len(), 1);
     assert_eq!(artifacts.len(), 1);
     assert_eq!(artifacts[0].id.name, "guard");

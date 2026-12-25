@@ -129,27 +129,50 @@ impl DaemonConfig {
         session: &Session,
         activation: &Activation,
     ) -> Result<(ConfigRevision, PermissionSnapshot, ModelEndpointConfig), DaemonConfigError> {
-        self.merge_for_activation_with_context(
-            discovered,
-            "",
-            &NodeSpec::default(),
-            session,
-            activation,
-        )
+        let now = chrono::Utc::now();
+        let node = Node {
+            metadata: ObjectMeta::new(self.node_id.as_str(), ResourceVersion::new(1)),
+            spec: self.to_node_spec(discovered),
+            mut_spec: NodeMutSpec::default(),
+            status: NodeStatus {
+                phase: NodePhase::Ready,
+                hostname: String::new(),
+                os: String::new(),
+                arch: String::new(),
+                effective_labels: self.labels.clone(),
+                local_models: self.supported_models_with_discovered(discovered),
+                use_cluster_models: self.use_cluster_models,
+                supported_models: self.supported_models_with_discovered(discovered),
+                default_model: self.default_model.clone(),
+                installed_extensions: Vec::new(),
+                allowed_workspace_dirs: self.effective_allowed_workspace_dir_strings(),
+                effective_node_prompt: self.default_system_prompt.clone(),
+                effective_permissions: self.default_permissions.clone(),
+                effective_taints: self.taints.clone(),
+                max_concurrent_runners: self.max_concurrent_runners.max(1),
+                max_turns: self.max_turns,
+                max_tool_calls_per_turn: self.max_tool_calls_per_turn,
+                max_cached_extension_versions: self.max_cached_extension_versions,
+                active_runners: 0,
+                last_heartbeat_at: now,
+                lease_expires_at: now,
+            },
+        };
+        self.merge_for_activation_with_context(discovered, "", &node, session, activation)
     }
 
     pub fn merge_for_activation_with_context(
         &self,
         discovered: &BTreeMap<String, LocalModelConfig>,
         cluster_system_prompt: &str,
-        node_spec: &NodeSpec,
+        node: &Node,
         session: &Session,
         activation: &Activation,
     ) -> Result<(ConfigRevision, PermissionSnapshot, ModelEndpointConfig), DaemonConfigError> {
         self.merge_for_activation_with_cluster_context(
             discovered,
             cluster_system_prompt,
-            node_spec,
+            node,
             None,
             None,
             Vec::new(),
@@ -163,7 +186,7 @@ impl DaemonConfig {
         &self,
         discovered: &BTreeMap<String, LocalModelConfig>,
         cluster_system_prompt: &str,
-        node_spec: &NodeSpec,
+        node: &Node,
         cluster_default_model: Option<&str>,
         cluster_model_provider: Option<&ResolvedModelProvider>,
         effective_extensions: Vec<ExtensionSpec>,
@@ -171,18 +194,19 @@ impl DaemonConfig {
         activation: &Activation,
     ) -> Result<(ConfigRevision, PermissionSnapshot, ModelEndpointConfig), DaemonConfigError> {
         if let SchedulingMode::Pinned { workspace_path, .. } = &session.spec.scheduling {
-            self.validate_workspace_path(workspace_path)?;
+            self.validate_workspace_path_for_node(node, workspace_path)?;
         }
 
+        let effective_use_cluster = node.status.use_cluster_models;
         let requested_model_name = activation
             .spec
             .model_override
             .as_ref()
             .map(|m| m.name.clone())
-            .or_else(|| session.spec.model.as_ref().map(|m| m.name.clone()))
-            .or_else(|| self.default_model.clone())
+            .or_else(|| session.mut_spec.model.as_ref().map(|m| m.name.clone()))
+            .or_else(|| node.status.default_model.clone())
             .or_else(|| {
-                if self.use_cluster_models {
+                if effective_use_cluster {
                     cluster_default_model.map(str::to_string)
                 } else {
                     None
@@ -191,7 +215,7 @@ impl DaemonConfig {
             .or_else(|| self.models.keys().next().cloned())
             .or_else(|| discovered.keys().next().cloned())
             .or_else(|| {
-                if self.use_cluster_models {
+                if effective_use_cluster {
                     cluster_model_provider.map(|p| p.model_id.clone())
                 } else {
                     None
@@ -217,7 +241,7 @@ impl DaemonConfig {
                     local_model.default_temperature,
                     local_model.default_max_output_tokens,
                 )
-            } else if self.use_cluster_models {
+            } else if effective_use_cluster {
                 if let Some(cluster_provider) =
                     cluster_model_provider.filter(|p| p.model_id == requested_model_name)
                 {
@@ -250,7 +274,7 @@ impl DaemonConfig {
             .model_override
             .as_ref()
             .and_then(|m| m.temperature)
-            .or_else(|| session.spec.model.as_ref().and_then(|m| m.temperature))
+            .or_else(|| session.mut_spec.model.as_ref().and_then(|m| m.temperature))
             .or(model_default_temperature);
 
         let max_output_tokens = activation
@@ -260,7 +284,7 @@ impl DaemonConfig {
             .and_then(|m| m.max_output_tokens)
             .or_else(|| {
                 session
-                    .spec
+                    .mut_spec
                     .model
                     .as_ref()
                     .and_then(|m| m.max_output_tokens)
@@ -274,7 +298,7 @@ impl DaemonConfig {
             .and_then(|m| m.reasoning.clone())
             .or_else(|| {
                 session
-                    .spec
+                    .mut_spec
                     .model
                     .as_ref()
                     .and_then(|m| m.reasoning.clone())
@@ -288,7 +312,7 @@ impl DaemonConfig {
             .map(|m| m.built_in_tools.clone())
             .or_else(|| {
                 session
-                    .spec
+                    .mut_spec
                     .model
                     .as_ref()
                     .map(|m| m.built_in_tools.clone())
@@ -303,16 +327,15 @@ impl DaemonConfig {
             built_in_tools,
         };
 
-        let effective_np = node_spec.effective_node_prompt();
-        let node_prompt = if !effective_np.is_empty()
-            || node_spec.node_prompt.is_some()
-            || node_spec.node_prompt_override.is_some()
+        let node_prompt = if !node.status.effective_node_prompt.is_empty()
+            || node.spec.node_prompt.is_some()
+            || node.mut_spec.node_prompt_override.is_some()
         {
-            effective_np
+            node.status.effective_node_prompt.clone()
         } else {
             self.default_system_prompt.clone()
         };
-        let client_prompt = session.spec.system_prompt.clone().unwrap_or_default();
+        let client_prompt = session.mut_spec.system_prompt.clone().unwrap_or_default();
         let prompt_parts = PromptParts {
             system_prompt: cluster_system_prompt.to_string(),
             node_prompt,
@@ -322,22 +345,22 @@ impl DaemonConfig {
         let effective_system_prompt = prompt_parts.assemble();
 
         let mut base_node_permissions = self.default_permissions.clone();
-        base_node_permissions.merge_from(&node_spec.effective_permissions());
+        base_node_permissions.merge_from(&node.status.effective_permissions);
         if let SchedulingMode::Pinned { workspace_path, .. } = &session.spec.scheduling {
             let raw_key = workspace_path.to_string_lossy().into_owned();
             let norm_key = normalize_and_resolve_workspace_path(workspace_path)
                 .to_string_lossy()
                 .into_owned();
-            if let Some(ws_pol) = node_spec.workspace_permissions.get(&raw_key) {
+            if let Some(ws_pol) = node.mut_spec.workspace_permissions.get(&raw_key) {
                 base_node_permissions.merge_from(ws_pol);
             }
             if norm_key != raw_key {
-                if let Some(ws_pol) = node_spec.workspace_permissions.get(&norm_key) {
+                if let Some(ws_pol) = node.mut_spec.workspace_permissions.get(&norm_key) {
                     base_node_permissions.merge_from(ws_pol);
                 }
             }
         }
-        base_node_permissions.merge_from(&session.spec.permissions);
+        base_node_permissions.merge_from(&session.mut_spec.permissions);
         let mut effective_permissions = base_node_permissions;
         ensure_builtin_path_whitelist(&mut effective_permissions);
         for ext in &effective_extensions {
@@ -357,6 +380,7 @@ impl DaemonConfig {
                 }
             }
         }
+        self.enforce_security_ceiling_on_permissions(&mut effective_permissions);
         effective_permissions.prune_redundant();
 
         let config_rev = ConfigRevision::new_merged_with_parts(

@@ -51,11 +51,14 @@ pub(crate) async fn handle_refresh_models(
         )
         .await?;
     require_non_agent_principal(&principal)?;
-    let catalog = state
+    let (catalog, updated_nodes) = state
         .model_catalog
-        .refresh(Some(&state.store))
+        .refresh_with_updated_nodes(Some(&state.store))
         .await
         .map_err(|e| (StatusCode::BAD_GATEWAY, e.to_string()))?;
+    for node in updated_nodes {
+        state.push_node_config(node);
+    }
     Ok(Json(catalog))
 }
 
@@ -85,7 +88,7 @@ pub(crate) async fn handle_patch_node(
     State(state): State<ApiServerState>,
     headers: HeaderMap,
     Path(node_id): Path<String>,
-    Json(patch): Json<PatchNodeSpecRequest>,
+    Json(patch): Json<PatchNodeRequest>,
 ) -> Result<Json<Node>, ApiError> {
     let principal = state
         .extensions
@@ -97,12 +100,16 @@ pub(crate) async fn handle_patch_node(
         )
         .await?;
     require_non_agent_principal(&principal)?;
-    let ext_changed = patch.extra_extensions.is_some()
-        || patch.extension_overrides.is_some()
-        || patch.extra_interceptors.is_some()
-        || patch.interceptor_overrides.is_some();
+    let ext_changed = patch.mut_spec.as_ref().is_some_and(|ms| {
+        ms.extra_extensions.is_some()
+            || ms.extension_overrides.is_some()
+            || ms.extra_interceptors.is_some()
+            || ms.interceptor_overrides.is_some()
+            || ms.local_dev_extensions.is_some()
+    });
     let id = NodeId::new(node_id);
     let updated = state.store.patch_node(&id, patch)?;
+    state.push_node_config(updated.clone());
     if ext_changed {
         state.broadcast_extension_sync();
     }

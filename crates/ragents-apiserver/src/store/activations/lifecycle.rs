@@ -5,13 +5,12 @@ use crate::store::{
 use chrono::{DateTime, Utc};
 use ragents_protocol::*;
 use rusqlite::{params, OptionalExtension};
-use std::collections::BTreeMap;
 
 impl SqliteStore {
     pub fn patch_activation(
         &self,
         activation_id: &ActivationId,
-        patch: PatchActivationSpecRequest,
+        patch: PatchActivationRequest,
     ) -> Result<PatchActivationOutcome, StoreError> {
         let mut events_to_publish = Vec::new();
         let outcome = {
@@ -24,147 +23,171 @@ impl SqliteStore {
             let mut session = Self::load_session_in_tx(&tx, &sess_id)?
                 .ok_or_else(|| StoreError::NotFound(format!("session {sess_id}")))?;
 
+            if let Some(meta_patch) = patch.metadata {
+                act.metadata.apply_patch(meta_patch);
+            }
+
             let mut should_notify_daemon = false;
+            let mut desired_phase_patch = None;
 
-            for (req_id, mut res_spec) in patch.interaction_responses {
-                if let Some(pending_req) = act
-                    .status
-                    .pending_interactions
-                    .iter()
-                    .find(|p| p.id == req_id)
-                    .cloned()
-                {
-                    if pending_req.extension_id.as_deref() == Some("permissions")
-                        && res_spec.decision == PermissionDecision::AllowOnce
-                    {
-                        return Err(StoreError::Validation(
-                            ProtocolValidationError::DisallowedPermissionDecision(
-                                "allow_once is only allowed for passively triggered operations, not explicit request_permission".to_string(),
-                            ),
-                        ));
-                    }
-                    res_spec.message = res_spec
-                        .message
-                        .as_deref()
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string);
-                    act.status.pending_interactions.retain(|p| p.id != req_id);
-                    act.spec
-                        .interaction_responses
-                        .insert(req_id.clone(), res_spec.clone());
-
-                    let effective_cap = pending_req
-                        .capability
-                        .with_override_path(res_spec.override_path.as_deref());
-                    let target_node_id = act
+            if let Some(ms_patch) = patch.mut_spec {
+                desired_phase_patch = ms_patch.desired_phase;
+                for (req_id, mut res_spec) in ms_patch.interaction_responses {
+                    if let Some(pending_req) = act
                         .status
-                        .assigned_node
-                        .clone()
-                        .or_else(|| session.status.bound_node_id.clone());
-
-                    match res_spec.decision {
-                        PermissionDecision::AllowSession => {
-                            session.spec.permissions.grant_capability(&effective_cap);
-                            let preloaded = match target_node_id.as_ref() {
-                                Some(nid) => Self::load_node_in_tx(&tx, nid)?,
-                                None => None,
-                            };
-                            Self::prune_session_permissions_in_tx(
-                                &tx,
-                                &mut session,
-                                preloaded.as_ref(),
-                            )?;
+                        .pending_interactions
+                        .iter()
+                        .find(|p| p.id == req_id)
+                        .cloned()
+                    {
+                        if pending_req.extension_id.as_deref() == Some("permissions")
+                            && res_spec.decision == PermissionDecision::AllowOnce
+                        {
+                            return Err(StoreError::Validation(
+                                ProtocolValidationError::DisallowedPermissionDecision(
+                                    "allow_once is only allowed for passively triggered operations, not explicit request_permission".to_string(),
+                                ),
+                            ));
                         }
-                        PermissionDecision::AllowWorkspace => {
-                            match (
-                                &session.spec.scheduling,
-                                target_node_id
-                                    .as_ref()
-                                    .and_then(|nid| Self::load_node_in_tx(&tx, nid).ok().flatten()),
-                            ) {
-                                (SchedulingMode::Pinned { workspace_path, .. }, Some(mut node)) => {
+                        res_spec.message = res_spec
+                            .message
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string);
+                        act.status.pending_interactions.retain(|p| p.id != req_id);
+                        act.mut_spec
+                            .interaction_responses
+                            .insert(req_id.clone(), res_spec.clone());
+
+                        let effective_cap = pending_req
+                            .capability
+                            .with_override_path(res_spec.override_path.as_deref());
+                        let target_node_id = act
+                            .status
+                            .assigned_node
+                            .clone()
+                            .or_else(|| session.status.bound_node_id.clone());
+
+                        match res_spec.decision {
+                            PermissionDecision::AllowSession => {
+                                session
+                                    .mut_spec
+                                    .permissions
+                                    .grant_capability(&effective_cap);
+                                let preloaded = match target_node_id.as_ref() {
+                                    Some(nid) => Self::load_node_in_tx(&tx, nid)?,
+                                    None => None,
+                                };
+                                Self::prune_session_permissions_in_tx(
+                                    &tx,
+                                    &mut session,
+                                    preloaded.as_ref(),
+                                )?;
+                            }
+                            PermissionDecision::AllowWorkspace => {
+                                match (
+                                    &session.spec.scheduling,
+                                    target_node_id.as_ref().and_then(|nid| {
+                                        Self::load_node_in_tx(&tx, nid).ok().flatten()
+                                    }),
+                                ) {
+                                    (
+                                        SchedulingMode::Pinned { workspace_path, .. },
+                                        Some(mut node),
+                                    ) => {
+                                        let ws_key =
+                                            normalize_and_resolve_workspace_path(workspace_path)
+                                                .to_string_lossy()
+                                                .into_owned();
+                                        node.mut_spec
+                                            .workspace_permissions
+                                            .entry(ws_key)
+                                            .or_default()
+                                            .grant_capability(&effective_cap);
+                                        Self::prune_node_and_pinned_sessions_in_tx(
+                                            &tx,
+                                            &mut node,
+                                            Some(&mut session),
+                                            true,
+                                        )?;
+                                    }
+                                    _ => {
+                                        session
+                                            .mut_spec
+                                            .permissions
+                                            .grant_capability(&effective_cap);
+                                        Self::prune_session_permissions_in_tx(
+                                            &tx,
+                                            &mut session,
+                                            None,
+                                        )?;
+                                    }
+                                }
+                            }
+                            PermissionDecision::AllowNode => {
+                                if let Some(nid) = target_node_id.as_ref() {
+                                    if let Some(mut node) = Self::load_node_in_tx(&tx, nid)? {
+                                        node.mut_spec
+                                            .granted_permissions
+                                            .grant_capability(&effective_cap);
+                                        Self::prune_node_and_pinned_sessions_in_tx(
+                                            &tx,
+                                            &mut node,
+                                            Some(&mut session),
+                                            true,
+                                        )?;
+                                    }
+                                }
+                            }
+                            PermissionDecision::Deny
+                            | PermissionDecision::AllowOnce
+                            | PermissionDecision::AllowActivation => {}
+                        }
+
+                        let mut combined_policy = PermissionPolicyLayer::default();
+                        if let Some(nid) = target_node_id.as_ref() {
+                            if let Some(node) = Self::load_node_in_tx(&tx, nid)? {
+                                combined_policy.merge_from(&node.status.effective_permissions);
+                                if let SchedulingMode::Pinned { workspace_path, .. } =
+                                    &session.spec.scheduling
+                                {
                                     let ws_key =
                                         normalize_and_resolve_workspace_path(workspace_path)
                                             .to_string_lossy()
                                             .into_owned();
-                                    node.spec
-                                        .workspace_permissions
-                                        .entry(ws_key)
-                                        .or_default()
-                                        .grant_capability(&effective_cap);
-                                    Self::prune_node_and_pinned_sessions_in_tx(
-                                        &tx,
-                                        &mut node,
-                                        Some(&mut session),
-                                        true,
-                                    )?;
-                                }
-                                _ => {
-                                    session.spec.permissions.grant_capability(&effective_cap);
-                                    Self::prune_session_permissions_in_tx(&tx, &mut session, None)?;
+                                    if let Some(ws_pol) =
+                                        node.mut_spec.workspace_permissions.get(&ws_key)
+                                    {
+                                        combined_policy.merge_from(ws_pol);
+                                    }
                                 }
                             }
                         }
-                        PermissionDecision::AllowNode => {
-                            if let Some(nid) = target_node_id.as_ref() {
-                                if let Some(mut node) = Self::load_node_in_tx(&tx, nid)? {
-                                    node.spec
-                                        .granted_permissions
-                                        .grant_capability(&effective_cap);
-                                    Self::prune_node_and_pinned_sessions_in_tx(
-                                        &tx,
-                                        &mut node,
-                                        Some(&mut session),
-                                        true,
-                                    )?;
-                                }
-                            }
-                        }
-                        PermissionDecision::Deny
-                        | PermissionDecision::AllowOnce
-                        | PermissionDecision::AllowActivation => {}
-                    }
+                        combined_policy.merge_from(&session.mut_spec.permissions);
+                        combined_policy.prune_redundant();
+                        let snap = PermissionSnapshot::from_effective_policy(combined_policy);
+                        act.status.effective_permission_ref =
+                            Some(snap.permission_snapshot_ref.clone());
 
-                    let mut combined_policy = PermissionPolicyLayer::default();
-                    if let Some(nid) = target_node_id.as_ref() {
-                        if let Some(node) = Self::load_node_in_tx(&tx, nid)? {
-                            combined_policy.merge_from(&node.status.effective_permissions);
-                            if let SchedulingMode::Pinned { workspace_path, .. } =
-                                &session.spec.scheduling
-                            {
-                                let ws_key = normalize_and_resolve_workspace_path(workspace_path)
-                                    .to_string_lossy()
-                                    .into_owned();
-                                if let Some(ws_pol) = node.spec.workspace_permissions.get(&ws_key) {
-                                    combined_policy.merge_from(ws_pol);
-                                }
-                            }
-                        }
+                        let ev = Self::append_event_in_tx(
+                            &tx,
+                            &sess_id,
+                            Some(activation_id.clone()),
+                            None,
+                            None,
+                            SessionEvent::PermissionResolved {
+                                request_id: req_id,
+                                decision: res_spec.decision,
+                                override_path: res_spec.override_path.clone(),
+                                message: res_spec.message.clone(),
+                                resulting_snapshot_ref: snap.permission_snapshot_ref,
+                            },
+                        )?;
+                        session.status.event_count = ev.event_seq.value() + 1;
+                        events_to_publish.push(ev);
+                        should_notify_daemon = true;
                     }
-                    combined_policy.merge_from(&session.spec.permissions);
-                    combined_policy.prune_redundant();
-                    let snap = PermissionSnapshot::from_effective_policy(combined_policy);
-                    act.status.effective_permission_ref =
-                        Some(snap.permission_snapshot_ref.clone());
-
-                    let ev = Self::append_event_in_tx(
-                        &tx,
-                        &sess_id,
-                        Some(activation_id.clone()),
-                        None,
-                        None,
-                        SessionEvent::PermissionResolved {
-                            request_id: req_id,
-                            decision: res_spec.decision,
-                            override_path: res_spec.override_path.clone(),
-                            message: res_spec.message.clone(),
-                            resulting_snapshot_ref: snap.permission_snapshot_ref,
-                        },
-                    )?;
-                    session.status.event_count = ev.event_seq.value() + 1;
-                    events_to_publish.push(ev);
-                    should_notify_daemon = true;
                 }
             }
 
@@ -175,8 +198,8 @@ impl SqliteStore {
             }
 
             let mut newly_scheduled = Vec::new();
-            if let Some(DesiredActivationPhase::Cancelled) = patch.desired_phase {
-                act.spec.desired_phase = DesiredActivationPhase::Cancelled;
+            if let Some(DesiredActivationPhase::Cancelled) = desired_phase_patch {
+                act.mut_spec.desired_phase = DesiredActivationPhase::Cancelled;
                 if act.status.phase == ActivationPhase::Queued {
                     act.status.phase = ActivationPhase::Cancelled;
                     act.status.finished_at = Some(Utc::now());
@@ -225,8 +248,8 @@ impl SqliteStore {
                         session_id: sess_id,
                         activation_id: activation_id.clone(),
                         lease_epoch: act.status.lease_epoch,
-                        desired_phase: act.spec.desired_phase,
-                        interaction_responses: act.spec.interaction_responses.clone(),
+                        desired_phase: act.mut_spec.desired_phase,
+                        interaction_responses: act.mut_spec.interaction_responses.clone(),
                     })
             } else {
                 None
@@ -289,16 +312,15 @@ impl SqliteStore {
                 &tx,
                 CreateActivationRequest {
                     activation_id: None,
-                    labels: BTreeMap::new(),
+                    metadata: CreateMetadata::default(),
                     spec: ActivationSpec {
                         session_id: target_sid.clone(),
                         submission_kind: SubmissionKind::Continuation,
                         input: vec![],
                         model_override: None,
                         tool_policy: QueueToolPolicy::default(),
-                        desired_phase: DesiredActivationPhase::Running,
-                        interaction_responses: BTreeMap::new(),
                     },
+                    mut_spec: ActivationMutSpec::default(),
                 },
                 &mut events_to_publish,
             )?;
@@ -332,7 +354,8 @@ impl SqliteStore {
     ) -> Result<Vec<Activation>, StoreError> {
         let conn = self.conn.lock().expect("store mutex poisoned");
         let mut stmt = conn.prepare(
-            "SELECT activation_id, generation, resource_version, created_at, updated_at, spec_json, status_json
+            "SELECT activation_id, generation, resource_version, created_at, updated_at,
+                    labels_json, annotations_json, spec_json, mut_spec_json, status_json
              FROM activations WHERE session_id = ?1 ORDER BY created_at ASC",
         )?;
         let rows = stmt.query_map(params![session_id.as_str()], |row| {
@@ -344,12 +367,27 @@ impl SqliteStore {
                 row.get::<_, String>(4)?,
                 row.get::<_, String>(5)?,
                 row.get::<_, String>(6)?,
+                row.get::<_, String>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, String>(9)?,
             ))
         })?;
         let mut list = Vec::new();
         for r in rows {
-            let (id, gen, rv, created_str, updated_str, spec_json, status_json) = r?;
+            let (
+                id,
+                gen,
+                rv,
+                created_str,
+                updated_str,
+                labels_json,
+                annotations_json,
+                spec_json,
+                mut_spec_json,
+                status_json,
+            ) = r?;
             let spec: ActivationSpec = serde_json::from_str(&spec_json)?;
+            let mut_spec: ActivationMutSpec = serde_json::from_str(&mut_spec_json)?;
             let status: ActivationStatus = serde_json::from_str(&status_json)?;
             list.push(Activation {
                 metadata: ObjectMeta {
@@ -362,9 +400,11 @@ impl SqliteStore {
                     updated_at: DateTime::parse_from_rfc3339(&updated_str)
                         .map(|d| d.with_timezone(&Utc))
                         .unwrap_or_else(|_| Utc::now()),
-                    labels: BTreeMap::new(),
+                    labels: serde_json::from_str(&labels_json).unwrap_or_default(),
+                    annotations: serde_json::from_str(&annotations_json).unwrap_or_default(),
                 },
                 spec,
+                mut_spec,
                 status,
             });
         }

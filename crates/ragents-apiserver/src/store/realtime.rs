@@ -524,10 +524,8 @@ impl SqliteStore {
             out
         };
         if !rt_models.is_empty() {
-            for json_opt in rt_models.into_iter().rev() {
-                if let Some(json) = json_opt {
-                    return Ok(Some(serde_json::from_str(&json)?));
-                }
+            if let Some(json) = rt_models.into_iter().rev().flatten().next() {
+                return Ok(Some(serde_json::from_str(&json)?));
             }
             return Ok(None);
         }
@@ -549,6 +547,7 @@ impl SqliteStore {
 
     /// Pops either ALL `realtime` messages (priority 1) or ONLY the head 1 `pending` message
     /// (priority 2) to launch the next independent `Activation` on an idle session.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn pop_next_activation_unit_in_tx(
         tx: &rusqlite::Transaction<'_>,
         session_id: &SessionId,

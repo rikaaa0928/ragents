@@ -196,7 +196,7 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_perm_one_shot")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node-perm-test"),
@@ -204,14 +204,10 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("run activation 1")),
         })
@@ -244,9 +240,12 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
                 let bad = client
                     .patch_activation(
                         &act1_id,
-                        PatchActivationSpecRequest {
-                            desired_phase: None,
-                            interaction_responses: disallowed,
+                        PatchActivationRequest {
+                            metadata: None,
+                            mut_spec: Some(ActivationMutSpecPatch {
+                                desired_phase: None,
+                                interaction_responses: disallowed,
+                            }),
                         },
                     )
                     .await;
@@ -269,9 +268,12 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
                 client
                     .patch_activation(
                         &act1_id,
-                        PatchActivationSpecRequest {
-                            desired_phase: None,
-                            interaction_responses: responses,
+                        PatchActivationRequest {
+                            metadata: None,
+                            mut_spec: Some(ActivationMutSpecPatch {
+                                desired_phase: None,
+                                interaction_responses: responses,
+                            }),
                         },
                     )
                     .await
@@ -324,9 +326,12 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
                 client
                     .patch_activation(
                         &act2_id,
-                        PatchActivationSpecRequest {
-                            desired_phase: None,
-                            interaction_responses: responses,
+                        PatchActivationRequest {
+                            metadata: None,
+                            mut_spec: Some(ActivationMutSpecPatch {
+                                desired_phase: None,
+                                interaction_responses: responses,
+                            }),
                         },
                     )
                     .await
@@ -378,9 +383,12 @@ async fn test_permissions_extension_disallows_allow_once_and_passive_allow_once_
                 client
                     .patch_activation(
                         &act3_id,
-                        PatchActivationSpecRequest {
-                            desired_phase: None,
-                            interaction_responses: responses,
+                        PatchActivationRequest {
+                            metadata: None,
+                            mut_spec: Some(ActivationMutSpecPatch {
+                                desired_phase: None,
+                                interaction_responses: responses,
+                            }),
                         },
                     )
                     .await
@@ -541,7 +549,7 @@ async fn test_concurrent_reads_same_external_dir_deduplicates_permission_ask() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_dedup_ask")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_dedup_ask"),
@@ -549,14 +557,10 @@ async fn test_concurrent_reads_same_external_dir_deduplicates_permission_ask() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("read both files")),
         })
@@ -587,9 +591,12 @@ async fn test_concurrent_reads_same_external_dir_deduplicates_permission_ask() {
                 client
                     .patch_activation(
                         &act_id,
-                        PatchActivationSpecRequest {
-                            desired_phase: None,
-                            interaction_responses: responses,
+                        PatchActivationRequest {
+                            metadata: None,
+                            mut_spec: Some(ActivationMutSpecPatch {
+                                desired_phase: None,
+                                interaction_responses: responses,
+                            }),
                         },
                     )
                     .await
@@ -731,7 +738,7 @@ fn test_write_covers_read_policy_and_workspace_grant_sync_clears_revokes() {
         &ws,
     ));
 
-    // sync_grants_from_node_spec clears revoked workspace grants
+    // sync_grants_from_node clears revoked workspace grants
     let daemon = AgentDaemon::new(make_daemon_cfg(
         "node_sync_revoke",
         "http://127.0.0.1:1",
@@ -742,19 +749,48 @@ fn test_write_covers_read_policy_and_workspace_grant_sync_clears_revokes() {
     ws_layer.grant_capability(&CapabilityRequest::FileWrite {
         path: ext_dir.clone(),
     });
-    let mut node_spec = NodeSpec::default();
-    node_spec
+    let mut node_mut_spec = NodeMutSpec::default();
+    node_mut_spec
         .workspace_permissions
         .insert(ws.to_string_lossy().into_owned(), ws_layer);
-    daemon.sync_grants_from_node_spec(&node_spec);
+    let now = Utc::now();
+    let mut live_node = Node {
+        metadata: ObjectMeta::new("node_sync_revoke", ResourceVersion::new(1)),
+        spec: NodeSpec::default(),
+        mut_spec: node_mut_spec,
+        status: NodeStatus {
+            phase: NodePhase::Ready,
+            hostname: "h".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            effective_labels: BTreeMap::new(),
+            local_models: vec![],
+            use_cluster_models: true,
+            supported_models: vec![],
+            default_model: None,
+            installed_extensions: vec![],
+            allowed_workspace_dirs: vec![],
+            effective_node_prompt: String::new(),
+            effective_permissions: PermissionPolicyLayer::default(),
+            effective_taints: vec![],
+            max_concurrent_runners: 4,
+            max_turns: None,
+            max_tool_calls_per_turn: 10,
+            max_cached_extension_versions: 3,
+            active_runners: 0,
+            last_heartbeat_at: now,
+            lease_expires_at: now,
+        },
+    };
+    daemon.sync_grants_from_node(&live_node);
     assert!(daemon
         .workspace_grants
         .lock()
         .unwrap()
         .get(&ws)
         .is_some_and(|v| !v.is_empty()));
-    node_spec.workspace_permissions.clear();
-    daemon.sync_grants_from_node_spec(&node_spec);
+    live_node.mut_spec.workspace_permissions.clear();
+    daemon.sync_grants_from_node(&live_node);
     assert!(daemon.workspace_grants.lock().unwrap().is_empty());
 }
 
@@ -860,7 +896,7 @@ async fn test_allow_session_write_covers_subsequent_read_without_extra_prompt() 
     let created = client
         .create_session(CreateSessionRequest {
             session_id: None,
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_w_covers_r"),
@@ -868,14 +904,10 @@ async fn test_allow_session_write_covers_subsequent_read_without_extra_prompt() 
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "write then read external file",
@@ -913,9 +945,12 @@ async fn test_allow_session_write_covers_subsequent_read_without_extra_prompt() 
                 client
                     .patch_activation(
                         &act_id,
-                        PatchActivationSpecRequest {
-                            desired_phase: None,
-                            interaction_responses: responses,
+                        PatchActivationRequest {
+                            metadata: None,
+                            mut_spec: Some(ActivationMutSpecPatch {
+                                desired_phase: None,
+                                interaction_responses: responses,
+                            }),
                         },
                     )
                     .await
@@ -934,12 +969,12 @@ async fn test_allow_session_write_covers_subsequent_read_without_extra_prompt() 
 
     let sess_after = client.get_session(&sess_id).await.unwrap().unwrap();
     assert!(
-        sess_after.spec.permissions.file_read.is_none(),
-        "FileWrite grant must NOT duplicate into session.spec.permissions.file_read: {:?}",
-        sess_after.spec.permissions
+        sess_after.mut_spec.permissions.file_read.is_none(),
+        "FileWrite grant must NOT duplicate into session.mut_spec.permissions.file_read: {:?}",
+        sess_after.mut_spec.permissions
     );
     assert!(sess_after
-        .spec
+        .mut_spec
         .permissions
         .file_write
         .as_ref()

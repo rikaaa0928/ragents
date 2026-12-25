@@ -18,7 +18,7 @@ fn test_automatic_permission_pruning_across_scopes() {
     let (anima_resp, dispatches) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_anima")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: node_id.clone(),
@@ -26,14 +26,11 @@ fn test_automatic_permission_pruning_across_scopes() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
                 permissions: anima_sess_perms,
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("run")),
         })
@@ -49,7 +46,7 @@ fn test_automatic_permission_pruning_across_scopes() {
     store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_moss")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: node_id.clone(),
@@ -57,14 +54,11 @@ fn test_automatic_permission_pruning_across_scopes() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
                 permissions: moss_sess_perms,
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: None,
         })
@@ -78,21 +72,18 @@ fn test_automatic_permission_pruning_across_scopes() {
     store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_float")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
                 permissions: float_perms,
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: None,
         })
@@ -135,9 +126,12 @@ fn test_automatic_permission_pruning_across_scopes() {
     store
         .patch_activation(
             &ActivationId::new(&act_id),
-            PatchActivationSpecRequest {
-                desired_phase: None,
-                interaction_responses: res_map,
+            PatchActivationRequest {
+                metadata: None,
+                mut_spec: Some(ActivationMutSpecPatch {
+                    desired_phase: None,
+                    interaction_responses: res_map,
+                }),
             },
         )
         .unwrap();
@@ -149,7 +143,7 @@ fn test_automatic_permission_pruning_across_scopes() {
         .unwrap();
     assert_eq!(
         anima_after_ws
-            .spec
+            .mut_spec
             .permissions
             .file_read
             .as_ref()
@@ -164,7 +158,7 @@ fn test_automatic_permission_pruning_across_scopes() {
         .unwrap();
     assert_eq!(
         moss_after_ws
-            .spec
+            .mut_spec
             .permissions
             .file_read
             .as_ref()
@@ -185,19 +179,22 @@ fn test_automatic_permission_pruning_across_scopes() {
     let node_after = store
         .patch_node(
             &node_id,
-            PatchNodeSpecRequest {
-                granted_permissions: Some(node_granted),
+            PatchNodeRequest {
+                mut_spec: Some(NodeMutSpecPatch {
+                    granted_permissions: Some(node_granted),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
         .unwrap();
     assert!(
         !node_after
-            .spec
+            .mut_spec
             .workspace_permissions
             .contains_key("/tmp/u/src/anima")
             && !node_after
-                .spec
+                .mut_spec
                 .workspace_permissions
                 .contains_key("/private/tmp/u/src/anima"),
         "empty workspace_permissions map entry should be cleaned up"
@@ -206,7 +203,7 @@ fn test_automatic_permission_pruning_across_scopes() {
         .get_session(&SessionId::new("sess_moss"))
         .unwrap()
         .unwrap();
-    assert!(moss_after_node.spec.permissions.is_empty());
+    assert!(moss_after_node.mut_spec.permissions.is_empty());
 
     let float_after_node = store
         .get_session(&SessionId::new("sess_float"))
@@ -214,7 +211,7 @@ fn test_automatic_permission_pruning_across_scopes() {
         .unwrap();
     assert_eq!(
         float_after_node
-            .spec
+            .mut_spec
             .permissions
             .file_read
             .as_ref()
@@ -227,12 +224,14 @@ fn test_automatic_permission_pruning_across_scopes() {
 fn test_write_grant_prunes_lower_read_respecting_write_deny() {
     let store = SqliteStore::open_in_memory().unwrap();
     let node_id = NodeId::new("node_write_prune");
-    let mut base_perms = PermissionPolicyLayer::default();
-    base_perms.file_write = Some(RuleSet {
-        allow: Some(vec![".".to_string()]),
-        deny: Some(vec!["/tmp/u/data/locked".to_string()]),
-        default: Some(DefaultPermissionDecision::Ask),
-    });
+    let base_perms = PermissionPolicyLayer {
+        file_write: Some(RuleSet {
+            allow: Some(vec![".".to_string()]),
+            deny: Some(vec!["/tmp/u/data/locked".to_string()]),
+            default: Some(DefaultPermissionDecision::Ask),
+        }),
+        ..Default::default()
+    };
     store
         .register_node_with_seed(
             node_id.clone(),
@@ -264,8 +263,11 @@ fn test_write_grant_prunes_lower_read_respecting_write_deny() {
     store
         .patch_node(
             &node_id,
-            PatchNodeSpecRequest {
-                workspace_permissions: Some(ws_map),
+            PatchNodeRequest {
+                mut_spec: Some(NodeMutSpecPatch {
+                    workspace_permissions: Some(ws_map),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
@@ -279,7 +281,7 @@ fn test_write_grant_prunes_lower_read_respecting_write_deny() {
     let (created, _) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_write_prune")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: node_id.clone(),
@@ -287,14 +289,11 @@ fn test_write_grant_prunes_lower_read_respecting_write_deny() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
                 permissions: sess_perms,
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: None,
         })
@@ -310,14 +309,17 @@ fn test_write_grant_prunes_lower_read_respecting_write_deny() {
     let node_after = store
         .patch_node(
             &node_id,
-            PatchNodeSpecRequest {
-                granted_permissions: Some(node_grant),
+            PatchNodeRequest {
+                mut_spec: Some(NodeMutSpecPatch {
+                    granted_permissions: Some(node_grant),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
         .unwrap();
     let ws_after = node_after
-        .spec
+        .mut_spec
         .workspace_permissions
         .get("/tmp/u/ws")
         .expect("workspace entry should keep /tmp/u/data/locked/readme");
@@ -330,7 +332,7 @@ fn test_write_grant_prunes_lower_read_respecting_write_deny() {
         .get_session(&SessionId::new("sess_write_prune"))
         .unwrap()
         .unwrap();
-    assert!(sess_after.spec.permissions.is_empty());
+    assert!(sess_after.mut_spec.permissions.is_empty());
 }
 
 #[test]
@@ -346,35 +348,33 @@ fn test_session_loads_recent_three_ancestor_session_ids() {
         },
         sources,
         producer: None,
-        desired_phase: DesiredSessionPhase::Open,
-        system_prompt: None,
+    };
+    let mk_mut_spec = || SessionMutSpec {
         model: Some(ModelRequestSpec::new("gpt-4.1")),
-        extensions: vec![],
-        permissions: PermissionPolicyLayer::default(),
-        extra_tmp_dirs: vec![],
-        tolerations: vec![],
-        local_dev_extensions: vec![],
+        ..Default::default()
     };
 
     // s0 (root) -> s1 (ContinuedFrom s0)
     store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_anc_0")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: mk_spec(vec![]),
+            mut_spec: mk_mut_spec(),
             initial_message: Some(EnqueueSessionMessageRequest::from_text("seed s0")),
         })
         .unwrap();
     let (s1_resp, s1_dispatches) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_anc_1")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: mk_spec(vec![SessionSource {
                 kind: SessionSourceKind::ContinuedFrom,
                 session_id: SessionId::new("sess_anc_0"),
                 from_context_pos: ContextPos::new(0),
                 through_context_pos: ContextPos::new(0),
             }]),
+            mut_spec: mk_mut_spec(),
             initial_message: Some(EnqueueSessionMessageRequest::from_text("seed s1")),
         })
         .unwrap();
@@ -407,13 +407,14 @@ fn test_session_loads_recent_three_ancestor_session_ids() {
     let (s3_resp, s3_dispatches) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_anc_3")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: mk_spec(vec![SessionSource {
                 kind: SessionSourceKind::ContinuedFrom,
                 session_id: s2_id.clone(),
                 from_context_pos: ContextPos::new(0),
                 through_context_pos: ContextPos::new(0),
             }]),
+            mut_spec: mk_mut_spec(),
             initial_message: Some(EnqueueSessionMessageRequest::from_text("seed s3")),
         })
         .unwrap();
@@ -521,21 +522,17 @@ fn test_taints_and_tolerations_scheduling_and_no_execute_eviction() {
     let (s_normal, disp_normal) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_taint_normal")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello")),
         })
@@ -548,21 +545,17 @@ fn test_taints_and_tolerations_scheduling_and_no_execute_eviction() {
     let (_s_clean, disp_clean) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_taint_clean")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("prefer clean")),
         })
@@ -579,21 +572,18 @@ fn test_taints_and_tolerations_scheduling_and_no_execute_eviction() {
     let (s_exp, disp_exp) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_taint_exp")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating { node_selector: sel },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
                 tolerations: vec![
                     parse_toleration_str("ragents.io/parallel=exp-1:no_schedule").unwrap(),
                 ],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("run exp")),
         })
@@ -618,8 +608,8 @@ fn test_taints_and_tolerations_scheduling_and_no_execute_eviction() {
         })
         .unwrap();
     assert_eq!(
-        roll.continued_session.spec.tolerations,
-        s_exp.session.spec.tolerations
+        roll.continued_session.mut_spec.tolerations,
+        s_exp.session.mut_spec.tolerations
     );
 
     // Untolerated NoExecute taint evicts running/scheduled activation on node_prefer_avoid
@@ -627,8 +617,11 @@ fn test_taints_and_tolerations_scheduling_and_no_execute_eviction() {
     store
         .patch_node(
             &NodeId::new("node_prefer_avoid"),
-            PatchNodeSpecRequest {
-                taints: Some(vec![Taint::new("drain", None, TaintEffect::NoExecute)]),
+            PatchNodeRequest {
+                mut_spec: Some(NodeMutSpecPatch {
+                    taints: Some(vec![Taint::new("drain", None, TaintEffect::NoExecute)]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
@@ -636,7 +629,7 @@ fn test_taints_and_tolerations_scheduling_and_no_execute_eviction() {
     let act_after = store.get_activation(&norm_act_id).unwrap().unwrap();
     assert_eq!(act_after.status.phase, ActivationPhase::Cancelling);
     assert_eq!(
-        act_after.spec.desired_phase,
+        act_after.mut_spec.desired_phase,
         DesiredActivationPhase::Cancelled
     );
     let notice = reconcile_rx
@@ -657,7 +650,7 @@ fn test_full_context_preserves_historical_images_and_usage_anchor() {
     let (created, dispatches) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_img_hist")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_img"),
@@ -665,14 +658,11 @@ fn test_full_context_preserves_historical_images_and_usage_anchor() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("prompt".to_string()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest {
                 content: vec![

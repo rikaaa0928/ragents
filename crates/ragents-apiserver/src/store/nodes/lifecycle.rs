@@ -8,8 +8,9 @@ impl SqliteStore {
     pub fn patch_node(
         &self,
         node_id: &NodeId,
-        patch: PatchNodeSpecRequest,
+        patch: PatchNodeRequest,
     ) -> Result<Node, StoreError> {
+        let cluster_snap = self.get_cluster_models_snapshot();
         let mut events_to_publish = Vec::new();
         let mut reconcile_notices = Vec::new();
         let mut dispatches = Vec::new();
@@ -18,98 +19,190 @@ impl SqliteStore {
             let tx = conn.transaction()?;
             let mut node = Self::load_node_in_tx(&tx, node_id)?
                 .ok_or_else(|| StoreError::NotFound(format!("node {node_id}")))?;
-            let should_reschedule = patch.unschedulable == Some(false) || patch.taints.is_some();
-            if let Some(unsched) = patch.unschedulable {
-                node.spec.unschedulable = unsched;
+
+            let mut changed = false;
+            if let Some(meta_patch) = patch.metadata {
+                changed |= node.metadata.apply_patch(meta_patch);
             }
-            if let Some(prompt_override) = patch.node_prompt_override {
-                node.spec.node_prompt_override = prompt_override;
-            }
-            if let Some(taints) = patch.taints {
-                for t in &taints {
-                    t.validate()?;
-                }
-                node.spec.taints = taints;
-            }
+
+            let mut should_reschedule = false;
             let mut perms_modified = false;
-            if let Some(granted) = patch.granted_permissions {
-                node.spec.granted_permissions = granted;
-                perms_modified = true;
-            }
-            if let Some(ws_perms) = patch.workspace_permissions {
-                node.spec.workspace_permissions = ws_perms;
-                perms_modified = true;
-            }
             let mut ext_modified = false;
-            if let Some(ext_ov) = patch.extension_overrides {
-                node.spec.extension_overrides = ext_ov;
-                ext_modified = true;
-            }
-            if let Some(extra_exts) = patch.extra_extensions {
-                for ext in &extra_exts {
-                    if ext.id.is_local_dev() {
-                        return Err(StoreError::Validation(
-                            ProtocolValidationError::InvalidExtensionId(
-                                "extra_extensions cannot use 'local:' repo".to_string(),
-                            ),
-                        ));
-                    }
-                    crate::extension_catalog::validate_sha256_hex(&ext.sha256).map_err(|e| {
-                        StoreError::Validation(ProtocolValidationError::InvalidExtensionId(
-                            e.to_string(),
-                        ))
-                    })?;
+
+            if let Some(ms_patch) = patch.mut_spec {
+                should_reschedule = ms_patch.unschedulable == Some(false)
+                    || ms_patch.taints.is_some()
+                    || ms_patch.max_concurrent_runners.is_some()
+                    || ms_patch.default_model.is_some()
+                    || ms_patch.use_cluster_models.is_some();
+
+                if let Some(unsched) = ms_patch.unschedulable {
+                    node.mut_spec.unschedulable = unsched;
+                    changed = true;
                 }
-                node.spec.extra_extensions = extra_exts;
-                ext_modified = true;
-            }
-            if let Some(ic_ov) = patch.interceptor_overrides {
-                for ov in &ic_ov {
-                    if ov.id.trim().is_empty() {
-                        return Err(StoreError::Validation(
-                            ProtocolValidationError::InvalidExtensionId(
-                                "interceptor_overrides id cannot be empty".to_string(),
-                            ),
-                        ));
-                    }
+                if let Some(prompt_override) = ms_patch.node_prompt_override {
+                    node.mut_spec.node_prompt_override = prompt_override;
+                    changed = true;
                 }
-                node.spec.interceptor_overrides = ic_ov;
-                ext_modified = true;
-            }
-            if let Some(extra_ics) = patch.extra_interceptors {
-                for ic in &extra_ics {
-                    if ic.id.trim().is_empty() {
-                        return Err(StoreError::Validation(
-                            ProtocolValidationError::InvalidExtensionId(
-                                "extra_interceptors id cannot be empty".to_string(),
-                            ),
-                        ));
+                if let Some(taints) = ms_patch.taints {
+                    for t in &taints {
+                        t.validate()?;
                     }
-                    if let ClusterInterceptorDriver::Wasm { sha256, .. } = &ic.driver {
-                        crate::extension_catalog::validate_sha256_hex(sha256).map_err(|e| {
-                            StoreError::Validation(ProtocolValidationError::InvalidExtensionId(
-                                e.to_string(),
-                            ))
-                        })?;
+                    node.mut_spec.taints = taints;
+                    changed = true;
+                }
+                if let Some(granted) = ms_patch.granted_permissions {
+                    node.mut_spec.granted_permissions = granted;
+                    perms_modified = true;
+                    changed = true;
+                }
+                if let Some(ws_perms) = ms_patch.workspace_permissions {
+                    node.mut_spec.workspace_permissions = ws_perms;
+                    perms_modified = true;
+                    changed = true;
+                }
+                if let Some(ext_ov) = ms_patch.extension_overrides {
+                    node.mut_spec.extension_overrides = ext_ov;
+                    ext_modified = true;
+                    changed = true;
+                }
+                if let Some(extra_exts) = ms_patch.extra_extensions {
+                    for ext in &extra_exts {
+                        if ext.id.is_local_dev() {
+                            return Err(StoreError::Validation(
+                                ProtocolValidationError::InvalidExtensionId(
+                                    "extra_extensions cannot use 'local:' repo".to_string(),
+                                ),
+                            ));
+                        }
+                        crate::extension_catalog::validate_sha256_hex(&ext.sha256).map_err(
+                            |e| {
+                                StoreError::Validation(ProtocolValidationError::InvalidExtensionId(
+                                    e.to_string(),
+                                ))
+                            },
+                        )?;
                     }
+                    node.mut_spec.extra_extensions = extra_exts;
+                    ext_modified = true;
+                    changed = true;
                 }
-                node.spec.extra_interceptors = extra_ics;
-                ext_modified = true;
-            }
-            if let Some(local_devs) = patch.local_dev_extensions {
-                for dev in &local_devs {
-                    dev.validate()?;
+                if let Some(ic_ov) = ms_patch.interceptor_overrides {
+                    for ov in &ic_ov {
+                        if ov.id.trim().is_empty() {
+                            return Err(StoreError::Validation(
+                                ProtocolValidationError::InvalidExtensionId(
+                                    "interceptor_overrides id cannot be empty".to_string(),
+                                ),
+                            ));
+                        }
+                    }
+                    node.mut_spec.interceptor_overrides = ic_ov;
+                    ext_modified = true;
+                    changed = true;
                 }
-                node.spec.local_dev_extensions = local_devs;
-                ext_modified = true;
+                if let Some(extra_ics) = ms_patch.extra_interceptors {
+                    for ic in &extra_ics {
+                        if ic.id.trim().is_empty() {
+                            return Err(StoreError::Validation(
+                                ProtocolValidationError::InvalidExtensionId(
+                                    "extra_interceptors id cannot be empty".to_string(),
+                                ),
+                            ));
+                        }
+                        if let ClusterInterceptorDriver::Wasm { sha256, .. } = &ic.driver {
+                            crate::extension_catalog::validate_sha256_hex(sha256).map_err(|e| {
+                                StoreError::Validation(ProtocolValidationError::InvalidExtensionId(
+                                    e.to_string(),
+                                ))
+                            })?;
+                        }
+                    }
+                    node.mut_spec.extra_interceptors = extra_ics;
+                    ext_modified = true;
+                    changed = true;
+                }
+                if let Some(local_devs) = ms_patch.local_dev_extensions {
+                    for dev in &local_devs {
+                        dev.validate()?;
+                    }
+                    node.mut_spec.local_dev_extensions = local_devs;
+                    ext_modified = true;
+                    changed = true;
+                }
+                if let Some(max_runners) = ms_patch.max_concurrent_runners {
+                    node.mut_spec.max_concurrent_runners = max_runners.map(|n| n.max(1));
+                    changed = true;
+                }
+                if let Some(max_turns) = ms_patch.max_turns {
+                    node.mut_spec.max_turns = max_turns;
+                    changed = true;
+                }
+                if let Some(max_tools) = ms_patch.max_tool_calls_per_turn {
+                    node.mut_spec.max_tool_calls_per_turn = max_tools;
+                    changed = true;
+                }
+                if let Some(ws_dirs) = ms_patch.allowed_workspace_dirs {
+                    node.mut_spec.allowed_workspace_dirs = ws_dirs;
+                    changed = true;
+                }
+                if let Some(max_cached) = ms_patch.max_cached_extension_versions {
+                    node.mut_spec.max_cached_extension_versions = max_cached;
+                    changed = true;
+                }
+                if let Some(default_model) = ms_patch.default_model {
+                    node.mut_spec.default_model = default_model;
+                    changed = true;
+                }
+                if let Some(use_cluster) = ms_patch.use_cluster_models {
+                    node.mut_spec.use_cluster_models = use_cluster;
+                    changed = true;
+                }
             }
+
             if ext_modified {
                 let _ = Self::bump_extension_revision_in_tx(&tx)?;
             }
+            if changed {
+                node.metadata.generation = node.metadata.generation.next();
+            }
+            let prev_prompt = node.status.effective_node_prompt.clone();
+            node.status.apply_merged_config(
+                &node.metadata,
+                &node.spec,
+                &node.mut_spec,
+                &cluster_snap.model_ids,
+                cluster_snap.default_model.as_deref(),
+            );
             if perms_modified {
                 Self::prune_node_and_pinned_sessions_in_tx(&tx, &mut node, None, true)?;
             } else {
-                Self::save_node_spec_in_tx(&tx, &mut node)?;
+                Self::save_node_in_tx(&tx, &mut node)?;
+            }
+            if node.status.effective_node_prompt != prev_prompt {
+                let bound_session_ids: Vec<String> = {
+                    let mut stmt =
+                        tx.prepare("SELECT session_id FROM sessions WHERE bound_node_id = ?1")?;
+                    let rows = stmt.query_map(params![node_id.as_str()], |r| r.get(0))?;
+                    let mut ids = Vec::new();
+                    for r in rows {
+                        ids.push(r?);
+                    }
+                    ids
+                };
+                for sid_str in bound_session_ids {
+                    let sid = SessionId::new(sid_str);
+                    if let Some(mut sess) = Self::load_session_in_tx(&tx, &sid)? {
+                        if sess.status.active_activation_id.is_none() {
+                            if let Some(ref mut parts) = sess.status.latest_prompt_parts {
+                                if parts.node_prompt != node.status.effective_node_prompt {
+                                    parts.node_prompt = node.status.effective_node_prompt.clone();
+                                    Self::save_session_in_tx(&tx, &mut sess)?;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             Self::evict_untolerated_no_execute_in_tx(
                 &tx,
@@ -173,10 +266,10 @@ impl SqliteStore {
             ) else {
                 continue;
             };
-            if tolerates_no_execute_taints(effective_taints, &session.spec.tolerations) {
+            if tolerates_no_execute_taints(effective_taints, &session.mut_spec.tolerations) {
                 continue;
             }
-            act.spec.desired_phase = DesiredActivationPhase::Cancelled;
+            act.mut_spec.desired_phase = DesiredActivationPhase::Cancelled;
             act.status.phase = ActivationPhase::Cancelling;
             Self::save_activation_in_tx(tx, &mut act)?;
 
@@ -207,7 +300,7 @@ impl SqliteStore {
                     activation_id: act_id,
                     lease_epoch: act.status.lease_epoch,
                     desired_phase: DesiredActivationPhase::Cancelled,
-                    interaction_responses: act.spec.interaction_responses.clone(),
+                    interaction_responses: act.mut_spec.interaction_responses.clone(),
                 });
             }
         }
@@ -229,7 +322,7 @@ impl SqliteStore {
             let sid = SessionId::new(sid_str);
             if let Some(mut session) = Self::load_session_in_tx(tx, &sid)? {
                 if session.status.active_activation_id.is_none()
-                    && !tolerates_no_execute_taints(effective_taints, &session.spec.tolerations)
+                    && !tolerates_no_execute_taints(effective_taints, &session.mut_spec.tolerations)
                 {
                     session.status.bound_node_id = None;
                     Self::save_session_in_tx(tx, &mut session)?;

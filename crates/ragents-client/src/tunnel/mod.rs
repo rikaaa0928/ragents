@@ -16,7 +16,7 @@ use tokio_util::sync::CancellationToken;
 pub struct NodeRegistrationReply {
     pub lease_ttl_ms: u64,
     pub resource_version: ResourceVersion,
-    pub node_spec: NodeSpec,
+    pub node: Node,
     pub cluster_default_model: Option<String>,
     pub extension_revision: u64,
     pub effective_interceptors: Vec<ResolvedInterceptorSpec>,
@@ -30,7 +30,7 @@ pub enum DaemonPushEvent {
         activation: Box<Activation>,
         lease_epoch: LeaseEpoch,
         cluster_system_prompt: String,
-        node_spec: Box<NodeSpec>,
+        node: Box<Node>,
         cluster_default_model: Option<String>,
         cluster_model_provider: Option<ResolvedModelProvider>,
         effective_extensions: Vec<EffectiveExtensionSpec>,
@@ -39,6 +39,9 @@ pub enum DaemonPushEvent {
         revision: u64,
         artifacts: Vec<ResolvedExtensionArtifact>,
         effective_interceptors: Vec<ResolvedInterceptorSpec>,
+    },
+    SyncNodeConfig {
+        node: Box<Node>,
     },
     ReconcileActivation {
         session_id: SessionId,

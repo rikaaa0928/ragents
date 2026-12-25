@@ -393,9 +393,9 @@ impl ClusterModelCatalog {
         }
     }
 
-    pub fn sync_into_store(&self, store: &SqliteStore) {
+    pub fn sync_into_store(&self, store: &SqliteStore) -> Vec<ragents_protocol::Node> {
         let snap = self.snapshot();
-        store.set_cluster_models(snap.default_model, snap.model_ids);
+        store.set_cluster_models(snap.default_model, snap.model_ids)
     }
 
     pub fn resolve_provider(&self, requested_model: Option<&str>) -> Option<ResolvedModelProvider> {
@@ -528,6 +528,14 @@ impl ClusterModelCatalog {
         &self,
         store: Option<&SqliteStore>,
     ) -> Result<ClusterModelsResponse, RefreshModelsError> {
+        let (resp, _) = self.refresh_with_updated_nodes(store).await?;
+        Ok(resp)
+    }
+
+    pub async fn refresh_with_updated_nodes(
+        &self,
+        store: Option<&SqliteStore>,
+    ) -> Result<(ClusterModelsResponse, Vec<ragents_protocol::Node>), RefreshModelsError> {
         let _guard = self.refresh_lock.lock().await;
 
         let mut provider_map: BTreeMap<String, ApiserverProviderConfig> = BTreeMap::new();
@@ -565,12 +573,13 @@ impl ClusterModelCatalog {
                 state.last_error = None;
             }
             if let Some(st) = store {
-                self.sync_into_store(st);
-                return self
+                let updated_nodes = self.sync_into_store(st);
+                let resp = self
                     .list_models(st)
-                    .map_err(|e| RefreshModelsError(e.to_string()));
+                    .map_err(|e| RefreshModelsError(e.to_string()))?;
+                return Ok((resp, updated_nodes));
             }
-            return Ok(ClusterModelsResponse::default());
+            return Ok((ClusterModelsResponse::default(), Vec::new()));
         }
 
         let http_client = reqwest::Client::builder()
@@ -666,11 +675,13 @@ impl ClusterModelCatalog {
         }
 
         if let Some(st) = store {
-            self.sync_into_store(st);
-            self.list_models(st)
-                .map_err(|e| RefreshModelsError(e.to_string()))
+            let updated_nodes = self.sync_into_store(st);
+            let resp = self
+                .list_models(st)
+                .map_err(|e| RefreshModelsError(e.to_string()))?;
+            Ok((resp, updated_nodes))
         } else {
-            Ok(ClusterModelsResponse::default())
+            Ok((ClusterModelsResponse::default(), Vec::new()))
         }
     }
 }

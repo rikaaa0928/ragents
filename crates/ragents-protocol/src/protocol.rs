@@ -14,8 +14,10 @@ pub struct CreateSessionRequest {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_id: Option<SessionId>,
     #[serde(default)]
-    pub labels: BTreeMap<String, String>,
+    pub metadata: CreateMetadata,
     pub spec: SessionSpec,
+    #[serde(default)]
+    pub mut_spec: SessionMutSpec,
     /// Optional initial message enqueued into the session's Pending queue in the same transaction
     #[serde(skip_serializing_if = "Option::is_none")]
     pub initial_message: Option<EnqueueSessionMessageRequest>,
@@ -31,49 +33,121 @@ pub struct CreateSessionResponse {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PatchNodeSpecRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
+pub struct NodeMutSpecPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unschedulable: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
     pub node_prompt_override: Option<Option<String>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub granted_permissions: Option<PermissionPolicyLayer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub workspace_permissions: Option<BTreeMap<String, PermissionPolicyLayer>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub taints: Option<Vec<Taint>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension_overrides: Option<Vec<NodeExtensionOverride>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_extensions: Option<Vec<ClusterExtensionSpec>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub interceptor_overrides: Option<Vec<NodeInterceptorOverride>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_interceptors: Option<Vec<ClusterInterceptorSpec>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_dev_extensions: Option<Vec<LocalDevExtensionSpec>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub max_concurrent_runners: Option<Option<u32>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub max_turns: Option<Option<usize>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub max_tool_calls_per_turn: Option<Option<usize>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub allowed_workspace_dirs: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub max_cached_extension_versions: Option<Option<usize>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub default_model: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub use_cluster_models: Option<Option<bool>>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PatchSessionSpecRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
+pub struct PatchNodeRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<MetadataPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mut_spec: Option<NodeMutSpecPatch>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SessionMutSpecPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_phase: Option<DesiredSessionPhase>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub system_prompt: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub model: Option<ModelRequestSpec>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub system_prompt: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub model: Option<Option<ModelRequestSpec>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extensions: Option<Vec<SessionExtensionOverride>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub local_dev_extensions: Option<Vec<LocalDevExtensionSpec>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permissions: Option<PermissionPolicyLayer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
     pub bound_node_id: Option<Option<NodeId>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_tmp_dirs: Option<Vec<std::path::PathBuf>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerations: Option<Vec<Toleration>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PatchSessionRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<MetadataPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mut_spec: Option<SessionMutSpecPatch>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -266,11 +340,19 @@ pub struct ResumeSessionResponse {
     pub activation: Activation,
 }
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct PatchActivationSpecRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
+pub struct ActivationMutSpecPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desired_phase: Option<DesiredActivationPhase>,
     #[serde(default)]
     pub interaction_responses: BTreeMap<PermissionRequestId, PermissionResolutionSpec>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PatchActivationRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<MetadataPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mut_spec: Option<ActivationMutSpecPatch>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -323,24 +405,9 @@ pub enum DaemonToServerMessage {
         os: String,
         arch: String,
         #[serde(default)]
-        labels: BTreeMap<String, String>,
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        taints: Vec<Taint>,
-        #[serde(default)]
-        local_models: Vec<String>,
-        #[serde(default = "default_true_flag")]
-        use_cluster_models: bool,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        default_model: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        default_system_prompt: Option<String>,
-        #[serde(default)]
-        default_permissions: PermissionPolicyLayer,
+        node_spec: Box<NodeSpec>,
         #[serde(default)]
         installed_extensions: Vec<NodeExtensionStatus>,
-        #[serde(default)]
-        allowed_workspace_dirs: Vec<String>,
-        max_concurrent_runners: u32,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         running_activation_ids: Option<Vec<ActivationId>>,
     },
@@ -554,8 +621,7 @@ pub enum ServerToDaemonMessage {
         node_id: NodeId,
         lease_ttl_ms: u64,
         resource_version: ResourceVersion,
-        #[serde(default)]
-        node_spec: NodeSpec,
+        node: Box<Node>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cluster_default_model: Option<String>,
         #[serde(default)]
@@ -574,6 +640,8 @@ pub enum ServerToDaemonMessage {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         effective_interceptors: Vec<ResolvedInterceptorSpec>,
     },
+    /// Pushes updated Node (`metadata` / `spec` / `mut_spec` / merged `status`) to an online daemon in real time.
+    SyncNodeConfig { node: Box<Node> },
     ModelProviderReply {
         request_id: String,
         ok: bool,
@@ -637,8 +705,7 @@ pub enum ServerToDaemonMessage {
         lease_epoch: LeaseEpoch,
         #[serde(default)]
         cluster_system_prompt: String,
-        #[serde(default)]
-        node_spec: Box<NodeSpec>,
+        node: Box<Node>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cluster_default_model: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

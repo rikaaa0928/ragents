@@ -48,8 +48,9 @@ pub enum StoreError {
 #[derive(Debug, Clone)]
 pub struct CreateActivationRequest {
     pub activation_id: Option<ActivationId>,
-    pub labels: BTreeMap<String, String>,
+    pub metadata: CreateMetadata,
     pub spec: ActivationSpec,
+    pub mut_spec: ActivationMutSpec,
 }
 
 #[derive(Debug, Clone)]
@@ -59,7 +60,7 @@ pub struct ScheduledDispatch {
     pub activation: Activation,
     pub lease_epoch: LeaseEpoch,
     pub cluster_system_prompt: String,
-    pub node_spec: NodeSpec,
+    pub node: Node,
     pub effective_extensions: Vec<EffectiveExtensionSpec>,
 }
 
@@ -78,6 +79,65 @@ pub struct PatchActivationOutcome {
     pub activation: Activation,
     pub reconcile_notice: Option<ReconcileNotice>,
     pub newly_scheduled: Vec<ScheduledDispatch>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ResourceRow {
+    pub(crate) generation: i64,
+    pub(crate) resource_version: i64,
+    pub(crate) created_at: String,
+    pub(crate) updated_at: String,
+    pub(crate) labels_json: String,
+    pub(crate) annotations_json: String,
+    pub(crate) spec_json: String,
+    pub(crate) mut_spec_json: String,
+    pub(crate) status_json: String,
+}
+
+impl ResourceRow {
+    pub(crate) fn from_row(row: &rusqlite::Row<'_>, offset: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            generation: row.get(offset)?,
+            resource_version: row.get(offset + 1)?,
+            created_at: row.get(offset + 2)?,
+            updated_at: row.get(offset + 3)?,
+            labels_json: row.get(offset + 4)?,
+            annotations_json: row.get(offset + 5)?,
+            spec_json: row.get(offset + 6)?,
+            mut_spec_json: row.get(offset + 7)?,
+            status_json: row.get(offset + 8)?,
+        })
+    }
+
+    pub(crate) fn into_parts<Sp, Mu, St>(
+        self,
+        id: String,
+    ) -> Result<(ObjectMeta, Sp, Mu, St), StoreError>
+    where
+        Sp: serde::de::DeserializeOwned,
+        Mu: serde::de::DeserializeOwned,
+        St: serde::de::DeserializeOwned,
+    {
+        let meta = ObjectMeta {
+            id,
+            generation: Generation::new(self.generation.max(1) as u64),
+            resource_version: ResourceVersion::new(self.resource_version as u64),
+            created_at: DateTime::parse_from_rfc3339(&self.created_at)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+            updated_at: DateTime::parse_from_rfc3339(&self.updated_at)
+                .map(|d| d.with_timezone(&Utc))
+                .unwrap_or_else(|_| Utc::now()),
+            labels: serde_json::from_str(&self.labels_json).unwrap_or_default(),
+            annotations: serde_json::from_str(&self.annotations_json).unwrap_or_default(),
+        };
+        Ok((
+            meta,
+            serde_json::from_str(&self.spec_json)?,
+            serde_json::from_str(&self.mut_spec_json)?,
+            serde_json::from_str(&self.status_json)?,
+        ))
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -160,7 +220,11 @@ impl SqliteStore {
             .clone()
     }
 
-    pub fn set_cluster_models(&self, default_model: Option<String>, model_ids: Vec<String>) {
+    pub fn set_cluster_models(
+        &self,
+        default_model: Option<String>,
+        model_ids: Vec<String>,
+    ) -> Vec<Node> {
         let snap = ClusterModelSnapshot {
             default_model,
             model_ids,
@@ -170,7 +234,9 @@ impl SqliteStore {
             .write()
             .expect("cluster_models rwlock poisoned") = snap.clone();
 
-        let _ = self.refresh_nodes_with_cluster_models(&snap);
+        self.refresh_nodes_with_cluster_models(&snap)
+            .map(|(_, updated_nodes)| updated_nodes)
+            .unwrap_or_default()
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<SessionEventEnvelope> {
@@ -370,56 +436,6 @@ impl SqliteStore {
         Ok(())
     }
 
-    pub(crate) fn load_node_in_tx(
-        tx: &rusqlite::Transaction<'_>,
-        node_id: &NodeId,
-    ) -> Result<Option<Node>, StoreError> {
-        let row: Option<(i64, String, String)> = tx
-            .query_row(
-                "SELECT resource_version, spec_json, status_json FROM nodes WHERE node_id = ?1",
-                params![node_id.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        match row {
-            Some((rv, spec_json, status_json)) => {
-                let spec: NodeSpec = serde_json::from_str(&spec_json)?;
-                let status: NodeStatus = serde_json::from_str(&status_json)?;
-                let mut meta = ObjectMeta::new(node_id.as_str(), ResourceVersion::new(rv as u64));
-                meta.labels = spec.labels.clone();
-                meta.updated_at = status.last_heartbeat_at;
-                Ok(Some(Node {
-                    metadata: meta,
-                    spec,
-                    status,
-                }))
-            }
-            None => Ok(None),
-        }
-    }
-
-    pub(crate) fn save_node_spec_in_tx(
-        tx: &rusqlite::Transaction<'_>,
-        node: &mut Node,
-    ) -> Result<(), StoreError> {
-        let rv = Self::next_resource_version(tx)?;
-        node.metadata.resource_version = rv;
-        node.metadata.labels = node.spec.labels.clone();
-        node.status.effective_node_prompt = node.spec.effective_node_prompt();
-        node.status.effective_permissions = node.spec.effective_permissions();
-        node.status.effective_taints = node.spec.effective_taints();
-        tx.execute(
-            "UPDATE nodes SET resource_version = ?1, spec_json = ?2, status_json = ?3 WHERE node_id = ?4",
-            params![
-                rv.value() as i64,
-                serde_json::to_string(&node.spec)?,
-                serde_json::to_string(&node.status)?,
-                node.metadata.id,
-            ],
-        )?;
-        Ok(())
-    }
-
     pub(crate) fn prune_session_permissions_against_node(
         session: &mut Session,
         node: Option<&Node>,
@@ -435,9 +451,9 @@ impl SqliteStore {
                 let norm_ws = normalize_and_resolve_workspace_path(workspace_path)
                     .to_string_lossy()
                     .into_owned();
-                let ws_pol_norm = n.spec.workspace_permissions.get(&norm_ws);
+                let ws_pol_norm = n.mut_spec.workspace_permissions.get(&norm_ws);
                 let ws_pol_raw = if raw_ws != norm_ws {
-                    n.spec.workspace_permissions.get(&raw_ws)
+                    n.mut_spec.workspace_permissions.get(&raw_ws)
                 } else {
                     None
                 };
@@ -445,7 +461,7 @@ impl SqliteStore {
                 let mut extra_write_denies: Vec<String> = Vec::new();
                 for layer in [
                     Some(&n.spec.base_permissions),
-                    Some(&n.spec.granted_permissions),
+                    Some(&n.mut_spec.granted_permissions),
                     ws_pol_norm,
                     ws_pol_raw,
                 ]
@@ -462,32 +478,32 @@ impl SqliteStore {
                 }
 
                 changed |= session
-                    .spec
+                    .mut_spec
                     .permissions
                     .prune_redundant_with_write_denies(&extra_write_denies);
                 changed |= session
-                    .spec
+                    .mut_spec
                     .permissions
                     .prune_subsumed_by_with_write_denies(
-                        &n.spec.granted_permissions,
+                        &n.mut_spec.granted_permissions,
                         &extra_write_denies,
                     );
                 if let Some(ws_pol) = ws_pol_norm {
                     changed |= session
-                        .spec
+                        .mut_spec
                         .permissions
                         .prune_subsumed_by_with_write_denies(ws_pol, &extra_write_denies);
                 }
                 if let Some(ws_pol) = ws_pol_raw {
                     changed |= session
-                        .spec
+                        .mut_spec
                         .permissions
                         .prune_subsumed_by_with_write_denies(ws_pol, &extra_write_denies);
                 }
                 return changed;
             }
         }
-        session.spec.permissions.prune_redundant()
+        session.mut_spec.permissions.prune_redundant()
     }
 
     pub(crate) fn prune_session_permissions_in_tx(
@@ -508,7 +524,7 @@ impl SqliteStore {
                 loaded.as_ref(),
             ));
         }
-        Ok(session.spec.permissions.prune_redundant())
+        Ok(session.mut_spec.permissions.prune_redundant())
     }
 
     pub(crate) fn prune_node_and_pinned_sessions_in_tx(
@@ -518,7 +534,10 @@ impl SqliteStore {
         force_save_node: bool,
     ) -> Result<(), StoreError> {
         let mut node_write_denies: Vec<String> = Vec::new();
-        for layer in [&node.spec.base_permissions, &node.spec.granted_permissions] {
+        for layer in [
+            &node.spec.base_permissions,
+            &node.mut_spec.granted_permissions,
+        ] {
             if let Some(denies) = layer.file_write.as_ref().and_then(|r| r.deny.as_ref()) {
                 for d in denies {
                     if !node_write_denies.contains(d) {
@@ -528,25 +547,25 @@ impl SqliteStore {
             }
         }
         let mut node_changed = node
-            .spec
+            .mut_spec
             .granted_permissions
             .prune_redundant_with_write_denies(&node_write_denies);
-        for ws_pol in node.spec.workspace_permissions.values_mut() {
+        for ws_pol in node.mut_spec.workspace_permissions.values_mut() {
             node_changed |= ws_pol.prune_subsumed_by_with_write_denies(
-                &node.spec.granted_permissions,
+                &node.mut_spec.granted_permissions,
                 &node_write_denies,
             );
         }
-        let ws_before = node.spec.workspace_permissions.len();
-        node.spec
+        let ws_before = node.mut_spec.workspace_permissions.len();
+        node.mut_spec
             .workspace_permissions
             .retain(|_, pol| !pol.is_empty());
-        if node.spec.workspace_permissions.len() != ws_before {
+        if node.mut_spec.workspace_permissions.len() != ws_before {
             node_changed = true;
         }
 
         if force_save_node || node_changed {
-            Self::save_node_spec_in_tx(tx, node)?;
+            Self::save_node_in_tx(tx, node)?;
         }
 
         let open_pinned_ids: Vec<String> = {
@@ -592,29 +611,23 @@ impl SqliteStore {
         conn: &Connection,
         session_id: &SessionId,
     ) -> Result<Option<Session>, StoreError> {
-        let row: Option<(i64, i64, String, String, String, String, String)> = conn
+        let row = conn
             .query_row(
-                "SELECT generation, resource_version, created_at, updated_at, labels_json, spec_json, status_json
+                "SELECT generation, resource_version, created_at, updated_at,
+                        labels_json, annotations_json, spec_json, mut_spec_json, status_json
                  FROM sessions WHERE session_id = ?1",
                 params![session_id.as_str()],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                        r.get(6)?,
-                    ))
-                },
+                |r| ResourceRow::from_row(r, 0),
             )
             .optional()?;
         match row {
-            Some((gen, rv, created_str, updated_str, labels_json, spec_json, status_json)) => {
-                let labels: BTreeMap<String, String> =
-                    serde_json::from_str(&labels_json).unwrap_or_default();
-                let mut status: SessionStatus = serde_json::from_str(&status_json)?;
+            Some(r) => {
+                let (metadata, spec, mut_spec, mut status): (
+                    ObjectMeta,
+                    SessionSpec,
+                    SessionMutSpec,
+                    SessionStatus,
+                ) = r.into_parts(session_id.to_string())?;
                 status.ancestor_session_ids = Self::resolve_recent_ancestor_session_ids(
                     conn,
                     session_id,
@@ -622,19 +635,9 @@ impl SqliteStore {
                     MAX_ANCESTOR_TMP_SESSIONS,
                 )?;
                 Ok(Some(Session {
-                    metadata: ObjectMeta {
-                        id: session_id.to_string(),
-                        generation: Generation::new(gen as u64),
-                        resource_version: ResourceVersion::new(rv as u64),
-                        created_at: DateTime::parse_from_rfc3339(&created_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        updated_at: DateTime::parse_from_rfc3339(&updated_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        labels,
-                    },
-                    spec: serde_json::from_str(&spec_json)?,
+                    metadata,
+                    spec,
+                    mut_spec,
                     status,
                 }))
             }
@@ -726,16 +729,20 @@ impl SqliteStore {
                 bound_node_id = ?3,
                 updated_at = ?4,
                 labels_json = ?5,
-                spec_json = ?6,
-                status_json = ?7
-             WHERE session_id = ?8",
+                annotations_json = ?6,
+                spec_json = ?7,
+                mut_spec_json = ?8,
+                status_json = ?9
+             WHERE session_id = ?10",
             params![
                 session.metadata.generation.value() as i64,
                 rv.value() as i64,
                 session.status.bound_node_id.as_ref().map(|n| n.as_str()),
                 session.metadata.updated_at.to_rfc3339(),
                 serde_json::to_string(&session.metadata.labels)?,
+                serde_json::to_string(&session.metadata.annotations)?,
                 serde_json::to_string(&session.spec)?,
+                serde_json::to_string(&session.mut_spec)?,
                 serde_json::to_string(&session.status)?,
                 session.metadata.id,
             ],
@@ -754,40 +761,23 @@ impl SqliteStore {
         conn: &Connection,
         activation_id: &ActivationId,
     ) -> Result<Option<Activation>, StoreError> {
-        let row: Option<(i64, i64, String, String, String, String)> = conn
+        let row = conn
             .query_row(
-                "SELECT generation, resource_version, created_at, updated_at, spec_json, status_json
+                "SELECT generation, resource_version, created_at, updated_at,
+                        labels_json, annotations_json, spec_json, mut_spec_json, status_json
                  FROM activations WHERE activation_id = ?1",
                 params![activation_id.as_str()],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
+                |r| ResourceRow::from_row(r, 0),
             )
             .optional()?;
         match row {
-            Some((gen, rv, created_str, updated_str, spec_json, status_json)) => {
+            Some(r) => {
+                let (metadata, spec, mut_spec, status) = r.into_parts(activation_id.to_string())?;
                 Ok(Some(Activation {
-                    metadata: ObjectMeta {
-                        id: activation_id.to_string(),
-                        generation: Generation::new(gen as u64),
-                        resource_version: ResourceVersion::new(rv as u64),
-                        created_at: DateTime::parse_from_rfc3339(&created_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        updated_at: DateTime::parse_from_rfc3339(&updated_str)
-                            .map(|d| d.with_timezone(&Utc))
-                            .unwrap_or_else(|_| Utc::now()),
-                        labels: BTreeMap::new(),
-                    },
-                    spec: serde_json::from_str(&spec_json)?,
-                    status: serde_json::from_str(&status_json)?,
+                    metadata,
+                    spec,
+                    mut_spec,
+                    status,
                 }))
             }
             None => Ok(None),
@@ -820,9 +810,12 @@ impl SqliteStore {
                 assigned_node = ?4,
                 lease_epoch = ?5,
                 updated_at = ?6,
-                spec_json = ?7,
-                status_json = ?8
-             WHERE activation_id = ?9",
+                labels_json = ?7,
+                annotations_json = ?8,
+                spec_json = ?9,
+                mut_spec_json = ?10,
+                status_json = ?11
+             WHERE activation_id = ?12",
             params![
                 act.metadata.generation.value() as i64,
                 rv.value() as i64,
@@ -830,7 +823,10 @@ impl SqliteStore {
                 act.status.assigned_node.as_ref().map(|n| n.as_str()),
                 act.status.lease_epoch.value() as i64,
                 act.metadata.updated_at.to_rfc3339(),
+                serde_json::to_string(&act.metadata.labels)?,
+                serde_json::to_string(&act.metadata.annotations)?,
                 serde_json::to_string(&act.spec)?,
+                serde_json::to_string(&act.mut_spec)?,
                 serde_json::to_string(&act.status)?,
                 act.metadata.id,
             ],

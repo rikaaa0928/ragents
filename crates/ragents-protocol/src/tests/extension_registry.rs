@@ -162,16 +162,10 @@ fn test_three_tier_extension_merge_and_validation() {
         SessionExtensionOverride::new(node_only_id.clone())
             .with_config_patch(serde_json::json!({ "extra": 1 })),
     ];
-    assert!(validate_session_extension_overrides(&cluster, &node_extra, &ok_session).is_ok());
+    assert!(validate_session_extension_overrides(&cluster, &node_extra, &[], &ok_session).is_ok());
 
-    let merged = merge_extensions_for_activation(
-        &cluster,
-        &node_extra,
-        &node_overrides,
-        &ok_session,
-        &[],
-        &[],
-    );
+    let merged =
+        merge_extensions_for_activation(&cluster, &node_extra, &node_overrides, &ok_session, &[]);
     let shell_eff = merged.iter().find(|e| e.id == shell_id).unwrap();
     assert_eq!(
         shell_eff.config,
@@ -201,7 +195,7 @@ fn test_three_tier_extension_merge_and_validation() {
         SessionExtensionOverride::new(shell_id.clone()),
     ];
     assert!(matches!(
-        validate_session_extension_overrides(&cluster, &node_extra, &dup_override),
+        validate_session_extension_overrides(&cluster, &node_extra, &[], &dup_override),
         Err(ProtocolValidationError::InvalidExtensionId(_))
     ));
 
@@ -210,13 +204,13 @@ fn test_three_tier_extension_merge_and_validation() {
         CanonicalExtensionId::parse("chatroom:nonexistent").unwrap(),
     )];
     assert!(matches!(
-        validate_session_extension_overrides(&cluster, &node_extra, &unknown_override),
+        validate_session_extension_overrides(&cluster, &node_extra, &[], &unknown_override),
         Err(ProtocolValidationError::UnknownExtension(_))
     ));
 }
 
 #[test]
-fn test_session_local_dev_requires_pinned_and_repo_collection_rejects_local() {
+fn test_node_local_dev_supports_session_overrides_and_repo_collection_rejects_local() {
     let mut bad_coll = RepoCollectionSpec {
         schema_version: 1,
         repositories: vec![ExtensionRepoEntry {
@@ -232,32 +226,36 @@ fn test_session_local_dev_requires_pinned_and_repo_collection_rejects_local() {
     bad_coll.repositories[0].name = "default".to_string();
     assert!(bad_coll.validate().is_ok());
 
-    let floating_with_dev = SessionSpec {
-        scheduling: SchedulingMode::Floating {
-            node_selector: BTreeMap::new(),
-        },
-        sources: vec![],
-        producer: None,
-        desired_phase: DesiredSessionPhase::Open,
-        system_prompt: None,
-        model: None,
-        extensions: vec![],
-        local_dev_extensions: vec![LocalDevExtensionSpec {
-            id: CanonicalExtensionId::local_dev("my-ext").unwrap(),
-            dir: PathBuf::from("/tmp/my-ext"),
-            enabled: true,
-            config: serde_json::json!({}),
-            allowed_dirs: vec![],
-            filter_env: vec![],
-        }],
-        permissions: PermissionPolicyLayer::default(),
-        extra_tmp_dirs: vec![],
-        tolerations: vec![],
-    };
+    let local_id = CanonicalExtensionId::local_dev("my-ext").unwrap();
+    let node_local = vec![LocalDevExtensionSpec {
+        id: local_id.clone(),
+        dir: PathBuf::from("/tmp/my-ext"),
+        enabled: false,
+        config: serde_json::json!({ "base": 1, "keep": true }),
+        allowed_dirs: vec!["/opt/local".to_string()],
+        filter_env: vec!["LOCAL_SECRET".to_string()],
+    }];
+    let sess_ov = vec![SessionExtensionOverride::new(local_id.clone())
+        .with_enabled(true)
+        .with_config_patch(serde_json::json!({ "base": 2, "extra": "ok" }))];
+
+    // Rejected when target node does not have that local_dev extension mounted
     assert!(matches!(
-        floating_with_dev.validate(),
-        Err(ProtocolValidationError::LocalDevRequiresPinnedNode(_))
+        validate_session_extension_overrides(&[], &[], &[], &sess_ov),
+        Err(ProtocolValidationError::UnknownExtension(_))
     ));
+
+    // Accepted and merged when mounted on the target node
+    assert!(validate_session_extension_overrides(&[], &[], &node_local, &sess_ov).is_ok());
+    let merged = merge_extensions_for_activation(&[], &[], &[], &sess_ov, &node_local);
+    assert_eq!(merged.len(), 1);
+    assert!(merged[0].enabled);
+    assert_eq!(
+        merged[0].config,
+        serde_json::json!({ "base": 2, "keep": true, "extra": "ok" })
+    );
+    assert_eq!(merged[0].allowed_dirs, vec!["/opt/local".to_string()]);
+    assert_eq!(merged[0].filter_env, vec!["LOCAL_SECRET".to_string()]);
 }
 
 #[test]

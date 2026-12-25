@@ -125,19 +125,15 @@ pub(super) async fn run_server_or_parallel_command(
                 let created = up_client
                     .create_session(CreateSessionRequest {
                         session_id: None,
-                        labels: BTreeMap::new(),
+                        metadata: CreateMetadata::default(),
                         spec: SessionSpec {
                             scheduling,
                             sources: vec![],
                             producer: None,
-                            desired_phase: DesiredSessionPhase::Open,
-                            system_prompt: None,
+                        },
+                        mut_spec: SessionMutSpec {
                             model: model.map(ModelRequestSpec::new),
-                            extensions: vec![],
-                            permissions: PermissionPolicyLayer::default(),
-                            extra_tmp_dirs: vec![],
-                            tolerations: vec![],
-                            local_dev_extensions: vec![],
+                            ..Default::default()
                         },
                         initial_message: Some(EnqueueSessionMessageRequest {
                             content: vec![openresponses_rust::MessageContent::InputText {

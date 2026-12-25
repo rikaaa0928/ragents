@@ -209,7 +209,7 @@ async fn test_e2e_openresponses_http_wasm_tool_and_interactive_permission_approv
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_e2e_perm")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_dev_mac"),
@@ -217,10 +217,9 @@ async fn test_e2e_openresponses_http_wasm_tool_and_interactive_permission_approv
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
                 permissions: PermissionPolicyLayer {
                     file_read: None,
                     file_write: Some(RuleSet {
@@ -232,9 +231,7 @@ async fn test_e2e_openresponses_http_wasm_tool_and_interactive_permission_approv
                     command_work_dir: None,
                     deny_on_ask: None,
                 },
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest {
                 content: vec![openresponses_rust::MessageContent::InputText {

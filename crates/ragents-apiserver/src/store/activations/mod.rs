@@ -60,20 +60,23 @@ impl SqliteStore {
         let activation_id = req.activation_id.unwrap_or_else(ActivationId::generate);
         let rv = Self::next_resource_version(tx)?;
         let mut meta = ObjectMeta::new(activation_id.as_str(), rv);
-        meta.labels = req.labels;
+        meta.labels = req.metadata.labels;
+        meta.annotations = req.metadata.annotations;
 
         let status = ActivationStatus::initial_queued();
         let activation = Activation {
             metadata: meta,
             spec: req.spec,
+            mut_spec: req.mut_spec,
             status,
         };
 
         tx.execute(
             "INSERT INTO activations (
                 activation_id, session_id, generation, resource_version, phase,
-                assigned_node, lease_epoch, created_at, updated_at, spec_json, status_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                assigned_node, lease_epoch, created_at, updated_at,
+                labels_json, annotations_json, spec_json, mut_spec_json, status_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 activation_id.as_str(),
                 session_id.as_str(),
@@ -84,7 +87,10 @@ impl SqliteStore {
                 0i64,
                 activation.metadata.created_at.to_rfc3339(),
                 activation.metadata.updated_at.to_rfc3339(),
+                serde_json::to_string(&activation.metadata.labels)?,
+                serde_json::to_string(&activation.metadata.annotations)?,
                 serde_json::to_string(&activation.spec)?,
+                serde_json::to_string(&activation.mut_spec)?,
                 serde_json::to_string(&activation.status)?,
             ],
         )?;

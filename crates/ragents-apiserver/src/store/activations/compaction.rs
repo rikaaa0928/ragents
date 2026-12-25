@@ -3,7 +3,6 @@ use chrono::Utc;
 use openresponses_rust::Item;
 use ragents_protocol::*;
 use rusqlite::params;
-use std::collections::BTreeMap;
 
 impl SqliteStore {
     pub fn rollover_compacted_session(
@@ -53,14 +52,16 @@ impl SqliteStore {
                     call_id: None,
                     command_id: CommandId::generate(),
                 }),
+            };
+            let compact_mut_spec = SessionMutSpec {
                 desired_phase: DesiredSessionPhase::Closed,
                 system_prompt: None,
-                model: from_session.spec.model.clone(),
+                model: from_session.mut_spec.model.clone(),
                 extensions: vec![],
                 permissions: PermissionPolicyLayer::default(),
                 extra_tmp_dirs: vec![],
-                tolerations: from_session.spec.tolerations.clone(),
-                local_dev_extensions: vec![],
+                tolerations: from_session.mut_spec.tolerations.clone(),
+                bound_node_id: from_session.mut_spec.bound_node_id.clone(),
             };
 
             let mut compact_status =
@@ -83,14 +84,15 @@ impl SqliteStore {
             let mut compaction_session = Session {
                 metadata: compact_meta,
                 spec: compact_spec,
+                mut_spec: compact_mut_spec,
                 status: compact_status,
             };
 
             tx.execute(
                 "INSERT INTO sessions (
                     session_id, generation, resource_version, scheduling_mode, bound_node_id,
-                    created_at, updated_at, labels_json, spec_json, status_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    created_at, updated_at, labels_json, annotations_json, spec_json, mut_spec_json, status_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     compaction_session_id.as_str(),
                     compaction_session.metadata.generation.value() as i64,
@@ -104,7 +106,9 @@ impl SqliteStore {
                     compaction_session.metadata.created_at.to_rfc3339(),
                     compaction_session.metadata.updated_at.to_rfc3339(),
                     serde_json::to_string(&compaction_session.metadata.labels)?,
+                    serde_json::to_string(&compaction_session.metadata.annotations)?,
                     serde_json::to_string(&compaction_session.spec)?,
+                    serde_json::to_string(&compaction_session.mut_spec)?,
                     serde_json::to_string(&compaction_session.status)?,
                 ],
             )?;
@@ -132,9 +136,8 @@ impl SqliteStore {
                     input: vec![Item::user_message(req.compaction_prompt.clone())],
                     model_override: None,
                     tool_policy: QueueToolPolicy::default(),
-                    desired_phase: DesiredActivationPhase::Running,
-                    interaction_responses: BTreeMap::new(),
                 },
+                mut_spec: ActivationMutSpec::default(),
                 status: ActivationStatus {
                     phase: ActivationPhase::Succeeded,
                     assigned_node: from_act.status.assigned_node.clone(),
@@ -151,8 +154,9 @@ impl SqliteStore {
             tx.execute(
                 "INSERT INTO activations (
                     activation_id, session_id, generation, resource_version, phase,
-                    assigned_node, lease_epoch, created_at, updated_at, spec_json, status_json
-                ) VALUES (?1, ?2, ?3, ?4, 'succeeded', ?5, 1, ?6, ?7, ?8, ?9)",
+                    assigned_node, lease_epoch, created_at, updated_at,
+                    labels_json, annotations_json, spec_json, mut_spec_json, status_json
+                ) VALUES (?1, ?2, ?3, ?4, 'succeeded', ?5, 1, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     compact_act_id.as_str(),
                     compaction_session_id.as_str(),
@@ -165,7 +169,10 @@ impl SqliteStore {
                         .map(|n| n.as_str()),
                     compact_act.metadata.created_at.to_rfc3339(),
                     compact_act.metadata.updated_at.to_rfc3339(),
+                    serde_json::to_string(&compact_act.metadata.labels)?,
+                    serde_json::to_string(&compact_act.metadata.annotations)?,
                     serde_json::to_string(&compact_act.spec)?,
+                    serde_json::to_string(&compact_act.mut_spec)?,
                     serde_json::to_string(&compact_act.status)?,
                 ],
             )?;
@@ -246,6 +253,7 @@ impl SqliteStore {
             let cont_rv = Self::next_resource_version(&tx)?;
             let mut cont_meta = ObjectMeta::new(continued_session_id.as_str(), cont_rv);
             cont_meta.labels = from_session.metadata.labels.clone();
+            cont_meta.annotations = from_session.metadata.annotations.clone();
             let cont_spec = SessionSpec {
                 scheduling: from_session.spec.scheduling.clone(),
                 sources: continued_sources,
@@ -256,14 +264,16 @@ impl SqliteStore {
                     call_id: None,
                     command_id: CommandId::generate(),
                 }),
+            };
+            let cont_mut_spec = SessionMutSpec {
                 desired_phase: DesiredSessionPhase::Open,
-                system_prompt: from_session.spec.system_prompt.clone(),
-                model: from_session.spec.model.clone(),
-                extensions: from_session.spec.extensions.clone(),
-                permissions: from_session.spec.permissions.clone(),
-                extra_tmp_dirs: from_session.spec.extra_tmp_dirs.clone(),
-                tolerations: from_session.spec.tolerations.clone(),
-                local_dev_extensions: from_session.spec.local_dev_extensions.clone(),
+                system_prompt: from_session.mut_spec.system_prompt.clone(),
+                model: from_session.mut_spec.model.clone(),
+                extensions: from_session.mut_spec.extensions.clone(),
+                permissions: from_session.mut_spec.permissions.clone(),
+                extra_tmp_dirs: from_session.mut_spec.extra_tmp_dirs.clone(),
+                tolerations: from_session.mut_spec.tolerations.clone(),
+                bound_node_id: from_session.mut_spec.bound_node_id.clone(),
             };
             let mut cont_status =
                 SessionStatus::initial(from_session.status.bound_node_id.clone(), inherited_count);
@@ -278,6 +288,7 @@ impl SqliteStore {
             let mut continued_session = Session {
                 metadata: cont_meta,
                 spec: cont_spec,
+                mut_spec: cont_mut_spec,
                 status: cont_status,
             };
             Self::prune_session_permissions_in_tx(&tx, &mut continued_session, None)?;
@@ -285,8 +296,8 @@ impl SqliteStore {
             tx.execute(
                 "INSERT INTO sessions (
                     session_id, generation, resource_version, scheduling_mode, bound_node_id,
-                    created_at, updated_at, labels_json, spec_json, status_json
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    created_at, updated_at, labels_json, annotations_json, spec_json, mut_spec_json, status_json
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
                 params![
                     continued_session_id.as_str(),
                     continued_session.metadata.generation.value() as i64,
@@ -300,7 +311,9 @@ impl SqliteStore {
                     continued_session.metadata.created_at.to_rfc3339(),
                     continued_session.metadata.updated_at.to_rfc3339(),
                     serde_json::to_string(&continued_session.metadata.labels)?,
+                    serde_json::to_string(&continued_session.metadata.annotations)?,
                     serde_json::to_string(&continued_session.spec)?,
+                    serde_json::to_string(&continued_session.mut_spec)?,
                     serde_json::to_string(&continued_session.status)?,
                 ],
             )?;
@@ -365,7 +378,7 @@ impl SqliteStore {
             from_session.status.active_activation_id = None;
             from_session.status.realtime_queue_count = 0;
             from_session.status.pending_queue_count = 0;
-            from_session.spec.desired_phase = DesiredSessionPhase::Closed;
+            from_session.mut_spec.desired_phase = DesiredSessionPhase::Closed;
             from_session.status.phase = SessionPhase::Closed;
             from_session.status.compaction.compaction_session_id =
                 Some(compaction_session_id.clone());
@@ -377,16 +390,15 @@ impl SqliteStore {
                 &tx,
                 CreateActivationRequest {
                     activation_id: None,
-                    labels: BTreeMap::new(),
+                    metadata: CreateMetadata::default(),
                     spec: ActivationSpec {
                         session_id: continued_session_id.clone(),
                         submission_kind: SubmissionKind::Continuation,
                         input: vec![],
                         model_override: from_act.spec.model_override.clone(),
                         tool_policy: from_act.spec.tool_policy.clone(),
-                        desired_phase: DesiredActivationPhase::Running,
-                        interaction_responses: BTreeMap::new(),
                     },
+                    mut_spec: ActivationMutSpec::default(),
                 },
                 &mut events_to_publish,
             )?;

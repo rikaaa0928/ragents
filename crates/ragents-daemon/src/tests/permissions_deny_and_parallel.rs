@@ -150,7 +150,7 @@ async fn permission_deny_with_optional_message_reaches_events_and_tools() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_deny_msg")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_deny_msg"),
@@ -158,14 +158,11 @@ async fn permission_deny_with_optional_message_reaches_events_and_tools() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("System".into()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("test deny msg")),
         })
@@ -355,7 +352,7 @@ async fn test_deny_on_ask_prevents_interactive_wait() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_doa")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_doa"),
@@ -363,17 +360,14 @@ async fn test_deny_on_ask_prevents_interactive_wait() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
                 permissions: PermissionPolicyLayer {
                     deny_on_ask: Some(true),
                     ..Default::default()
                 },
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "try reading outside",
@@ -752,4 +746,138 @@ fn test_parallel_profile_toml_serialization_without_explicit_config_tables() {
         reparsed.extensions_dir,
         std::fs::canonicalize(&prof).unwrap().join("extensions")
     );
+}
+
+#[tokio::test]
+async fn test_node_hot_patch_syncs_live_and_parallel_ceiling_prevents_bypass() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_ok = tmp.path().join("allowed_root/ws_1");
+    let ws_escape = std::path::PathBuf::from("/var/outside_escape");
+    let secret_dir = tmp.path().join("allowed_root/secret");
+    std::fs::create_dir_all(&ws_ok).unwrap();
+    std::fs::create_dir_all(&secret_dir).unwrap();
+
+    let mut cfg = make_daemon_cfg(
+        "node_hot_ceil",
+        "http://127.0.0.1:1",
+        vec!["gpt-4.1"],
+        tmp.path().join("daemon_tmp"),
+    );
+    cfg.parallel.enabled = false;
+    cfg.parallel.trusted_roots = vec![tmp.path().join("profile_dir")];
+    cfg.parallel.security = ParallelSecurityCeiling {
+        allowed_workspace_roots: vec![tmp.path().join("allowed_root")],
+        enforced_file_read_deny: vec![secret_dir.to_string_lossy().into_owned()],
+        enforce_deny_on_ask: Some(true),
+        ..Default::default()
+    };
+    cfg.allowed_workspace_dirs = vec![ws_ok.clone()];
+    cfg.default_permissions = PermissionPolicyLayer {
+        file_read: Some(RuleSet {
+            deny: Some(vec![secret_dir.to_string_lossy().into_owned()]),
+            allow: None,
+            default: None,
+        }),
+        deny_on_ask: Some(true),
+        ..Default::default()
+    };
+
+    let now = Utc::now();
+    let mut node = Node {
+        metadata: ObjectMeta::new("node_hot_ceil", ResourceVersion::new(1)),
+        spec: cfg.to_node_spec(&BTreeMap::new()),
+        mut_spec: NodeMutSpec {
+            node_prompt_override: Some("Hot Overridden Prompt".to_string()),
+            allowed_workspace_dirs: Some(vec![
+                ws_ok.to_string_lossy().into_owned(),
+                ws_escape.to_string_lossy().into_owned(),
+            ]),
+            granted_permissions: PermissionPolicyLayer {
+                file_read: Some(RuleSet {
+                    allow: Some(vec![secret_dir.to_string_lossy().into_owned()]),
+                    deny: None,
+                    default: Some(DefaultPermissionDecision::Allow),
+                }),
+                deny_on_ask: Some(false),
+                ..Default::default()
+            },
+            max_cached_extension_versions: Some(7),
+            ..Default::default()
+        },
+        status: NodeStatus {
+            phase: NodePhase::Ready,
+            hostname: "h".into(),
+            os: "linux".into(),
+            arch: "x86_64".into(),
+            effective_labels: BTreeMap::new(),
+            local_models: vec!["gpt-4.1".into()],
+            use_cluster_models: true,
+            supported_models: vec!["gpt-4.1".into()],
+            default_model: Some("gpt-4.1".into()),
+            installed_extensions: vec![],
+            allowed_workspace_dirs: vec![],
+            effective_node_prompt: String::new(),
+            effective_permissions: PermissionPolicyLayer::default(),
+            effective_taints: vec![],
+            max_concurrent_runners: 4,
+            max_turns: None,
+            max_tool_calls_per_turn: 10,
+            max_cached_extension_versions: 3,
+            active_runners: 0,
+            last_heartbeat_at: now,
+            lease_expires_at: now,
+        },
+    };
+    node.status
+        .apply_merged_config(&node.metadata, &node.spec, &node.mut_spec, &[], None);
+
+    // ParallelSecurityCeiling blocks remote `allowed_workspace_dirs` escape
+    assert!(cfg.validate_workspace_path_for_node(&node, &ws_ok).is_ok());
+    assert!(cfg
+        .validate_workspace_path_for_node(&node, &ws_escape)
+        .is_err());
+
+    let sess = Session {
+        metadata: ObjectMeta::new("s_hot", ResourceVersion::new(1)),
+        spec: SessionSpec {
+            scheduling: SchedulingMode::Pinned {
+                node_id: NodeId::new("node_hot_ceil"),
+                workspace_path: ws_ok.clone(),
+            },
+            sources: vec![],
+            producer: None,
+        },
+        mut_spec: SessionMutSpec::default(),
+        status: SessionStatus::initial(Some(NodeId::new("node_hot_ceil")), 0),
+    };
+    let act = Activation {
+        metadata: ObjectMeta::new("a_hot", ResourceVersion::new(1)),
+        spec: ActivationSpec {
+            session_id: SessionId::new("s_hot"),
+            submission_kind: SubmissionKind::Normal,
+            input: vec![],
+            model_override: None,
+            tool_policy: QueueToolPolicy::default(),
+        },
+        mut_spec: ActivationMutSpec::default(),
+        status: ActivationStatus::initial_queued(),
+    };
+    let (rev, perm_snap, _) = cfg
+        .merge_for_activation_with_context(&BTreeMap::new(), "", &node, &sess, &act)
+        .unwrap();
+    assert!(rev
+        .prompt_parts
+        .node_prompt
+        .contains("Hot Overridden Prompt"));
+    // Even though remote mut_spec tried to allow secret_dir and set deny_on_ask=false,
+    // local ParallelSecurityCeiling keeps secret_dir denied and deny_on_ask=true.
+    let eff = &perm_snap.effective_policy;
+    assert_eq!(eff.deny_on_ask, Some(true));
+    let fr_deny = eff
+        .file_read
+        .as_ref()
+        .and_then(|r| r.deny.as_ref())
+        .cloned()
+        .unwrap_or_default();
+    assert!(fr_deny.iter().any(|d| d.contains("secret")));
 }

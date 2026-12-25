@@ -78,7 +78,7 @@ pub(super) fn compute_scoped_workspace_sessions(
             workspace_path,
         } => format!("{}:{}", node_id, normalize_path_key(workspace_path)),
         SchedulingMode::Floating { .. } => {
-            if let Some(first_dir) = caller.spec.extra_tmp_dirs.first() {
+            if let Some(first_dir) = caller.mut_spec.extra_tmp_dirs.first() {
                 format!("floating:{}", normalize_path_key(first_dir))
             } else if let Some(room_id) = caller_room_id {
                 format!("room:{room_id}")
@@ -121,8 +121,8 @@ pub(super) fn compute_scoped_workspace_sessions(
             ) => n1 == n2 && normalize_path_key(p1) == normalize_path_key(p2),
             (SchedulingMode::Floating { .. }, SchedulingMode::Floating { .. }) => {
                 match (
-                    caller.spec.extra_tmp_dirs.first(),
-                    cand.spec.extra_tmp_dirs.first(),
+                    caller.mut_spec.extra_tmp_dirs.first(),
+                    cand.mut_spec.extra_tmp_dirs.first(),
                 ) {
                     (Some(d1), Some(d2)) => normalize_path_key(d1) == normalize_path_key(d2),
                     _ => false,
@@ -192,10 +192,10 @@ fn extract_message_contents(parts: &[openresponses_rust::MessageContent]) -> Str
                     out.push(text.as_str());
                 }
             }
-            openresponses_rust::MessageContent::Refusal { refusal } => {
-                if !refusal.trim().is_empty() {
-                    out.push(refusal.as_str());
-                }
+            openresponses_rust::MessageContent::Refusal { refusal }
+                if !refusal.trim().is_empty() =>
+            {
+                out.push(refusal.as_str());
             }
             _ => {}
         }

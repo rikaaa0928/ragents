@@ -143,9 +143,6 @@ pub enum Commands {
         /// Session extension overrides in `<id>[=on|off][#{json_config}]` format
         #[arg(long = "extension")]
         extensions: Vec<String>,
-        /// Local hot-debug extensions in `<name>=<dir>` format (Pinned sessions only)
-        #[arg(long = "dev-extension")]
-        dev_extensions: Vec<String>,
         /// Wait and stream events until activation finishes
         #[arg(long, default_value_t = true)]
         wait: bool,
@@ -396,12 +393,10 @@ pub enum ExtSubcommand {
     Disable { id: String },
     /// Update cluster extension JSON config via RFC 7396 Merge Patch
     Config { id: String, json_patch: String },
-    /// Manage node-level extension overrides or local hot-debug extensions
+    /// Manage node-level local hot-debug extensions (`local:<name>`)
     Dev {
         #[arg(long)]
-        node: Option<String>,
-        #[arg(long)]
-        session: Option<String>,
+        node: String,
         /// `<name>=<dir>` specs (can be repeated)
         specs: Vec<String>,
         #[arg(long, default_value_t = false)]
@@ -486,9 +481,6 @@ pub enum SessionSubcommand {
         /// Session extension overrides in `<id>[=on|off][#{json_config}]` format
         #[arg(long = "extension")]
         extensions: Vec<String>,
-        /// Local hot-debug extensions in `<name>=<dir>` format (Pinned sessions only)
-        #[arg(long = "dev-extension")]
-        dev_extensions: Vec<String>,
         /// Inherit context slice in `session_id:from..through` format
         #[arg(long = "source")]
         sources: Vec<String>,

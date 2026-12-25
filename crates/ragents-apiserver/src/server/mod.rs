@@ -163,6 +163,21 @@ impl ApiServerState {
         Ok(())
     }
 
+    pub(crate) fn push_node_config(&self, node: Node) {
+        let node_id = NodeId::new(node.metadata.id.clone());
+        let maybe_tx = self
+            .daemon_peers
+            .lock()
+            .expect("peers mutex poisoned")
+            .get(&node_id)
+            .map(|p| p.out_tx.clone());
+        if let Some(tx) = maybe_tx {
+            let _ = tx.send(ServerToDaemonMessage::SyncNodeConfig {
+                node: Box::new(node),
+            });
+        }
+    }
+
     pub(crate) fn broadcast_extension_sync(&self) {
         let Ok((revision, per_node)) = self.store.collect_all_node_sync_artifacts() else {
             return;
@@ -192,7 +207,7 @@ impl ApiServerState {
                 activation,
                 lease_epoch,
                 cluster_system_prompt,
-                node_spec,
+                node,
                 effective_extensions,
             }) = dispatch_rx.recv().await
             {
@@ -201,7 +216,7 @@ impl ApiServerState {
                     .model_override
                     .as_ref()
                     .map(|m| m.name.as_str())
-                    .or_else(|| session.spec.model.as_ref().map(|m| m.name.as_str()));
+                    .or_else(|| session.mut_spec.model.as_ref().map(|m| m.name.as_str()));
                 let cluster_default_model = catalog_for_dispatch.effective_default_model();
                 let cluster_model_provider = catalog_for_dispatch.resolve_provider(target_model);
                 let maybe_tx = peers_for_dispatch
@@ -215,7 +230,7 @@ impl ApiServerState {
                         activation: Box::new(activation),
                         lease_epoch,
                         cluster_system_prompt,
-                        node_spec: Box::new(node_spec),
+                        node: Box::new(node),
                         cluster_default_model,
                         cluster_model_provider,
                         effective_extensions,

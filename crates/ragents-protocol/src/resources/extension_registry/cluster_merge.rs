@@ -81,7 +81,7 @@ fn default_interceptor_timeout_ms() -> u64 {
     2000
 }
 
-/// Tier 2 (Node-level incremental override stored in `NodeSpec` on `api-server`).
+/// Tier 2 (Node-level incremental override stored in `NodeMutSpec` on `api-server`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeExtensionOverride {
     pub id: CanonicalExtensionId,
@@ -95,7 +95,7 @@ pub struct NodeExtensionOverride {
     pub extra_filter_env: Vec<String>,
 }
 
-/// Tier 2 (Node-level interceptor override stored in `NodeSpec` on `api-server`).
+/// Tier 2 (Node-level interceptor override stored in `NodeMutSpec` on `api-server`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeInterceptorOverride {
     pub id: String,
@@ -106,7 +106,7 @@ pub struct NodeInterceptorOverride {
 }
 
 /// Ephemeral local hot-debug extension directory attached by an administrator/developer
-/// on a `NodeSpec` or pinned `SessionSpec`. Never exposed to or editable by agents.
+/// on a `NodeMutSpec`. Never exposed to or editable by agents.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LocalDevExtensionSpec {
     pub id: CanonicalExtensionId,
@@ -139,7 +139,7 @@ impl LocalDevExtensionSpec {
     }
 }
 
-/// Tier 3 (Session/Agent incremental override stored in `SessionSpec`).
+/// Tier 3 (Session/Agent incremental override stored in `SessionMutSpec`).
 /// Physically excludes `path`, `allowed_dirs`, `filter_env`, `interceptors`, and `permissions`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionExtensionOverride {
@@ -347,10 +347,12 @@ fn build_cluster_plus_node_extensions(
 
 /// Validates session-level (`SessionExtensionOverride`) entries:
 /// 1) rejects duplicate extension IDs;
-/// 2) rejects unknown extension IDs not installed on the cluster or target node.
+/// 2) rejects unknown extension IDs not installed on the cluster or target node
+///    (including node-mounted `local_dev_extensions`).
 pub fn validate_session_extension_overrides(
     cluster: &[ClusterExtensionSpec],
     node_extra: &[ClusterExtensionSpec],
+    node_local_dev: &[LocalDevExtensionSpec],
     session_overrides: &[SessionExtensionOverride],
 ) -> Result<(), ProtocolValidationError> {
     let mut seen = BTreeSet::new();
@@ -362,8 +364,9 @@ pub fn validate_session_extension_overrides(
                 ov.id
             )));
         }
-        let exists =
-            cluster.iter().any(|e| e.id == ov.id) || node_extra.iter().any(|e| e.id == ov.id);
+        let exists = cluster.iter().any(|e| e.id == ov.id)
+            || node_extra.iter().any(|e| e.id == ov.id)
+            || node_local_dev.iter().any(|e| e.id == ov.id);
         if !exists {
             return Err(ProtocolValidationError::UnknownExtension(ov.id.to_string()));
         }
@@ -371,30 +374,16 @@ pub fn validate_session_extension_overrides(
     Ok(())
 }
 
-/// Merges Cluster (Tier 1) + Node (Tier 2) + Session (Tier 3) extensions + LocalDev debug extensions
-/// for a single `Activation`.
-#[allow(clippy::too_many_arguments)]
+/// Merges Cluster (Tier 1) + Node (Tier 2, including Node `local_dev_extensions`) + Session (Tier 3)
+/// overrides for a single `Activation`.
 pub fn merge_extensions_for_activation(
     cluster: &[ClusterExtensionSpec],
     node_extra: &[ClusterExtensionSpec],
     node_overrides: &[NodeExtensionOverride],
     session_overrides: &[SessionExtensionOverride],
     node_local_dev: &[LocalDevExtensionSpec],
-    session_local_dev: &[LocalDevExtensionSpec],
 ) -> Vec<EffectiveExtensionSpec> {
-    let mut entries = build_cluster_plus_node_extensions(cluster, node_extra, node_overrides);
-
-    for ov in session_overrides {
-        let Some(entry) = entries.iter_mut().find(|e| e.spec.id == ov.id) else {
-            continue;
-        };
-        if let Some(en) = ov.enabled {
-            entry.spec.enabled = en;
-        }
-        if let Some(ref patch) = ov.config_patch {
-            json_merge_patch(&mut entry.spec.config, patch);
-        }
-    }
+    let entries = build_cluster_plus_node_extensions(cluster, node_extra, node_overrides);
 
     let mut out: Vec<EffectiveExtensionSpec> = entries
         .into_iter()
@@ -413,7 +402,7 @@ pub fn merge_extensions_for_activation(
         })
         .collect();
 
-    for dev in node_local_dev.iter().chain(session_local_dev.iter()) {
+    for dev in node_local_dev {
         let spec = EffectiveExtensionSpec {
             id: dev.id.clone(),
             source: ExtensionArtifactSource::LocalDev {
@@ -428,6 +417,18 @@ pub fn merge_extensions_for_activation(
             *existing = spec;
         } else {
             out.push(spec);
+        }
+    }
+
+    for ov in session_overrides {
+        let Some(entry) = out.iter_mut().find(|e| e.id == ov.id) else {
+            continue;
+        };
+        if let Some(en) = ov.enabled {
+            entry.enabled = en;
+        }
+        if let Some(ref patch) = ov.config_patch {
+            json_merge_patch(&mut entry.config, patch);
         }
     }
 

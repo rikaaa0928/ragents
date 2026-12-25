@@ -378,7 +378,7 @@ fn test_write_subsumes_read_and_respects_write_deny_on_merge_and_prune() {
         Some(&["/data/locked/readme".to_string()][..])
     );
 
-    // 4. NodeSpec::effective_permissions merges base + granted and prunes redundant file_read under file_write.
+    // 4. compute_effective_node_permissions merges spec.base_permissions + mut_spec.granted_permissions and prunes redundant file_read under file_write.
     let node_spec = NodeSpec {
         base_permissions: PermissionPolicyLayer {
             file_read: Some(RuleSet {
@@ -393,6 +393,9 @@ fn test_write_subsumes_read_and_respects_write_deny_on_merge_and_prune() {
             }),
             ..Default::default()
         },
+        ..Default::default()
+    };
+    let node_mut_spec = NodeMutSpec {
         granted_permissions: {
             let mut g = PermissionPolicyLayer::default();
             g.grant_capability(&CapabilityRequest::FileWrite {
@@ -402,7 +405,7 @@ fn test_write_subsumes_read_and_respects_write_deny_on_merge_and_prune() {
         },
         ..Default::default()
     };
-    let eff = node_spec.effective_permissions();
+    let eff = compute_effective_node_permissions(&node_spec, &node_mut_spec);
     assert_eq!(
         eff.file_read.as_ref().and_then(|r| r.allow.as_deref()),
         Some(&[".".to_string()][..])
@@ -445,12 +448,103 @@ fn test_taint_and_toleration_matching_and_parsing() {
     assert!(tolerates_all_blocking_taints(&taints, &[tol_exact]));
     assert_eq!(untolerated_prefer_no_schedule_count(&taints, &[]), 1);
 
-    let node = NodeSpec {
+    let node_spec = NodeSpec {
         base_taints: vec![t1.clone()],
+        ..Default::default()
+    };
+    let node_mut_spec = NodeMutSpec {
         taints: vec![t1.clone(), t3.clone()],
         ..Default::default()
     };
-    assert_eq!(node.effective_taints(), vec![t1, t3]);
+    assert_eq!(
+        compute_effective_node_taints(&node_spec, &node_mut_spec),
+        vec![t1, t3]
+    );
+}
+
+#[test]
+fn test_four_segment_node_status_merge_and_double_option_patch() {
+    let mut meta = ObjectMeta::new("n1", ResourceVersion::new(1));
+    meta.labels
+        .insert("zone".to_string(), "override".to_string());
+    meta.annotations
+        .insert("note".to_string(), "hello".to_string());
+    let spec = NodeSpec {
+        labels: BTreeMap::from([
+            ("zone".to_string(), "base".to_string()),
+            ("gpu".to_string(), "gfx1151".to_string()),
+        ]),
+        node_prompt: Some("base prompt".to_string()),
+        local_models: vec!["local-qwen".to_string()],
+        local_default_model: Some("local-qwen".to_string()),
+        use_cluster_models: true,
+        max_concurrent_runners: 4,
+        max_turns: Some(20),
+        max_tool_calls_per_turn: 10,
+        allowed_workspace_dirs: vec!["/base/ws".to_string()],
+        max_cached_extension_versions: 3,
+        ..Default::default()
+    };
+    let mut_spec = NodeMutSpec {
+        node_prompt_override: Some("hot prompt".to_string()),
+        max_concurrent_runners: Some(8),
+        max_turns: Some(0), // unlimited override
+        allowed_workspace_dirs: Some(vec!["/hot/ws".to_string()]),
+        default_model: Some("cluster-gpt".to_string()),
+        ..Default::default()
+    };
+    let now = chrono::Utc::now();
+    let mut status = NodeStatus {
+        phase: NodePhase::Ready,
+        hostname: "h".to_string(),
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        effective_labels: BTreeMap::new(),
+        local_models: vec![],
+        use_cluster_models: true,
+        supported_models: vec![],
+        default_model: None,
+        installed_extensions: vec![],
+        allowed_workspace_dirs: vec![],
+        effective_node_prompt: String::new(),
+        effective_permissions: PermissionPolicyLayer::default(),
+        effective_taints: vec![],
+        max_concurrent_runners: 4,
+        max_turns: None,
+        max_tool_calls_per_turn: 10,
+        max_cached_extension_versions: 3,
+        active_runners: 0,
+        last_heartbeat_at: now,
+        lease_expires_at: now,
+    };
+    status.apply_merged_config(
+        &meta,
+        &spec,
+        &mut_spec,
+        &["cluster-gpt".to_string()],
+        Some("cluster-gpt"),
+    );
+    assert_eq!(status.effective_labels["zone"], "override");
+    assert_eq!(status.effective_labels["gpu"], "gfx1151");
+    assert_eq!(status.effective_node_prompt, "hot prompt");
+    assert_eq!(status.max_concurrent_runners, 8);
+    assert_eq!(status.max_turns, None);
+    assert_eq!(status.allowed_workspace_dirs, vec!["/hot/ws".to_string()]);
+    assert_eq!(status.default_model.as_deref(), Some("cluster-gpt"));
+    assert_eq!(
+        status.supported_models,
+        vec!["local-qwen".to_string(), "cluster-gpt".to_string()]
+    );
+
+    let patch: PatchNodeRequest = serde_json::from_str(
+        r#"{"metadata":{"annotations":{"a":"b"}},"mut_spec":{"max_turns":null,"node_prompt_override":"x"}}"#,
+    )
+    .unwrap();
+    assert_eq!(patch.metadata.unwrap().annotations.unwrap()["a"], "b");
+    let ms = patch.mut_spec.unwrap();
+    assert_eq!(ms.max_turns, Some(None));
+    assert_eq!(ms.node_prompt_override, Some(Some("x".to_string())));
+    assert_eq!(ms.default_model, None);
 }
 
 #[test]

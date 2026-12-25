@@ -43,7 +43,7 @@ async fn list_and_stop_session_background_processes_roundtrip() {
     client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_proc_1")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_proc_1"),
@@ -51,14 +51,11 @@ async fn list_and_stop_session_background_processes_roundtrip() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("System".to_string()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("run proc")),
         })
@@ -270,7 +267,7 @@ async fn test_daemon_tunnel_supports_large_frames_above_default_64mib() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_large_ws")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_large_ws"),
@@ -278,14 +275,10 @@ async fn test_daemon_tunnel_supports_large_frames_above_default_64mib() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello")),
         })
@@ -396,7 +389,7 @@ async fn test_apiserver_http_compression_and_lightweight_begin_turn() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_http_ctx")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_http_ctx"),
@@ -404,14 +397,10 @@ async fn test_apiserver_http_compression_and_lightweight_begin_turn() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello")),
         })
@@ -636,7 +625,7 @@ async fn test_daemon_context_endpoint_enforces_daemon_scope_and_isolation() {
     let created = client_sdk
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_scoped")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_scoped"),
@@ -644,14 +633,10 @@ async fn test_daemon_context_endpoint_enforces_daemon_scope_and_isolation() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello scoped")),
         })

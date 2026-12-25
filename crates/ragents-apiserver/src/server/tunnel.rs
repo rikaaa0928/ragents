@@ -164,16 +164,8 @@ pub(crate) fn handle_daemon_message(
             hostname,
             os,
             arch,
-            labels,
-            taints,
-            local_models,
-            use_cluster_models,
-            default_model,
-            default_system_prompt,
-            default_permissions,
+            node_spec,
             installed_extensions,
-            allowed_workspace_dirs,
-            max_concurrent_runners,
             running_activation_ids,
         } => {
             if let Some(prev) = state
@@ -199,48 +191,27 @@ pub(crate) fn handle_daemon_message(
             }
             *registered_node_id = Some(node_id.clone());
 
-            let effective_dirs = if allowed_workspace_dirs.is_empty() {
-                let mut d = vec!["/tmp".to_string()];
-                let sys_tmp = std::env::temp_dir().to_string_lossy().to_string();
-                if !d.contains(&sys_tmp) {
-                    d.push(sys_tmp);
-                }
-                d
-            } else {
-                allowed_workspace_dirs
-            };
-
-            match state
-                .store
-                .register_node_with_models_taints_and_running_activations(
-                    node_id.clone(),
-                    hostname,
-                    os,
-                    arch,
-                    labels,
-                    taints,
-                    local_models,
-                    use_cluster_models,
-                    default_model,
-                    default_system_prompt,
-                    default_permissions,
-                    installed_extensions,
-                    effective_dirs,
-                    max_concurrent_runners,
-                    state.lease_ttl_ms,
-                    running_activation_ids,
-                ) {
+            match state.store.register_node_with_spec(
+                node_id.clone(),
+                hostname,
+                os,
+                arch,
+                *node_spec,
+                installed_extensions,
+                state.lease_ttl_ms,
+                running_activation_ids,
+            ) {
                 Ok((node, _dispatches)) => {
                     let (extension_revision, effective_interceptors, cluster_artifacts) = state
                         .store
-                        .resolve_node_startup_extensions(&node.spec)
+                        .resolve_node_startup_extensions(&node.mut_spec)
                         .unwrap_or_default();
                     let _ = out_tx.send(ServerToDaemonMessage::Registered {
                         request_id,
                         node_id,
                         lease_ttl_ms: state.lease_ttl_ms,
                         resource_version: node.metadata.resource_version,
-                        node_spec: node.spec,
+                        node: Box::new(node),
                         cluster_default_model: state.model_catalog.effective_default_model(),
                         extension_revision,
                         effective_interceptors,

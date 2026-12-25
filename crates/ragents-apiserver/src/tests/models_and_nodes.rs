@@ -237,7 +237,7 @@ async fn test_delete_disconnected_node_guards() {
     store
         .create_session(CreateSessionRequest {
             session_id: Some(sess_id.clone()),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_evict"),
@@ -245,14 +245,10 @@ async fn test_delete_disconnected_node_guards() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: None,
         })
@@ -277,8 +273,11 @@ async fn test_delete_disconnected_node_guards() {
     store
         .patch_session(
             &sess_id,
-            PatchSessionSpecRequest {
-                desired_phase: Some(DesiredSessionPhase::Closed),
+            PatchSessionRequest {
+                mut_spec: Some(SessionMutSpecPatch {
+                    desired_phase: Some(DesiredSessionPhase::Closed),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
         )
@@ -297,4 +296,110 @@ async fn test_delete_disconnected_node_guards() {
         .is_none());
 
     cancel.cancel();
+}
+
+#[test]
+fn test_node_four_segment_restart_syncs_spec_and_preserves_mut_spec_and_metadata() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let nid = NodeId::new("node_layers");
+    let spec_v1 = NodeSpec {
+        labels: BTreeMap::from([("tier".into(), "base".into())]),
+        node_prompt: Some("prompt v1".into()),
+        local_models: vec!["gpt-4.1".into()],
+        max_concurrent_runners: 4,
+        max_turns: Some(12),
+        max_tool_calls_per_turn: 10,
+        allowed_workspace_dirs: vec!["/tmp".into()],
+        ..Default::default()
+    };
+    store
+        .register_node_with_spec(
+            nid.clone(),
+            "host".into(),
+            "linux".into(),
+            "x86_64".into(),
+            spec_v1,
+            vec![],
+            30_000,
+            None,
+        )
+        .unwrap();
+
+    // Admin patches metadata.labels, metadata.annotations, and mut_spec hot overrides
+    let patched = store
+        .patch_node(
+            &nid,
+            PatchNodeRequest {
+                metadata: Some(MetadataPatch {
+                    labels: Some(BTreeMap::from([("tier".into(), "canary".into())])),
+                    annotations: Some(BTreeMap::from([("owner".into(), "admin".into())])),
+                }),
+                mut_spec: Some(NodeMutSpecPatch {
+                    max_concurrent_runners: Some(Some(8)),
+                    max_turns: Some(Some(30)),
+                    node_prompt_override: Some(Some("hot override".into())),
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap();
+    assert_eq!(patched.status.effective_labels["tier"], "canary");
+    assert_eq!(patched.metadata.annotations["owner"], "admin");
+    assert_eq!(patched.status.max_concurrent_runners, 8);
+    assert_eq!(patched.status.max_turns, Some(30));
+    assert_eq!(patched.status.effective_node_prompt, "hot override");
+
+    // Daemon restarts with updated local daemon.toml: updates `spec`, preserves `metadata` & `mut_spec`
+    let spec_v2 = NodeSpec {
+        labels: BTreeMap::from([
+            ("tier".into(), "base-v2".into()),
+            ("gpu".into(), "rocm".into()),
+        ]),
+        node_prompt: Some("prompt v2".into()),
+        local_models: vec!["gpt-4.1".into()],
+        max_concurrent_runners: 6,
+        max_turns: Some(15),
+        max_tool_calls_per_turn: 25,
+        allowed_workspace_dirs: vec!["/tmp".into(), "/work".into()],
+        ..Default::default()
+    };
+    let (restarted, _) = store
+        .register_node_with_spec(
+            nid.clone(),
+            "host".into(),
+            "linux".into(),
+            "x86_64".into(),
+            spec_v2,
+            vec![],
+            30_000,
+            None,
+        )
+        .unwrap();
+    assert_eq!(restarted.spec.max_tool_calls_per_turn, 25);
+    assert_eq!(restarted.status.max_tool_calls_per_turn, 25);
+    assert_eq!(restarted.status.effective_labels["tier"], "canary");
+    assert_eq!(restarted.status.effective_labels["gpu"], "rocm");
+    assert_eq!(restarted.metadata.annotations["owner"], "admin");
+    assert_eq!(restarted.status.max_concurrent_runners, 8);
+    assert_eq!(restarted.status.max_turns, Some(30));
+    assert_eq!(restarted.status.effective_node_prompt, "hot override");
+
+    // Clear mut_spec overrides with null -> falls back to refreshed spec v2 values
+    let cleared = store
+        .patch_node(
+            &nid,
+            PatchNodeRequest {
+                metadata: None,
+                mut_spec: Some(NodeMutSpecPatch {
+                    max_concurrent_runners: Some(None),
+                    max_turns: Some(None),
+                    node_prompt_override: Some(None),
+                    ..Default::default()
+                }),
+            },
+        )
+        .unwrap();
+    assert_eq!(cleared.status.max_concurrent_runners, 6);
+    assert_eq!(cleared.status.max_turns, Some(15));
+    assert_eq!(cleared.status.effective_node_prompt, "prompt v2");
 }

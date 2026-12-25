@@ -36,7 +36,7 @@ fn test_pinned_session_never_migrates_across_nodes() {
     let (created, dispatches) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_pinned_1")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_a"),
@@ -44,14 +44,12 @@ fn test_pinned_session_never_migrates_across_nodes() {
                 },
                 sources: vec![],
                 producer: None,
+            },
+            mut_spec: SessionMutSpec {
                 desired_phase: DesiredSessionPhase::Open,
                 system_prompt: Some("Pinned prompt".to_string()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("edit main.rs")),
         })
@@ -91,21 +89,17 @@ fn test_floating_session_failover_and_fencing_token() {
     let (created, dispatches) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_float_1")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("claude-sonnet-4")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("analyze algorithm")),
         })
@@ -198,21 +192,17 @@ fn test_cross_session_source_lineage_context_resolution() {
     let (parent_res, dispatches) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_parent")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("turn 1 user")),
         })
@@ -240,7 +230,7 @@ fn test_cross_session_source_lineage_context_resolution() {
     let (_child_res, _) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_child")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
@@ -252,14 +242,10 @@ fn test_cross_session_source_lineage_context_resolution() {
                     through_context_pos: ContextPos::new(1),
                 }],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("child follow-up")),
         })
@@ -279,21 +265,17 @@ fn test_deferred_queued_activation_batch_and_atomic_withdrawal() {
     let (created, dispatches) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_withdraw_1")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("turn 1 running")),
         })
@@ -428,7 +410,7 @@ fn test_running_activation_grace_period_and_reconnect_reconciliation() {
     let (created, dispatches) = store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_wan_1")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_wan"),
@@ -436,14 +418,10 @@ fn test_running_activation_grace_period_and_reconnect_reconciliation() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("long running task")),
         })
@@ -531,7 +509,7 @@ fn test_context_and_events_full_vs_view_mode_placeholders() {
     let (created, dispatches) = store
         .create_session(CreateSessionRequest {
             session_id: Some(sess_id.clone()),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_view"),
@@ -539,14 +517,10 @@ fn test_context_and_events_full_vs_view_mode_placeholders() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("inspect image")),
         })

@@ -1,7 +1,6 @@
 use super::*;
 use crate::server::tunnel::handle_daemon_message;
 use crate::store::SqliteStore;
-use std::collections::BTreeMap;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -28,16 +27,13 @@ async fn test_handle_daemon_message_rejects_stale_conn_heartbeat() {
             hostname: "h".into(),
             os: "linux".into(),
             arch: "x86_64".into(),
-            labels: BTreeMap::new(),
-            taints: vec![],
-            local_models: vec!["gpt-4.1".into()],
-            use_cluster_models: true,
-            default_model: Some("gpt-4.1".into()),
-            default_system_prompt: None,
-            default_permissions: PermissionPolicyLayer::default(),
+            node_spec: Box::new(NodeSpec {
+                local_models: vec!["gpt-4.1".into()],
+                local_default_model: Some("gpt-4.1".into()),
+                allowed_workspace_dirs: vec!["/tmp".into()],
+                ..Default::default()
+            }),
             installed_extensions: vec![],
-            allowed_workspace_dirs: vec!["/tmp".into()],
-            max_concurrent_runners: 4,
             running_activation_ids: Some(vec![]),
         },
     );
@@ -59,16 +55,13 @@ async fn test_handle_daemon_message_rejects_stale_conn_heartbeat() {
             hostname: "h".into(),
             os: "linux".into(),
             arch: "x86_64".into(),
-            labels: BTreeMap::new(),
-            taints: vec![],
-            local_models: vec!["gpt-4.1".into()],
-            use_cluster_models: true,
-            default_model: Some("gpt-4.1".into()),
-            default_system_prompt: None,
-            default_permissions: PermissionPolicyLayer::default(),
+            node_spec: Box::new(NodeSpec {
+                local_models: vec!["gpt-4.1".into()],
+                local_default_model: Some("gpt-4.1".into()),
+                allowed_workspace_dirs: vec!["/tmp".into()],
+                ..Default::default()
+            }),
             installed_extensions: vec![],
-            allowed_workspace_dirs: vec!["/tmp".into()],
-            max_concurrent_runners: 4,
             running_activation_ids: Some(vec![]),
         },
     );
@@ -80,7 +73,7 @@ async fn test_handle_daemon_message_rejects_stale_conn_heartbeat() {
         .store
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_fenced")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: node_id.clone(),
@@ -88,14 +81,10 @@ async fn test_handle_daemon_message_rejects_stale_conn_heartbeat() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("go")),
         })

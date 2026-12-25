@@ -387,6 +387,12 @@ pub fn prepare_effective_profile_config(
         child.allowed_workspace_dirs.push(child_tmp_norm);
     }
 
+    // Preserve local ParallelSecurityCeiling on child DaemonConfig so remote PATCH overrides
+    // cannot bypass allowed_workspace_roots / deny_on_ask / enforced_deny rules at runtime.
+    child.parallel.enabled = false;
+    child.parallel.trusted_roots = vec![profile_dir.to_path_buf()];
+    child.parallel.security = security.clone();
+
     let env_map = build_sanitized_child_env(main_cfg, profile_name, profile_dir, &child);
 
     Ok(PreparedParallelProfile {

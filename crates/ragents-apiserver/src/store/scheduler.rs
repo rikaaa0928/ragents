@@ -20,7 +20,7 @@ impl SqliteStore {
                     &node,
                     required_model,
                     &BTreeMap::new(),
-                    &session.spec.tolerations,
+                    &session.mut_spec.tolerations,
                 ) {
                     return Ok(None);
                 }
@@ -33,7 +33,7 @@ impl SqliteStore {
                             &prev_node,
                             required_model,
                             node_selector,
-                            &session.spec.tolerations,
+                            &session.mut_spec.tolerations,
                         ) {
                             if prev_node.status.active_runners
                                 < prev_node.status.max_concurrent_runners
@@ -48,8 +48,8 @@ impl SqliteStore {
                     tx,
                     required_model,
                     node_selector,
-                    &session.spec.tolerations,
-                    None,
+                    &session.mut_spec.tolerations,
+                    session.mut_spec.bound_node_id.as_ref(),
                 )?;
                 Ok(candidates.into_iter().next())
             }
@@ -69,9 +69,7 @@ impl SqliteStore {
         let act_id = ActivationId::new(activation.metadata.id.clone());
         let previous_assigned = session.status.bound_node_id.clone();
 
-        let mut target_node_spec = NodeSpec::default();
-        if let Some(mut node) = Self::load_node_in_tx(tx, &target_node_id)? {
-            target_node_spec = node.spec.clone();
+        let target_node = if let Some(mut node) = Self::load_node_in_tx(tx, &target_node_id)? {
             node.status.active_runners = node.status.active_runners.saturating_add(1);
             tx.execute(
                 "UPDATE nodes SET status_json = ?1 WHERE node_id = ?2",
@@ -80,7 +78,10 @@ impl SqliteStore {
                     target_node_id.as_str()
                 ],
             )?;
-        }
+            node
+        } else {
+            return Err(StoreError::NotFound(format!("node {target_node_id}")));
+        };
         let cluster_system_prompt = Self::load_cluster_system_prompt_in_tx(tx)?;
 
         let was_rescheduled_from = if session.spec.scheduling.is_floating() {
@@ -288,8 +289,8 @@ impl SqliteStore {
             .unwrap_or_default();
         session.status.latest_prompt_parts = Some(PromptParts {
             system_prompt: cluster_system_prompt.clone(),
-            node_prompt: target_node_spec.effective_node_prompt(),
-            client_prompt: session.spec.system_prompt.clone().unwrap_or_default(),
+            node_prompt: target_node.status.effective_node_prompt.clone(),
+            client_prompt: session.mut_spec.system_prompt.clone().unwrap_or_default(),
             extension_prompts: existing_ext_prompts,
         });
 
@@ -317,11 +318,10 @@ impl SqliteStore {
         let cluster_exts = Self::load_cluster_extensions_in_tx(tx)?;
         let effective_extensions = merge_extensions_for_activation(
             &cluster_exts,
-            &target_node_spec.extra_extensions,
-            &target_node_spec.extension_overrides,
-            &session.spec.extensions,
-            &target_node_spec.local_dev_extensions,
-            &session.spec.local_dev_extensions,
+            &target_node.mut_spec.extra_extensions,
+            &target_node.mut_spec.extension_overrides,
+            &session.mut_spec.extensions,
+            &target_node.mut_spec.local_dev_extensions,
         );
 
         dispatches.push(ScheduledDispatch {
@@ -330,7 +330,7 @@ impl SqliteStore {
             activation: activation.clone(),
             lease_epoch: next_epoch,
             cluster_system_prompt,
-            node_spec: target_node_spec,
+            node: target_node,
             effective_extensions,
         });
 
@@ -385,7 +385,7 @@ impl SqliteStore {
                 .model_override
                 .as_ref()
                 .map(|m| m.name.as_str())
-                .or_else(|| session.spec.model.as_ref().map(|m| m.name.as_str()));
+                .or_else(|| session.mut_spec.model.as_ref().map(|m| m.name.as_str()));
             let Some(target_node_id) =
                 Self::resolve_eligible_node_in_tx(tx, &session, required_model)?
             else {
@@ -433,7 +433,7 @@ impl SqliteStore {
             let required_model = queue_model_override
                 .as_ref()
                 .map(|m| m.name.as_str())
-                .or_else(|| session.spec.model.as_ref().map(|m| m.name.as_str()));
+                .or_else(|| session.mut_spec.model.as_ref().map(|m| m.name.as_str()));
 
             let Some(target_node_id) =
                 Self::resolve_eligible_node_in_tx(tx, &session, required_model)?
@@ -451,16 +451,15 @@ impl SqliteStore {
                 tx,
                 super::CreateActivationRequest {
                     activation_id: None,
-                    labels: BTreeMap::new(),
+                    metadata: CreateMetadata::default(),
                     spec: ActivationSpec {
                         session_id: sess_id.clone(),
                         submission_kind,
                         input,
                         model_override,
                         tool_policy,
-                        desired_phase: DesiredActivationPhase::Running,
-                        interaction_responses: BTreeMap::new(),
                     },
+                    mut_spec: ActivationMutSpec::default(),
                 },
                 events_out,
             )?;
@@ -481,21 +480,30 @@ impl SqliteStore {
         Ok(dispatches)
     }
 
+    pub(crate) fn node_matches_selector(node: &Node, selector: &BTreeMap<String, String>) -> bool {
+        for (k, v) in selector {
+            let matches_effective = node.status.effective_labels.get(k) == Some(v);
+            let matches_meta = node.metadata.labels.get(k) == Some(v);
+            if !matches_effective && !matches_meta {
+                return false;
+            }
+        }
+        true
+    }
+
     pub(crate) fn node_is_eligible(
         node: &Node,
         required_model: Option<&str>,
         selector: &BTreeMap<String, String>,
         tolerations: &[Toleration],
     ) -> bool {
-        if node.spec.unschedulable || node.status.phase != NodePhase::Ready {
+        if node.mut_spec.unschedulable || node.status.phase != NodePhase::Ready {
             return false;
         }
-        for (k, v) in selector {
-            if node.metadata.labels.get(k) != Some(v) {
-                return false;
-            }
+        if !Self::node_matches_selector(node, selector) {
+            return false;
         }
-        if !tolerates_all_blocking_taints(&node.spec.effective_taints(), tolerations) {
+        if !tolerates_all_blocking_taints(&node.status.effective_taints, tolerations) {
             return false;
         }
         match required_model {
@@ -523,35 +531,14 @@ impl SqliteStore {
         tolerations: &[Toleration],
         preferred_node: Option<&NodeId>,
     ) -> Result<Vec<NodeId>, StoreError> {
-        let mut stmt = tx.prepare(
-            "SELECT node_id, resource_version, spec_json, status_json FROM nodes ORDER BY node_id ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })?;
-
+        let nodes = Self::load_all_nodes_from_conn(tx)?;
         let mut matching: Vec<(NodeId, bool, usize, u32)> = Vec::new();
-        for r in rows {
-            let (id_str, rv, spec_json, status_json) = r?;
-            let spec: NodeSpec = serde_json::from_str(&spec_json)?;
-            let status: NodeStatus = serde_json::from_str(&status_json)?;
-            let node_id = NodeId::new(id_str.clone());
-            let mut meta = ObjectMeta::new(id_str, ResourceVersion::new(rv as u64));
-            meta.labels = spec.labels.clone();
-            let node = Node {
-                metadata: meta,
-                spec,
-                status,
-            };
+        for node in nodes {
+            let node_id = NodeId::new(node.metadata.id.clone());
             if Self::node_can_run(&node, required_model, selector, tolerations) {
                 let is_preferred = preferred_node == Some(&node_id);
                 let prefer_no_sched = untolerated_prefer_no_schedule_count(
-                    &node.spec.effective_taints(),
+                    &node.status.effective_taints,
                     tolerations,
                 );
                 matching.push((

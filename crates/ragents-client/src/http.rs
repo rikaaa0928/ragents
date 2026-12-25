@@ -101,7 +101,7 @@ impl RagentsClient {
     pub async fn patch_node(
         &self,
         node_id: &NodeId,
-        patch: PatchNodeSpecRequest,
+        patch: PatchNodeRequest,
     ) -> Result<Node, ClientError> {
         let url = format!("{}/api/v1/nodes/{}", self.base_url, node_id);
         let resp = self.http.patch(url).json(&patch).send().await?;
@@ -144,7 +144,7 @@ impl RagentsClient {
     pub async fn patch_session(
         &self,
         session_id: &SessionId,
-        patch: PatchSessionSpecRequest,
+        patch: PatchSessionRequest,
     ) -> Result<Session, ClientError> {
         let url = format!("{}/api/v1/sessions/{}", self.base_url, session_id);
         let resp = self.http.patch(url).json(&patch).send().await?;
@@ -412,7 +412,7 @@ impl RagentsClient {
     pub async fn patch_activation(
         &self,
         activation_id: &ActivationId,
-        patch: PatchActivationSpecRequest,
+        patch: PatchActivationRequest,
     ) -> Result<Activation, ClientError> {
         let url = format!("{}/api/v1/activations/{}", self.base_url, activation_id);
         let resp = self.http.patch(url).json(&patch).send().await?;
@@ -425,9 +425,12 @@ impl RagentsClient {
     ) -> Result<Activation, ClientError> {
         self.patch_activation(
             activation_id,
-            PatchActivationSpecRequest {
-                desired_phase: Some(DesiredActivationPhase::Cancelled),
-                interaction_responses: BTreeMap::new(),
+            PatchActivationRequest {
+                metadata: None,
+                mut_spec: Some(ActivationMutSpecPatch {
+                    desired_phase: Some(DesiredActivationPhase::Cancelled),
+                    interaction_responses: BTreeMap::new(),
+                }),
             },
         )
         .await
@@ -484,9 +487,12 @@ impl RagentsClient {
         );
         self.patch_activation(
             activation_id,
-            PatchActivationSpecRequest {
-                desired_phase: None,
-                interaction_responses,
+            PatchActivationRequest {
+                metadata: None,
+                mut_spec: Some(ActivationMutSpecPatch {
+                    desired_phase: None,
+                    interaction_responses,
+                }),
             },
         )
         .await

@@ -77,13 +77,7 @@ impl LocalModelConfig {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutorMode {
-    #[default]
-    Subprocess,
-    InProcess,
-}
+pub use ragents_protocol::ExecutorMode;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParallelSecurityCeiling {

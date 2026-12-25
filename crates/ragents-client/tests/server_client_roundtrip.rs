@@ -47,21 +47,18 @@ async fn test_http_sse_and_ws_daemon_tunnel_roundtrip() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_e2e_1")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("System".to_string()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("ping over cluster")),
         })
@@ -254,21 +251,18 @@ async fn test_tunnel_reconnect_preserves_inflight_rpc_and_deduplicates_request_i
     client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_reconn_1")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("System".to_string()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello")),
         })
@@ -450,21 +444,18 @@ async fn test_stale_superseded_tunnel_heartbeat_cannot_interrupt_new_activation(
     client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_fence_1")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("System".to_string()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("first activation")),
         })
@@ -543,21 +534,18 @@ async fn test_stale_superseded_tunnel_heartbeat_cannot_interrupt_new_activation(
     client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_fence_2")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("System".to_string()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("second activation")),
         })
@@ -581,6 +569,36 @@ async fn test_stale_superseded_tunnel_heartbeat_cannot_interrupt_new_activation(
         .accept_activation(sess2.clone(), act2.clone(), epoch2, cfg, perm)
         .await
         .expect("accept act2");
+
+    // Verify PATCH /api/v1/nodes/{id} pushes SyncNodeConfig over tunnel in real time
+    let patched_node = client
+        .patch_node(
+            &NodeId::new("node_fence_1"),
+            PatchNodeRequest {
+                metadata: Some(MetadataPatch {
+                    annotations: Some(BTreeMap::from([("tier".into(), "gold".into())])),
+                    ..Default::default()
+                }),
+                mut_spec: Some(NodeMutSpecPatch {
+                    max_turns: Some(Some(42)),
+                    ..Default::default()
+                }),
+            },
+        )
+        .await
+        .expect("patch node");
+    assert_eq!(patched_node.status.max_turns, Some(42));
+    match tokio::time::timeout(std::time::Duration::from_secs(2), new_push_rx.recv())
+        .await
+        .expect("SyncNodeConfig timeout")
+        .expect("SyncNodeConfig event")
+    {
+        DaemonPushEvent::SyncNodeConfig { node } => {
+            assert_eq!(node.status.max_turns, Some(42));
+            assert_eq!(node.metadata.annotations["tier"], "gold");
+        }
+        other => panic!("expected SyncNodeConfig, got {other:?}"),
+    }
 
     // Even if a stale Heartbeat with only `[act1]` (missing `act2`) was sent on `stale_tunnel`
     // (or attempted right before close), it must fail / be ignored and MUST NOT interrupt `act2`.

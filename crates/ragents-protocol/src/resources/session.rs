@@ -1,6 +1,6 @@
 use super::{
-    default_true, empty_json_object, LocalDevExtensionSpec, ObjectMeta, PermissionPolicyLayer,
-    PromptParts, ProtocolValidationError, SessionExtensionOverride, Toleration,
+    default_true, empty_json_object, ObjectMeta, PermissionPolicyLayer, PromptParts,
+    ProtocolValidationError, SessionExtensionOverride, Toleration,
 };
 use crate::ids::*;
 use openresponses_rust::ReasoningConfig;
@@ -12,6 +12,8 @@ use std::path::PathBuf;
 pub struct Session {
     pub metadata: ObjectMeta,
     pub spec: SessionSpec,
+    #[serde(default)]
+    pub mut_spec: SessionMutSpec,
     pub status: SessionStatus,
 }
 
@@ -199,13 +201,29 @@ impl Default for ExtensionSpec {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Externally immutable creation-time Session specification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSpec {
     pub scheduling: SchedulingMode,
     #[serde(default)]
     pub sources: Vec<SessionSource>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub producer: Option<ProducerRef>,
+}
+
+impl SessionSpec {
+    pub fn validate(&self) -> Result<(), ProtocolValidationError> {
+        self.scheduling.validate()?;
+        for source in &self.sources {
+            source.validate()?;
+        }
+        Ok(())
+    }
+}
+
+/// Externally editable & hot-updatable Session configuration (`PATCH /api/v1/sessions/{id}`).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SessionMutSpec {
     #[serde(default)]
     pub desired_phase: DesiredSessionPhase,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -214,8 +232,6 @@ pub struct SessionSpec {
     pub model: Option<ModelRequestSpec>,
     #[serde(default)]
     pub extensions: Vec<SessionExtensionOverride>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub local_dev_extensions: Vec<LocalDevExtensionSpec>,
     #[serde(default)]
     pub permissions: PermissionPolicyLayer,
     /// Additional shared temporary directories bound to this session (e.g. `/tmp/ragents/rooms/<room_id>`).
@@ -226,29 +242,23 @@ pub struct SessionSpec {
     /// Kubernetes-style tolerations allowing this session to be scheduled onto tainted nodes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tolerations: Vec<Toleration>,
+    /// Optional desired bound node override for `Floating` sessions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bound_node_id: Option<NodeId>,
 }
 
-impl SessionSpec {
+impl SessionMutSpec {
     pub fn validate(&self) -> Result<(), ProtocolValidationError> {
-        self.scheduling.validate()?;
-        for source in &self.sources {
-            source.validate()?;
-        }
         if let Some(ref model) = self.model {
             model.validate()?;
         }
         for tol in &self.tolerations {
             tol.validate()?;
         }
-        for dev in &self.local_dev_extensions {
-            dev.validate()?;
-        }
-        if !self.local_dev_extensions.is_empty()
-            && !matches!(self.scheduling, SchedulingMode::Pinned { .. })
-        {
-            return Err(ProtocolValidationError::LocalDevRequiresPinnedNode(
-                "local_dev_extensions on a session require Pinned scheduling".to_string(),
-            ));
+        if let Some(ref nid) = self.bound_node_id {
+            if !nid.is_safe_identifier() {
+                return Err(ProtocolValidationError::InvalidIdentifier(nid.to_string()));
+            }
         }
         Ok(())
     }

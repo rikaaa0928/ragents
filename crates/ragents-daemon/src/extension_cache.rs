@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc, Mutex,
+};
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -43,7 +46,7 @@ struct ExtensionCacheInner {
     extensions_dir: PathBuf,
     blobs_dir: PathBuf,
     index_path: PathBuf,
-    max_cached_versions: usize,
+    max_cached_versions: AtomicUsize,
     http: reqwest::Client,
     state: Mutex<CacheState>,
     inflight_locks: tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -121,7 +124,7 @@ impl ExtensionCacheManager {
                 extensions_dir,
                 blobs_dir,
                 index_path,
-                max_cached_versions,
+                max_cached_versions: AtomicUsize::new(max_cached_versions),
                 http,
                 state: Mutex::new(CacheState {
                     entries: initial_entries,
@@ -135,6 +138,10 @@ impl ExtensionCacheManager {
 
     pub fn extensions_dir(&self) -> &Path {
         &self.inner.extensions_dir
+    }
+
+    pub fn set_max_cached_versions(&self, max: usize) {
+        self.inner.max_cached_versions.store(max, Ordering::Relaxed);
     }
 
     pub fn blobs_dir(&self) -> &Path {
@@ -467,7 +474,7 @@ impl ExtensionCacheManager {
 
         let mut kept_entries = Vec::new();
         let mut kept_shas: HashSet<String> = pinned_shas.clone();
-        let max_inactive = self.inner.max_cached_versions;
+        let max_inactive = self.inner.max_cached_versions.load(Ordering::Relaxed);
 
         for (_canon_id, mut list) in grouped {
             list.sort_by(|a, b| {

@@ -85,14 +85,14 @@ impl SqliteStore {
 
     pub(crate) fn collect_artifacts_for_node_in_tx(
         tx: &Transaction<'_>,
-        node_spec: &NodeSpec,
+        node_mut_spec: &NodeMutSpec,
     ) -> Result<(Vec<ResolvedInterceptorSpec>, Vec<ResolvedExtensionArtifact>), StoreError> {
         let cluster_exts = Self::load_cluster_extensions_in_tx(tx)?;
         let cluster_interceptors = Self::load_cluster_interceptors_in_tx(tx)?;
         let effective_interceptors = merge_interceptors_for_node(
             &cluster_interceptors,
-            &node_spec.extra_interceptors,
-            &node_spec.interceptor_overrides,
+            &node_mut_spec.extra_interceptors,
+            &node_mut_spec.interceptor_overrides,
         );
 
         let mut effective_exts_by_id: std::collections::BTreeMap<String, ClusterExtensionSpec> =
@@ -100,7 +100,7 @@ impl SqliteStore {
         for ext in cluster_exts {
             effective_exts_by_id.insert(ext.id.canonical_full(), ext);
         }
-        for ext in &node_spec.extra_extensions {
+        for ext in &node_mut_spec.extra_extensions {
             effective_exts_by_id.insert(ext.id.canonical_full(), ext.clone());
         }
 
@@ -475,7 +475,7 @@ impl SqliteStore {
 
     pub fn resolve_node_startup_extensions(
         &self,
-        node_spec: &NodeSpec,
+        node_mut_spec: &NodeMutSpec,
     ) -> Result<
         (
             u64,
@@ -487,7 +487,7 @@ impl SqliteStore {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let rev = Self::load_extension_revision_in_tx(&tx)?;
-        let (interceptors, artifacts) = Self::collect_artifacts_for_node_in_tx(&tx, node_spec)?;
+        let (interceptors, artifacts) = Self::collect_artifacts_for_node_in_tx(&tx, node_mut_spec)?;
         tx.commit()?;
         Ok((rev, interceptors, artifacts))
     }
@@ -509,14 +509,14 @@ impl SqliteStore {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let rev = Self::load_extension_revision_in_tx(&tx)?;
-        let mut stmt = tx.prepare("SELECT node_id, spec_json FROM nodes")?;
+        let mut stmt = tx.prepare("SELECT node_id, mut_spec_json FROM nodes")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut list = Vec::new();
         for row in rows {
-            let (nid_str, spec_json) = row?;
-            let node_spec: NodeSpec = serde_json::from_str(&spec_json)?;
+            let (nid_str, mut_spec_json) = row?;
+            let node_mut_spec: NodeMutSpec = serde_json::from_str(&mut_spec_json)?;
             let (effective_interceptors, artifacts) =
-                Self::collect_artifacts_for_node_in_tx(&tx, &node_spec)?;
+                Self::collect_artifacts_for_node_in_tx(&tx, &node_mut_spec)?;
             list.push((NodeId::new(nid_str), effective_interceptors, artifacts));
         }
         drop(stmt);

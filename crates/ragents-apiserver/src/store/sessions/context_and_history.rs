@@ -145,7 +145,7 @@ impl SqliteStore {
                         session_id: sid,
                         relation,
                         phase: sess.status.phase,
-                        model: sess.spec.model.as_ref().map(|m| m.name.clone()),
+                        model: sess.mut_spec.model.as_ref().map(|m| m.name.clone()),
                         generation: sess.status.compaction.generation,
                         compacted_from_session_id: sess
                             .status

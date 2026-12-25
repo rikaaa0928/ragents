@@ -189,21 +189,17 @@ async fn test_multi_daemon_floating_failover_and_context_continuity() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_floating_cluster")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("claude-sonnet-4")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("hello turn 1")),
         })
@@ -438,21 +434,17 @@ async fn test_daemon_model_interceptor_mutates_params_headers_and_vendor_fields(
     let created = client
         .create_session(CreateSessionRequest {
             session_id: None,
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "test model interceptor",

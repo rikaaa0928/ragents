@@ -261,7 +261,7 @@ async fn test_background_process_lifecycle_logs_stop_and_multi_block_realtime_qu
     let created = client
         .create_session(CreateSessionRequest {
             session_id: None,
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node-bg"),
@@ -269,14 +269,10 @@ async fn test_background_process_lifecycle_logs_stop_and_multi_block_realtime_qu
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: None,
         })
@@ -522,7 +518,7 @@ async fn test_daemon_auto_reconnect_and_session_close_process_cleanup() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_reconn_1")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_reconn"),
@@ -530,14 +526,10 @@ async fn test_daemon_auto_reconnect_and_session_close_process_cleanup() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Start session background sleep",
@@ -612,9 +604,12 @@ async fn test_daemon_auto_reconnect_and_session_close_process_cleanup() {
     let patched = client
         .patch_session(
             &sess_id,
-            PatchSessionSpecRequest {
-                desired_phase: Some(DesiredSessionPhase::Closed),
-                ..Default::default()
+            PatchSessionRequest {
+                metadata: None,
+                mut_spec: Some(SessionMutSpecPatch {
+                    desired_phase: Some(DesiredSessionPhase::Closed),
+                    ..Default::default()
+                }),
             },
         )
         .await
@@ -737,7 +732,7 @@ async fn test_session_background_process_api_list_and_manual_stop_across_idle_ac
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_bg_api_1")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_bg_api"),
@@ -745,14 +740,11 @@ async fn test_session_background_process_api_list_and_manual_stop_across_idle_ac
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("System".to_string()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("launch bg")),
         })

@@ -37,8 +37,14 @@ impl SqliteStore {
 
             CREATE TABLE IF NOT EXISTS nodes (
                 node_id          TEXT PRIMARY KEY,
+                generation       INTEGER NOT NULL DEFAULT 1,
                 resource_version INTEGER NOT NULL,
+                created_at       TEXT NOT NULL,
+                updated_at       TEXT NOT NULL,
+                labels_json      TEXT NOT NULL DEFAULT '{}',
+                annotations_json TEXT NOT NULL DEFAULT '{}',
                 spec_json        TEXT NOT NULL,
+                mut_spec_json    TEXT NOT NULL,
                 status_json      TEXT NOT NULL,
                 lease_expires_at TEXT NOT NULL
             );
@@ -52,7 +58,9 @@ impl SqliteStore {
                 created_at       TEXT NOT NULL,
                 updated_at       TEXT NOT NULL,
                 labels_json      TEXT NOT NULL DEFAULT '{}',
+                annotations_json TEXT NOT NULL DEFAULT '{}',
                 spec_json        TEXT NOT NULL,
+                mut_spec_json    TEXT NOT NULL,
                 status_json      TEXT NOT NULL
             );
 
@@ -91,7 +99,10 @@ impl SqliteStore {
                 lease_epoch      INTEGER NOT NULL DEFAULT 0,
                 created_at       TEXT NOT NULL,
                 updated_at       TEXT NOT NULL,
+                labels_json      TEXT NOT NULL DEFAULT '{}',
+                annotations_json TEXT NOT NULL DEFAULT '{}',
                 spec_json        TEXT NOT NULL,
+                mut_spec_json    TEXT NOT NULL,
                 status_json      TEXT NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_activations_session ON activations(session_id);

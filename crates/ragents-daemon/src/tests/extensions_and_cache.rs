@@ -125,7 +125,7 @@ async fn test_cross_activation_usage_anchor_and_image_compaction_rollover() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_anchor_0")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_anchor_compact"),
@@ -133,14 +133,11 @@ async fn test_cross_activation_usage_anchor_and_image_compaction_rollover() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("Helper".into()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest {
                 content: vec![
@@ -308,7 +305,7 @@ async fn test_daemon_fetches_context_with_daemon_only_token_scope() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_daemon_scope")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_daemon_scope"),
@@ -316,14 +313,11 @@ async fn test_daemon_fetches_context_with_daemon_only_token_scope() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("Helper".into()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "verify daemon scope",
@@ -642,7 +636,7 @@ async fn test_session_extension_hot_reload_at_activation_boundary_without_interr
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_hot_reload")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_hr"),
@@ -650,14 +644,10 @@ async fn test_session_extension_hot_reload_at_activation_boundary_without_interr
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text("act 1")),
         })

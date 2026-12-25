@@ -242,7 +242,7 @@ async fn test_three_session_context_compaction_and_multi_generation_chain() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_gen0")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_compact"),
@@ -250,14 +250,11 @@ async fn test_three_session_context_compaction_and_multi_generation_chain() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("You are a helpful coding agent.".into()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Please inspect config.toml and write output_v1.txt with the initial payload.",
@@ -535,14 +532,11 @@ async fn test_recent_three_ancestor_session_tmp_dirs_e2e() {
         },
         sources,
         producer: None,
-        desired_phase: DesiredSessionPhase::Open,
+    };
+    let mk_mut_spec = || SessionMutSpec {
         system_prompt: Some("System".into()),
         model: Some(ModelRequestSpec::new("gpt-4.1")),
-        extensions: vec![],
-        permissions: PermissionPolicyLayer::default(),
-        extra_tmp_dirs: vec![],
-        tolerations: vec![],
-        local_dev_extensions: vec![],
+        ..Default::default()
     };
 
     for (idx, sid) in anc_ids.iter().enumerate() {
@@ -559,8 +553,9 @@ async fn test_recent_three_ancestor_session_tmp_dirs_e2e() {
         let (created_anc, anc_dispatches) = store
             .create_session(CreateSessionRequest {
                 session_id: Some(SessionId::new(*sid)),
-                labels: BTreeMap::new(),
+                metadata: CreateMetadata::default(),
                 spec: mk_spec(sources),
+                mut_spec: mk_mut_spec(),
                 initial_message: Some(EnqueueSessionMessageRequest::from_text("seed ancestor")),
             })
             .unwrap();
@@ -578,9 +573,12 @@ async fn test_recent_three_ancestor_session_tmp_dirs_e2e() {
         store
             .patch_session(
                 &SessionId::new(*sid),
-                PatchSessionSpecRequest {
-                    desired_phase: Some(DesiredSessionPhase::Closed),
-                    ..Default::default()
+                PatchSessionRequest {
+                    metadata: None,
+                    mut_spec: Some(SessionMutSpecPatch {
+                        desired_phase: Some(DesiredSessionPhase::Closed),
+                        ..Default::default()
+                    }),
                 },
             )
             .unwrap();
@@ -656,13 +654,14 @@ async fn test_recent_three_ancestor_session_tmp_dirs_e2e() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_anc_curr_4")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: mk_spec(vec![SessionSource {
                 kind: SessionSourceKind::ContinuedFrom,
                 session_id: SessionId::new("sess_anc_hist_3"),
                 from_context_pos: ContextPos::new(0),
                 through_context_pos: ContextPos::new(0),
             }]),
+            mut_spec: mk_mut_spec(),
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "read historical tmps",
             )),

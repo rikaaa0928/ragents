@@ -151,7 +151,10 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
     let created_alpha = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_alpha")),
-            labels: alpha_labels,
+            metadata: CreateMetadata {
+                labels: alpha_labels,
+                ..Default::default()
+            },
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_hist"),
@@ -159,14 +162,11 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("Alpha prompt".into()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Investigate OOM in train_model.py",
@@ -180,7 +180,7 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
     let created_other = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_other_ws")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_hist"),
@@ -188,14 +188,11 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("Other prompt".into()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Secret task in other workspace",
@@ -220,7 +217,10 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
     let created_beta = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_beta")),
-            labels: beta_labels,
+            metadata: CreateMetadata {
+                labels: beta_labels,
+                ..Default::default()
+            },
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_hist"),
@@ -228,14 +228,11 @@ async fn test_session_history_extension_list_search_read_and_workspace_isolation
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("Beta prompt".into()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "Check what Alpha found",
@@ -479,7 +476,7 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_dual_q")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_dual_q"),
@@ -487,10 +484,9 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
                 permissions: PermissionPolicyLayer {
                     file_write: Some(RuleSet {
                         allow: Some(vec![".".into()]),
@@ -499,9 +495,7 @@ async fn test_dual_queue_mid_activation_tool_reenable_pending_fifo_and_sse() {
                     }),
                     ..Default::default()
                 },
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: None,
         })

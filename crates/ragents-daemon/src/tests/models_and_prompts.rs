@@ -105,21 +105,17 @@ async fn test_daemon_auto_discover_models_from_v1_models_endpoint() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: None,
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("discovered-model-alpha")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "hello discovered model",
@@ -240,7 +236,7 @@ async fn test_daemon_allowed_workspace_dirs_restriction_and_default_tmp() {
     let bad_res = client
         .create_session(CreateSessionRequest {
             session_id: None,
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_ws_guard"),
@@ -248,14 +244,10 @@ async fn test_daemon_allowed_workspace_dirs_restriction_and_default_tmp() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: None,
         })
@@ -269,7 +261,7 @@ async fn test_daemon_allowed_workspace_dirs_restriction_and_default_tmp() {
     let ok_res = client
         .create_session(CreateSessionRequest {
             session_id: None,
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_ws_guard"),
@@ -277,14 +269,10 @@ async fn test_daemon_allowed_workspace_dirs_restriction_and_default_tmp() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: None,
         })
@@ -400,7 +388,7 @@ async fn test_four_segment_system_prompt_ssot_permissions_and_disabled_tools() {
     let created = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_ssot")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new("node_ssot"),
@@ -408,14 +396,11 @@ async fn test_four_segment_system_prompt_ssot_permissions_and_disabled_tools() {
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
+            },
+            mut_spec: SessionMutSpec {
                 system_prompt: Some("Client Role Prompt: Architect".to_string()),
                 model: Some(ModelRequestSpec::new("gpt-4.1")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest {
                 content: vec![openresponses_rust::MessageContent::InputText {
@@ -681,22 +666,15 @@ async fn test_centralized_cluster_models_direct_invocation_and_local_override() 
     let created_default = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_cluster_default")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
-                model: None,
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
             },
+            mut_spec: SessionMutSpec::default(),
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "hello cluster default",
             )),
@@ -716,21 +694,17 @@ async fn test_centralized_cluster_models_direct_invocation_and_local_override() 
     let created_local = client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new("sess_local_override")),
-            labels: BTreeMap::new(),
+            metadata: CreateMetadata::default(),
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
                 },
                 sources: vec![],
                 producer: None,
-                desired_phase: DesiredSessionPhase::Open,
-                system_prompt: None,
+            },
+            mut_spec: SessionMutSpec {
                 model: Some(ModelRequestSpec::new("cluster-fast")),
-                extensions: vec![],
-                permissions: PermissionPolicyLayer::default(),
-                extra_tmp_dirs: vec![],
-                tolerations: vec![],
-                local_dev_extensions: vec![],
+                ..Default::default()
             },
             initial_message: Some(EnqueueSessionMessageRequest::from_text(
                 "hello local override",

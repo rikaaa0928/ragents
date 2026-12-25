@@ -12,6 +12,8 @@ use std::collections::BTreeMap;
 pub struct Activation {
     pub metadata: ObjectMeta,
     pub spec: ActivationSpec,
+    #[serde(default)]
+    pub mut_spec: ActivationMutSpec,
     pub status: ActivationStatus,
 }
 
@@ -67,6 +69,7 @@ impl ActivationPhase {
     }
 }
 
+/// Externally immutable per-Activation execution snapshot.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ActivationSpec {
     pub session_id: SessionId,
@@ -77,10 +80,6 @@ pub struct ActivationSpec {
     pub model_override: Option<ModelRequestSpec>,
     #[serde(default)]
     pub tool_policy: QueueToolPolicy,
-    #[serde(default)]
-    pub desired_phase: DesiredActivationPhase,
-    #[serde(default)]
-    pub interaction_responses: BTreeMap<PermissionRequestId, PermissionResolutionSpec>,
 }
 
 impl ActivationSpec {
@@ -98,6 +97,15 @@ impl ActivationSpec {
         }
         Ok(())
     }
+}
+
+/// Externally editable runtime control signals for an Activation.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActivationMutSpec {
+    #[serde(default)]
+    pub desired_phase: DesiredActivationPhase,
+    #[serde(default)]
+    pub interaction_responses: BTreeMap<PermissionRequestId, PermissionResolutionSpec>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

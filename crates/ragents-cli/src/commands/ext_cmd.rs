@@ -296,46 +296,26 @@ pub(super) async fn run_ext_command(client: &RagentsClient, cmd: ExtSubcommand) 
             println!("{}", serde_json::to_string_pretty(&updated)?);
             Ok(())
         }
-        ExtSubcommand::Dev {
-            node,
-            session,
-            specs,
-            clear,
-        } => {
+        ExtSubcommand::Dev { node, specs, clear } => {
             let parsed = if clear {
                 Vec::new()
             } else {
                 parse_local_dev_extensions(&specs)?
             };
-            match (node, session) {
-                (Some(node_id), None) => {
-                    let updated = client
-                        .patch_node(
-                            &NodeId::new(&node_id),
-                            PatchNodeSpecRequest {
-                                local_dev_extensions: Some(parsed),
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
-                    println!("{}", serde_json::to_string_pretty(&updated)?);
-                    Ok(())
-                }
-                (None, Some(sess_id)) => {
-                    let updated = client
-                        .patch_session(
-                            &SessionId::new(&sess_id),
-                            PatchSessionSpecRequest {
-                                local_dev_extensions: Some(parsed),
-                                ..Default::default()
-                            },
-                        )
-                        .await?;
-                    println!("{}", serde_json::to_string_pretty(&updated)?);
-                    Ok(())
-                }
-                _ => bail!("specify exactly one of --node <node_id> or --session <session_id>"),
-            }
+            let updated = client
+                .patch_node(
+                    &NodeId::new(&node),
+                    PatchNodeRequest {
+                        mut_spec: Some(NodeMutSpecPatch {
+                            local_dev_extensions: Some(parsed),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                )
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&updated)?);
+            Ok(())
         }
     }
 }

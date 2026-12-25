@@ -1,405 +1,275 @@
 use super::{
-    default_true, ClusterExtensionSpec, ClusterInterceptorSpec, LocalDevExtensionSpec,
-    NodeExtensionOverride, NodeExtensionStatus, NodeInterceptorOverride, ObjectMeta,
-    PermissionPolicyLayer, ProtocolValidationError,
+    default_true, ClusterExtensionSpec, ClusterInterceptorSpec, ExecutorMode,
+    LocalDevExtensionSpec, NodeExtensionOverride, NodeExtensionStatus, NodeInterceptorOverride,
+    ObjectMeta, PermissionPolicyLayer, Taint,
 };
 use crate::ids::NodeId;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fmt;
+use std::path::PathBuf;
 
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum TaintEffect {
-    #[default]
-    NoSchedule,
-    PreferNoSchedule,
-    NoExecute,
+fn default_max_concurrent_runners() -> u32 {
+    4
 }
 
-impl TaintEffect {
-    pub fn parse_str(raw: &str) -> Option<Self> {
-        let trimmed = raw.trim();
-        if trimmed.eq_ignore_ascii_case("no_schedule") || trimmed.eq_ignore_ascii_case("noschedule")
-        {
-            Some(Self::NoSchedule)
-        } else if trimmed.eq_ignore_ascii_case("prefer_no_schedule")
-            || trimmed.eq_ignore_ascii_case("prefernoschedule")
-        {
-            Some(Self::PreferNoSchedule)
-        } else if trimmed.eq_ignore_ascii_case("no_execute")
-            || trimmed.eq_ignore_ascii_case("noexecute")
-        {
-            Some(Self::NoExecute)
-        } else {
-            None
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::NoSchedule => "no_schedule",
-            Self::PreferNoSchedule => "prefer_no_schedule",
-            Self::NoExecute => "no_execute",
-        }
-    }
+fn default_max_tool_calls_per_turn() -> usize {
+    10
 }
 
-impl fmt::Display for TaintEffect {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct Taint {
-    pub key: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    #[serde(default)]
-    pub effect: TaintEffect,
-}
-
-impl Taint {
-    pub fn new(key: impl Into<String>, value: Option<String>, effect: TaintEffect) -> Self {
-        Self {
-            key: key.into(),
-            value,
-            effect,
-        }
-    }
-
-    pub fn validate(&self) -> Result<(), ProtocolValidationError> {
-        let k = self.key.trim();
-        if k.is_empty() {
-            return Err(ProtocolValidationError::InvalidTaint(
-                "taint key must not be empty".to_string(),
-            ));
-        }
-        if k.contains(':') || k.contains('=') || k.chars().any(|c| c.is_whitespace()) {
-            return Err(ProtocolValidationError::InvalidTaint(format!(
-                "taint key '{}' must not contain ':', '=' or whitespace",
-                self.key
-            )));
-        }
-        Ok(())
-    }
-}
-
-impl fmt::Display for Taint {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.value.as_deref() {
-            Some(v) if !v.is_empty() => write!(f, "{}={}:{}", self.key, v, self.effect),
-            _ => write!(f, "{}:{}", self.key, self.effect),
-        }
-    }
-}
-
-pub fn parse_taint_str(raw: &str) -> Result<Taint, ProtocolValidationError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ProtocolValidationError::InvalidTaint(
-            "taint specification cannot be empty".to_string(),
-        ));
-    }
-    let (lhs, effect) = match trimmed.rsplit_once(':') {
-        Some((before, eff_str)) => {
-            let eff = TaintEffect::parse_str(eff_str).ok_or_else(|| {
-                ProtocolValidationError::InvalidTaint(format!(
-                    "unknown taint effect '{eff_str}' (expected no_schedule, prefer_no_schedule, or no_execute)"
-                ))
-            })?;
-            (before, eff)
-        }
-        None => (trimmed, TaintEffect::NoSchedule),
-    };
-    let (key, value) = match lhs.split_once('=') {
-        Some((k, v)) => (
-            k.trim().to_string(),
-            if v.trim().is_empty() {
-                None
-            } else {
-                Some(v.trim().to_string())
-            },
-        ),
-        None => (lhs.trim().to_string(), None),
-    };
-    let taint = Taint { key, value, effect };
-    taint.validate()?;
-    Ok(taint)
-}
-
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-#[serde(rename_all = "snake_case")]
-pub enum TolerationOperator {
-    #[default]
-    Equal,
-    Exists,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-pub struct Toleration {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub key: Option<String>,
-    #[serde(default)]
-    pub operator: TolerationOperator,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub value: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub effect: Option<TaintEffect>,
-}
-
-impl Toleration {
-    pub fn exists_all() -> Self {
-        Self {
-            key: None,
-            operator: TolerationOperator::Exists,
-            value: None,
-            effect: None,
-        }
-    }
-
-    pub fn validate(&self) -> Result<(), ProtocolValidationError> {
-        match self.operator {
-            TolerationOperator::Equal => {
-                if self.key.as_deref().is_none_or(|k| k.trim().is_empty()) {
-                    return Err(ProtocolValidationError::InvalidToleration(
-                        "toleration with operator 'equal' requires a non-empty key".to_string(),
-                    ));
-                }
-            }
-            TolerationOperator::Exists => {
-                if self.value.as_deref().is_some_and(|v| !v.is_empty()) {
-                    return Err(ProtocolValidationError::InvalidToleration(
-                        "toleration with operator 'exists' must not specify a value".to_string(),
-                    ));
-                }
-            }
-        }
-        Ok(())
-    }
-
-    pub fn matches(&self, taint: &Taint) -> bool {
-        if let Some(expected_effect) = self.effect {
-            if expected_effect != taint.effect {
-                return false;
-            }
-        }
-        match self.operator {
-            TolerationOperator::Exists => match self.key.as_deref() {
-                None => true,
-                Some(k) if k.trim().is_empty() => true,
-                Some(k) => k == taint.key,
-            },
-            TolerationOperator::Equal => {
-                self.key.as_deref() == Some(taint.key.as_str())
-                    && self.value.as_deref().unwrap_or("") == taint.value.as_deref().unwrap_or("")
-            }
-        }
-    }
-}
-
-impl fmt::Display for Toleration {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.operator {
-            TolerationOperator::Exists => match self.key.as_deref().filter(|k| !k.is_empty()) {
-                Some(k) => write!(f, "{k}:exists")?,
-                None => write!(f, "*")?,
-            },
-            TolerationOperator::Equal => {
-                let k = self.key.as_deref().unwrap_or("");
-                match self.value.as_deref() {
-                    Some(v) if !v.is_empty() => write!(f, "{k}={v}")?,
-                    _ => write!(f, "{k}")?,
-                }
-            }
-        }
-        if let Some(eff) = self.effect {
-            write!(f, ":{eff}")?;
-        }
-        Ok(())
-    }
-}
-
-pub fn parse_toleration_str(raw: &str) -> Result<Toleration, ProtocolValidationError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(ProtocolValidationError::InvalidToleration(
-            "toleration specification cannot be empty".to_string(),
-        ));
-    }
-    let (lhs, effect) = if let Some((before, eff_str)) = trimmed.rsplit_once(':') {
-        if let Some(eff) = TaintEffect::parse_str(eff_str) {
-            (before.trim(), Some(eff))
-        } else {
-            (trimmed, None)
-        }
-    } else {
-        (trimmed, None)
-    };
-
-    let tol = if lhs == "*" {
-        Toleration {
-            key: None,
-            operator: TolerationOperator::Exists,
-            value: None,
-            effect,
-        }
-    } else if let Some((before_op, op_str)) = lhs.rsplit_once(':') {
-        if op_str.trim().eq_ignore_ascii_case("exists") {
-            let k = before_op.trim();
-            if k.is_empty() || k == "*" {
-                Toleration {
-                    key: None,
-                    operator: TolerationOperator::Exists,
-                    value: None,
-                    effect,
-                }
-            } else {
-                Toleration {
-                    key: Some(k.to_string()),
-                    operator: TolerationOperator::Exists,
-                    value: None,
-                    effect,
-                }
-            }
-        } else {
-            return Err(ProtocolValidationError::InvalidToleration(format!(
-                "invalid toleration segment '{op_str}' in '{raw}'"
-            )));
-        }
-    } else if let Some((k, v)) = lhs.split_once('=') {
-        Toleration {
-            key: Some(k.trim().to_string()),
-            operator: TolerationOperator::Equal,
-            value: if v.trim().is_empty() {
-                None
-            } else {
-                Some(v.trim().to_string())
-            },
-            effect,
-        }
-    } else {
-        Toleration {
-            key: Some(lhs.to_string()),
-            operator: TolerationOperator::Equal,
-            value: None,
-            effect,
-        }
-    };
-    tol.validate()?;
-    Ok(tol)
-}
-
-pub fn untolerated_taints<'a>(taints: &'a [Taint], tolerations: &[Toleration]) -> Vec<&'a Taint> {
-    taints
-        .iter()
-        .filter(|taint| !tolerations.iter().any(|tol| tol.matches(taint)))
-        .collect()
-}
-
-pub fn tolerates_all_blocking_taints(taints: &[Taint], tolerations: &[Toleration]) -> bool {
-    !untolerated_taints(taints, tolerations)
-        .into_iter()
-        .any(|t| matches!(t.effect, TaintEffect::NoSchedule | TaintEffect::NoExecute))
-}
-
-pub fn tolerates_no_execute_taints(taints: &[Taint], tolerations: &[Toleration]) -> bool {
-    !untolerated_taints(taints, tolerations)
-        .into_iter()
-        .any(|t| t.effect == TaintEffect::NoExecute)
-}
-
-pub fn untolerated_prefer_no_schedule_count(taints: &[Taint], tolerations: &[Toleration]) -> usize {
-    untolerated_taints(taints, tolerations)
-        .into_iter()
-        .filter(|t| t.effect == TaintEffect::PreferNoSchedule)
-        .count()
+fn default_max_cached_extension_versions() -> usize {
+    3
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub metadata: ObjectMeta,
     pub spec: NodeSpec,
+    #[serde(default)]
+    pub mut_spec: NodeMutSpec,
     pub status: NodeStatus,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+/// Static + local-baseline node configuration owned by `daemon.toml`.
+/// Externally immutable via REST API; refreshed on every Daemon `RegisterNode` (restart/reconnect).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeSpec {
     #[serde(default)]
-    pub unschedulable: bool,
-    /// Daemon-reported node labels (refreshed from `daemon.toml` on every `RegisterNode`)
+    pub executor_mode: ExecutorMode,
+    #[serde(default)]
+    pub temp_root_dir: PathBuf,
+    #[serde(default)]
+    pub extensions_dir: PathBuf,
+    #[serde(default)]
+    pub parallel_enabled: bool,
+    /// Daemon-reported node labels (synced from `daemon.toml` on restart; merged with `metadata.labels`)
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub labels: BTreeMap<String, String>,
-    /// Daemon-reported base Node-level environment System Prompt (refreshed from `daemon.toml` on every `RegisterNode`)
+    /// Daemon-reported base Node-level environment System Prompt
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_prompt: Option<String>,
-    /// Optional Control-Plane override for Node-level environment System Prompt (persisted across daemon restarts)
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node_prompt_override: Option<String>,
-    /// Daemon-reported base permission policy (refreshed from `daemon.toml` on every `RegisterNode`)
+    /// Daemon-reported base permission policy
     #[serde(default)]
     pub base_permissions: PermissionPolicyLayer,
-    /// Control-Plane incremental node-wide permission grants (updated via `AllowNode`, preserved across daemon restarts)
-    #[serde(default)]
-    pub granted_permissions: PermissionPolicyLayer,
-    /// Workspace-scoped permission policies keyed by normalized `workspace_path` (updated via `AllowWorkspace`, preserved across daemon restarts)
-    #[serde(default)]
-    pub workspace_permissions: BTreeMap<String, PermissionPolicyLayer>,
-    /// Daemon-reported base taints (refreshed from `daemon.toml` on every `RegisterNode`)
+    /// Daemon-reported base taints
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub base_taints: Vec<Taint>,
-    /// Control-plane persisted taints (updated via `PATCH /api/v1/nodes/{node_id}`, preserved across daemon restarts)
+    /// Node-local OpenResponses model names configured/discovered on this daemon
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub local_models: Vec<String>,
+    /// Optional node-local default model configured in `daemon.toml`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_default_model: Option<String>,
+    /// Whether this node falls back to cluster models configured on `api-server`
+    #[serde(default = "default_true")]
+    pub use_cluster_models: bool,
+    /// Baseline concurrent activation limit configured in `daemon.toml`
+    #[serde(default = "default_max_concurrent_runners")]
+    pub max_concurrent_runners: u32,
+    /// Baseline per-activation turn cap configured in `daemon.toml` (`None` = unlimited)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
+    /// Baseline per-turn tool-call cap configured in `daemon.toml` (`0` = unlimited)
+    #[serde(default = "default_max_tool_calls_per_turn")]
+    pub max_tool_calls_per_turn: usize,
+    /// Baseline allowed parent directories for Pinned session `workspace_path`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_workspace_dirs: Vec<String>,
+    /// Baseline number of inactive cached extension versions retained per extension ID
+    #[serde(default = "default_max_cached_extension_versions")]
+    pub max_cached_extension_versions: usize,
+}
+
+impl Default for NodeSpec {
+    fn default() -> Self {
+        Self {
+            executor_mode: ExecutorMode::Subprocess,
+            temp_root_dir: PathBuf::new(),
+            extensions_dir: PathBuf::new(),
+            parallel_enabled: false,
+            labels: BTreeMap::new(),
+            node_prompt: None,
+            base_permissions: PermissionPolicyLayer::default(),
+            base_taints: Vec::new(),
+            local_models: Vec::new(),
+            local_default_model: None,
+            use_cluster_models: true,
+            max_concurrent_runners: default_max_concurrent_runners(),
+            max_turns: None,
+            max_tool_calls_per_turn: default_max_tool_calls_per_turn(),
+            allowed_workspace_dirs: Vec::new(),
+            max_cached_extension_versions: default_max_cached_extension_versions(),
+        }
+    }
+}
+
+/// Externally editable & hot-updatable Node overrides/grants persisted on `api-server`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct NodeMutSpec {
+    #[serde(default)]
+    pub unschedulable: bool,
+    /// Control-plane override for Node-level environment System Prompt
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_prompt_override: Option<String>,
+    /// Control-plane incremental node-wide permission grants (merged over `spec.base_permissions`)
+    #[serde(default)]
+    pub granted_permissions: PermissionPolicyLayer,
+    /// Workspace-scoped permission policies keyed by normalized `workspace_path`
+    #[serde(default)]
+    pub workspace_permissions: BTreeMap<String, PermissionPolicyLayer>,
+    /// Control-plane taints (merged with `spec.base_taints`)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub taints: Vec<Taint>,
-    /// Tier 2 incremental extension overrides for this node (persisted on `api-server`)
+    /// Tier 2 incremental extension overrides for this node
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extension_overrides: Vec<NodeExtensionOverride>,
-    /// Node-specific extensions installed exclusively on this node (version-pinned on `api-server`)
+    /// Node-specific extensions installed exclusively on this node
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_extensions: Vec<ClusterExtensionSpec>,
-    /// Tier 2 incremental interceptor overrides for this node (persisted on `api-server`)
+    /// Tier 2 incremental interceptor overrides for this node
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interceptor_overrides: Vec<NodeInterceptorOverride>,
-    /// Node-specific interceptors (e.g. local UDS webhook or node-only WASM interceptor)
+    /// Node-specific interceptors
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_interceptors: Vec<ClusterInterceptorSpec>,
     /// Ephemeral local hot-debug extensions attached to this node
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub local_dev_extensions: Vec<LocalDevExtensionSpec>,
+    /// Hot override for `spec.max_concurrent_runners`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_concurrent_runners: Option<u32>,
+    /// Hot override for `spec.max_turns` (`Some(0)` forces unlimited; `None` inherits `spec.max_turns`)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
+    /// Hot override for `spec.max_tool_calls_per_turn`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tool_calls_per_turn: Option<usize>,
+    /// Hot override for `spec.allowed_workspace_dirs`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allowed_workspace_dirs: Option<Vec<String>>,
+    /// Hot override for `spec.max_cached_extension_versions`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_cached_extension_versions: Option<usize>,
+    /// Hot override for default model on this node
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_model: Option<String>,
+    /// Hot override for `spec.use_cluster_models`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_cluster_models: Option<bool>,
 }
 
-impl NodeSpec {
-    /// Computes the effective node-level system prompt (`node_prompt_override` takes priority over `node_prompt`).
-    pub fn effective_node_prompt(&self) -> String {
-        self.node_prompt_override
-            .clone()
-            .or_else(|| self.node_prompt.clone())
-            .unwrap_or_default()
+pub fn compute_effective_node_labels(
+    spec: &NodeSpec,
+    meta: &ObjectMeta,
+) -> BTreeMap<String, String> {
+    let mut merged = spec.labels.clone();
+    for (k, v) in &meta.labels {
+        merged.insert(k.clone(), v.clone());
     }
+    merged
+}
 
-    /// Computes the merged node-level permission policy (`base_permissions` merged with `granted_permissions`).
-    pub fn effective_permissions(&self) -> PermissionPolicyLayer {
-        let mut merged = self.base_permissions.clone();
-        merged.merge_from(&self.granted_permissions);
-        merged.prune_redundant();
-        merged
+pub fn compute_effective_node_prompt(spec: &NodeSpec, mut_spec: &NodeMutSpec) -> String {
+    mut_spec
+        .node_prompt_override
+        .clone()
+        .or_else(|| spec.node_prompt.clone())
+        .unwrap_or_default()
+}
+
+pub fn compute_effective_node_permissions(
+    spec: &NodeSpec,
+    mut_spec: &NodeMutSpec,
+) -> PermissionPolicyLayer {
+    let mut merged = spec.base_permissions.clone();
+    merged.merge_from(&mut_spec.granted_permissions);
+    merged.prune_redundant();
+    merged
+}
+
+pub fn compute_effective_node_taints(spec: &NodeSpec, mut_spec: &NodeMutSpec) -> Vec<Taint> {
+    let mut merged = Vec::with_capacity(spec.base_taints.len() + mut_spec.taints.len());
+    for t in spec.base_taints.iter().chain(mut_spec.taints.iter()) {
+        if !merged.contains(t) {
+            merged.push(t.clone());
+        }
     }
+    merged
+}
 
-    /// Computes the deduplicated union of daemon-reported `base_taints` and control-plane `taints`.
-    pub fn effective_taints(&self) -> Vec<Taint> {
-        let mut merged = Vec::with_capacity(self.base_taints.len() + self.taints.len());
-        for t in self.base_taints.iter().chain(self.taints.iter()) {
-            if !merged.contains(t) {
-                merged.push(t.clone());
+pub fn merge_node_supported_models(
+    local_models: &[String],
+    use_cluster_models: bool,
+    cluster_models: &[String],
+) -> Vec<String> {
+    let mut merged = Vec::new();
+    for m in local_models {
+        if !m.trim().is_empty() && !merged.iter().any(|x| x == m) {
+            merged.push(m.clone());
+        }
+    }
+    if use_cluster_models {
+        for m in cluster_models {
+            if !m.trim().is_empty() && !merged.iter().any(|x| x == m) {
+                merged.push(m.clone());
             }
         }
-        merged
+    }
+    merged
+}
+
+impl NodeStatus {
+    /// Recomputes all merged configuration fields in `NodeStatus` from `metadata` + `spec` + `mut_spec`
+    /// plus cluster-wide model state, preserving live telemetry (`phase`, `hostname`, `active_runners`, etc.).
+    pub fn apply_merged_config(
+        &mut self,
+        meta: &ObjectMeta,
+        spec: &NodeSpec,
+        mut_spec: &NodeMutSpec,
+        cluster_models: &[String],
+        cluster_default_model: Option<&str>,
+    ) {
+        let effective_use_cluster = mut_spec
+            .use_cluster_models
+            .unwrap_or(spec.use_cluster_models);
+        self.effective_labels = compute_effective_node_labels(spec, meta);
+        self.effective_node_prompt = compute_effective_node_prompt(spec, mut_spec);
+        self.effective_permissions = compute_effective_node_permissions(spec, mut_spec);
+        self.effective_taints = compute_effective_node_taints(spec, mut_spec);
+        self.local_models = spec.local_models.clone();
+        self.use_cluster_models = effective_use_cluster;
+        self.supported_models =
+            merge_node_supported_models(&spec.local_models, effective_use_cluster, cluster_models);
+        self.default_model = mut_spec
+            .default_model
+            .clone()
+            .or_else(|| spec.local_default_model.clone())
+            .or_else(|| {
+                if effective_use_cluster {
+                    cluster_default_model.map(str::to_string)
+                } else {
+                    None
+                }
+            });
+        self.allowed_workspace_dirs = mut_spec
+            .allowed_workspace_dirs
+            .clone()
+            .unwrap_or_else(|| spec.allowed_workspace_dirs.clone());
+        self.max_concurrent_runners = mut_spec
+            .max_concurrent_runners
+            .unwrap_or(spec.max_concurrent_runners)
+            .max(1);
+        self.max_turns = match mut_spec.max_turns {
+            Some(0) => None,
+            Some(n) => Some(n),
+            None => spec.max_turns.filter(|&n| n > 0),
+        };
+        self.max_tool_calls_per_turn = mut_spec
+            .max_tool_calls_per_turn
+            .unwrap_or(spec.max_tool_calls_per_turn);
+        self.max_cached_extension_versions = mut_spec
+            .max_cached_extension_versions
+            .unwrap_or(spec.max_cached_extension_versions);
     }
 }
 
@@ -464,42 +334,40 @@ pub struct ResolvedModelProvider {
     pub default_max_output_tokens: Option<i32>,
 }
 
+/// Externally immutable final effective Node state + runtime telemetry.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStatus {
     pub phase: NodePhase,
     pub hostname: String,
     pub os: String,
     pub arch: String,
-    /// Node-local OpenResponses model names configured/discovered on this daemon
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub effective_labels: BTreeMap<String, String>,
     #[serde(default)]
     pub local_models: Vec<String>,
-    /// Optional node-local default model configured on this daemon
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub local_default_model: Option<String>,
-    /// Whether this node falls back to cluster models configured on `api-server`
     #[serde(default = "default_true")]
     pub use_cluster_models: bool,
-    /// Effective list of model names runnable on this node (`local_models` + cluster models if `use_cluster_models`)
     #[serde(default)]
     pub supported_models: Vec<String>,
-    /// Effective default model on this node (`local_default_model`, or inherited cluster default when `use_cluster_models` is true)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
     #[serde(default)]
     pub installed_extensions: Vec<NodeExtensionStatus>,
-    /// Allowed parent directories for Pinned session `workspace_path` on this node (always includes `/tmp` by default)
     #[serde(default)]
     pub allowed_workspace_dirs: Vec<String>,
-    /// Effective node-level environment System Prompt (merged from `NodeSpec`)
     #[serde(default)]
     pub effective_node_prompt: String,
-    /// Effective node-wide permission policy (`base_permissions` merged with `granted_permissions`)
     #[serde(default)]
     pub effective_permissions: PermissionPolicyLayer,
-    /// Effective active taints (`base_taints` merged with control-plane `taints`)
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub effective_taints: Vec<Taint>,
     pub max_concurrent_runners: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_turns: Option<usize>,
+    #[serde(default = "default_max_tool_calls_per_turn")]
+    pub max_tool_calls_per_turn: usize,
+    #[serde(default = "default_max_cached_extension_versions")]
+    pub max_cached_extension_versions: usize,
     pub active_runners: u32,
     pub last_heartbeat_at: DateTime<Utc>,
     pub lease_expires_at: DateTime<Utc>,

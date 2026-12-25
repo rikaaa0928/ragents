@@ -280,4 +280,118 @@ impl DaemonConfig {
         }
         all.into_iter().collect()
     }
+
+    pub fn to_node_spec(&self, discovered: &BTreeMap<String, LocalModelConfig>) -> NodeSpec {
+        NodeSpec {
+            executor_mode: self.executor_mode,
+            temp_root_dir: self.temp_root_dir.clone(),
+            extensions_dir: self.extensions_dir.clone(),
+            parallel_enabled: self.parallel.enabled,
+            labels: self.labels.clone(),
+            node_prompt: Some(self.default_system_prompt.clone()),
+            base_permissions: self.default_permissions.clone(),
+            base_taints: self.taints.clone(),
+            local_models: self.supported_models_with_discovered(discovered),
+            local_default_model: self.default_model.clone(),
+            use_cluster_models: self.use_cluster_models,
+            max_concurrent_runners: self.max_concurrent_runners.max(1),
+            max_turns: self.max_turns,
+            max_tool_calls_per_turn: self.max_tool_calls_per_turn,
+            allowed_workspace_dirs: self.effective_allowed_workspace_dir_strings(),
+            max_cached_extension_versions: self.max_cached_extension_versions,
+        }
+    }
+
+    pub fn is_supervised_parallel_child(&self) -> bool {
+        !self.parallel.enabled && !self.parallel.trusted_roots.is_empty()
+    }
+
+    pub fn effective_allowed_workspace_dirs_for_node(&self, node: &Node) -> Vec<PathBuf> {
+        let mut dirs: Vec<PathBuf> = if node.status.allowed_workspace_dirs.is_empty() {
+            self.allowed_workspace_dirs.clone()
+        } else {
+            node.status
+                .allowed_workspace_dirs
+                .iter()
+                .map(PathBuf::from)
+                .collect()
+        };
+        if self.is_supervised_parallel_child() {
+            let sec = &self.parallel.security;
+            let profile_norm =
+                normalize_and_resolve_workspace_path(&self.parallel.trusted_roots[0]);
+            let roots: Vec<PathBuf> = sec
+                .allowed_workspace_roots
+                .iter()
+                .map(|r| normalize_and_resolve_workspace_path(&expand_tilde(r)))
+                .collect();
+            let main_cfg_norm = normalize_and_resolve_workspace_path(&super::default_config_dir());
+            let tmp_norm = normalize_and_resolve_workspace_path(Path::new("/tmp"));
+            let sys_tmp_norm = normalize_and_resolve_workspace_path(&std::env::temp_dir());
+            dirs.retain(|d| {
+                let norm = normalize_and_resolve_workspace_path(d);
+                if norm == tmp_norm || norm == sys_tmp_norm {
+                    return true;
+                }
+                if sec.protect_main_config_dir && norm.starts_with(&main_cfg_norm) {
+                    return false;
+                }
+                if !roots.is_empty() {
+                    return norm.starts_with(&profile_norm)
+                        || roots.iter().any(|r| norm.starts_with(r));
+                }
+                true
+            });
+        }
+        ensure_default_tmp_in_allowed_dirs(&mut dirs);
+        dirs
+    }
+
+    pub fn validate_workspace_path_for_node(
+        &self,
+        node: &Node,
+        workspace_path: &Path,
+    ) -> Result<(), DaemonConfigError> {
+        let allowed = self.effective_allowed_workspace_dirs_for_node(node);
+        if is_workspace_path_allowed(workspace_path, &allowed) {
+            Ok(())
+        } else {
+            Err(DaemonConfigError::DisallowedWorkspacePath {
+                node_id: self.node_id.to_string(),
+                workspace_path: workspace_path.display().to_string(),
+                allowed: allowed
+                    .into_iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect(),
+            })
+        }
+    }
+
+    pub fn enforce_security_ceiling_on_permissions(&self, policy: &mut PermissionPolicyLayer) {
+        fn append_denies(dst: &mut Option<RuleSet<String>>, src: &Option<RuleSet<String>>) {
+            let Some(denies) = src.as_ref().and_then(|r| r.deny.as_ref()) else {
+                return;
+            };
+            let rs = dst.get_or_insert_with(RuleSet::default);
+            let out = rs.deny.get_or_insert_with(Vec::new);
+            for d in denies {
+                if !out.contains(d) {
+                    out.push(d.clone());
+                }
+            }
+        }
+        append_denies(&mut policy.file_read, &self.default_permissions.file_read);
+        append_denies(&mut policy.file_write, &self.default_permissions.file_write);
+        append_denies(
+            &mut policy.command_work_dir,
+            &self.default_permissions.command_work_dir,
+        );
+        append_denies(&mut policy.http_hosts, &self.default_permissions.http_hosts);
+        if self.default_permissions.deny_on_ask == Some(true)
+            || (self.is_supervised_parallel_child()
+                && self.parallel.security.enforce_deny_on_ask == Some(true))
+        {
+            policy.deny_on_ask = Some(true);
+        }
+    }
 }

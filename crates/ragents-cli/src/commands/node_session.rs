@@ -1,8 +1,7 @@
 use crate::args::{Commands, ModelSubcommand, NodeSubcommand, SessionSubcommand};
 use crate::helpers::{
-    build_scheduling_mode, parse_kv_pairs, parse_local_dev_extensions,
-    parse_session_extension_overrides, parse_session_sources, parse_taints, parse_tolerations,
-    watch_activation_to_completion,
+    build_scheduling_mode, parse_kv_pairs, parse_session_extension_overrides,
+    parse_session_sources, parse_taints, parse_tolerations, watch_activation_to_completion,
 };
 use anyhow::{anyhow, Result};
 use futures::StreamExt;
@@ -31,7 +30,7 @@ pub(super) async fn run_node_or_session_command(
                         n.status.phase,
                         n.status.active_runners,
                         n.status.max_concurrent_runners,
-                        n.metadata.labels,
+                        n.status.effective_labels,
                         taints_str.join(","),
                         n.status.supported_models
                     );
@@ -70,7 +69,7 @@ pub(super) async fn run_node_or_session_command(
                             .get_node(&nid)
                             .await?
                             .ok_or_else(|| anyhow!("Node '{node_id}' not found"))?;
-                        let mut merged = existing_node.spec.taints;
+                        let mut merged = existing_node.mut_spec.taints;
                         if !remove_keys.is_empty() {
                             merged.retain(|t| !remove_keys.iter().any(|k| k == &t.key));
                         }
@@ -90,8 +89,11 @@ pub(super) async fn run_node_or_session_command(
                 let updated = client
                     .patch_node(
                         &nid,
-                        PatchNodeSpecRequest {
-                            taints: Some(new_taints),
+                        PatchNodeRequest {
+                            mut_spec: Some(NodeMutSpecPatch {
+                                taints: Some(new_taints),
+                                ..Default::default()
+                            }),
                             ..Default::default()
                         },
                     )
@@ -125,14 +127,12 @@ pub(super) async fn run_node_or_session_command(
                 model,
                 system_prompt,
                 extensions,
-                dev_extensions,
                 sources,
                 prompt,
                 wait,
             } => {
                 let scheduling = build_scheduling_mode(node, workdir, floating, &node_selectors)?;
                 let parsed_exts = parse_session_extension_overrides(&extensions)?;
-                let parsed_devs = parse_local_dev_extensions(&dev_extensions)?;
                 let parsed_sources = parse_session_sources(&sources)?;
                 let parsed_tols = parse_tolerations(&tolerations)?;
                 let parsed_labels = parse_kv_pairs(&labels, "--label")?;
@@ -144,19 +144,24 @@ pub(super) async fn run_node_or_session_command(
                 let created = client
                     .create_session(CreateSessionRequest {
                         session_id: id.map(SessionId::new),
-                        labels: parsed_labels,
+                        metadata: CreateMetadata {
+                            labels: parsed_labels,
+                            ..Default::default()
+                        },
                         spec: SessionSpec {
                             scheduling,
                             sources: parsed_sources,
                             producer: None,
+                        },
+                        mut_spec: SessionMutSpec {
                             desired_phase: DesiredSessionPhase::Open,
+                            bound_node_id: None,
                             system_prompt,
                             model: model.map(ModelRequestSpec::new),
                             extensions: parsed_exts,
                             permissions: perms,
                             extra_tmp_dirs: vec![],
                             tolerations: parsed_tols,
-                            local_dev_extensions: parsed_devs,
                         },
                         initial_message: prompt.map(|p| EnqueueSessionMessageRequest {
                             content: vec![openresponses_rust::MessageContent::InputText {
@@ -175,7 +180,7 @@ pub(super) async fn run_node_or_session_command(
                 if let Some(act_id) = created.spawned_activation_id {
                     println!("Submitted initial activation: {act_id}");
                     if wait {
-                        watch_activation_to_completion(&client, &sess_id, &act_id).await?;
+                        watch_activation_to_completion(client, &sess_id, &act_id).await?;
                     }
                 } else if let Some(msg_id) = created.initial_message_id {
                     println!("Enqueued initial message id={msg_id}");
@@ -245,7 +250,7 @@ pub(super) async fn run_node_or_session_command(
                             .get_session(&sid)
                             .await?
                             .ok_or_else(|| anyhow!("Session '{session_id}' not found"))?;
-                        let mut p = existing.spec.permissions;
+                        let mut p = existing.mut_spec.permissions;
                         p.deny_on_ask = Some(flag);
                         Some(p)
                     }
@@ -254,13 +259,16 @@ pub(super) async fn run_node_or_session_command(
                 let updated = client
                     .patch_session(
                         &sid,
-                        PatchSessionSpecRequest {
-                            desired_phase: phase.map(Into::into),
-                            system_prompt,
-                            model: model.map(ModelRequestSpec::new),
-                            permissions: patched_perms,
-                            tolerations: parsed_tols,
-                            ..Default::default()
+                        PatchSessionRequest {
+                            metadata: None,
+                            mut_spec: Some(SessionMutSpecPatch {
+                                desired_phase: phase.map(Into::into),
+                                system_prompt: system_prompt.map(Some),
+                                model: model.map(|m| Some(ModelRequestSpec::new(m))),
+                                permissions: patched_perms,
+                                tolerations: parsed_tols,
+                                ..Default::default()
+                            }),
                         },
                     )
                     .await?;
@@ -280,7 +288,6 @@ pub(super) async fn run_node_or_session_command(
             model,
             system_prompt,
             extensions,
-            dev_extensions,
             wait,
             prompt,
         } => {
@@ -308,7 +315,6 @@ pub(super) async fn run_node_or_session_command(
             } else {
                 let scheduling = build_scheduling_mode(node, workdir, floating, &node_selectors)?;
                 let parsed_exts = parse_session_extension_overrides(&extensions)?;
-                let parsed_devs = parse_local_dev_extensions(&dev_extensions)?;
                 let parsed_tols = parse_tolerations(&tolerations)?;
                 let parsed_labels = parse_kv_pairs(&labels, "--label")?;
                 let mut perms = PermissionPolicyLayer::default();
@@ -318,19 +324,24 @@ pub(super) async fn run_node_or_session_command(
                 let created = client
                     .create_session(CreateSessionRequest {
                         session_id: None,
-                        labels: parsed_labels,
+                        metadata: CreateMetadata {
+                            labels: parsed_labels,
+                            ..Default::default()
+                        },
                         spec: SessionSpec {
                             scheduling,
                             sources: vec![],
                             producer: None,
+                        },
+                        mut_spec: SessionMutSpec {
                             desired_phase: DesiredSessionPhase::Open,
+                            bound_node_id: None,
                             system_prompt,
                             model: model.map(ModelRequestSpec::new),
                             extensions: parsed_exts,
                             permissions: perms,
                             extra_tmp_dirs: vec![],
                             tolerations: parsed_tols,
-                            local_dev_extensions: parsed_devs,
                         },
                         initial_message: Some(EnqueueSessionMessageRequest {
                             content: vec![openresponses_rust::MessageContent::InputText {
@@ -354,7 +365,7 @@ pub(super) async fn run_node_or_session_command(
                 Some(a_id) => {
                     println!("session={sess_id} activation={a_id}");
                     if wait {
-                        watch_activation_to_completion(&client, &sess_id, &a_id).await?;
+                        watch_activation_to_completion(client, &sess_id, &a_id).await?;
                     }
                 }
                 None => {
@@ -407,7 +418,7 @@ pub(super) async fn run_node_or_session_command(
                 .await?;
             println!(
                 "Activation {} desired_phase={:?} status.phase={:?}",
-                act.metadata.id, act.spec.desired_phase, act.status.phase
+                act.metadata.id, act.mut_spec.desired_phase, act.status.phase
             );
             Ok(())
         }

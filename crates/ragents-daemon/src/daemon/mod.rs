@@ -37,6 +37,7 @@ pub(super) struct ActiveActivationControl {
 #[derive(Clone)]
 pub struct AgentDaemon {
     pub(super) config: Arc<DaemonConfig>,
+    pub(super) live_node: Arc<Mutex<Option<Node>>>,
     pub(super) discovered_models: Arc<Mutex<BTreeMap<String, LocalModelConfig>>>,
     pub(super) executor: Arc<dyn CoreExecutor>,
     pub(super) model_backend: Arc<dyn ModelBackend>,
@@ -64,6 +65,7 @@ impl AgentDaemon {
         );
         Self {
             config: Arc::new(config),
+            live_node: Arc::new(Mutex::new(None)),
             discovered_models: Arc::new(Mutex::new(BTreeMap::new())),
             executor,
             model_backend: Arc::new(OpenResponsesModelBackend),
@@ -119,11 +121,18 @@ impl AgentDaemon {
             .or_else(|| self.effective_supported_models().into_iter().next())
     }
 
-    pub fn sync_grants_from_node_spec(&self, node_spec: &NodeSpec) {
+    pub fn apply_live_node(&self, node: &Node) {
+        *self.live_node.lock().expect("live_node mutex poisoned") = Some(node.clone());
+        self.sync_grants_from_node(node);
+        self.extension_cache
+            .set_max_cached_versions(node.status.max_cached_extension_versions);
+    }
+
+    pub fn sync_grants_from_node(&self, node: &Node) {
         {
             let mut n_guard = self.node_grants.lock().expect("node_grants mutex poisoned");
             n_guard.clear();
-            for cap in policy_layer_to_capability_grants(&node_spec.effective_permissions()) {
+            for cap in policy_layer_to_capability_grants(&node.status.effective_permissions) {
                 if !n_guard.contains(&cap) {
                     n_guard.push(cap);
                 }
@@ -135,7 +144,7 @@ impl AgentDaemon {
                 .lock()
                 .expect("workspace_grants mutex poisoned");
             w_guard.clear();
-            for (ws_str, pol) in &node_spec.workspace_permissions {
+            for (ws_str, pol) in &node.mut_spec.workspace_permissions {
                 let raw_path = PathBuf::from(ws_str);
                 let canon_path = raw_path.canonicalize().unwrap_or_else(|_| raw_path.clone());
                 let grants = policy_layer_to_capability_grants(pol);
@@ -186,33 +195,30 @@ impl AgentDaemon {
         let os = std::env::consts::OS.to_string();
         let arch = std::env::consts::ARCH.to_string();
 
+        let disc = self
+            .discovered_models
+            .lock()
+            .expect("discovered_models mutex poisoned")
+            .clone();
         let NodeRegistrationReply {
             lease_ttl_ms,
-            node_spec: initial_node_spec,
+            node: initial_node,
             extension_revision,
             effective_interceptors,
             cluster_artifacts,
             ..
         } = tunnel
-            .register_node_full(
+            .register_node_with_spec(
                 self.config.node_id.clone(),
                 hostname,
                 os,
                 arch,
-                self.config.labels.clone(),
-                self.config.taints.clone(),
-                self.effective_supported_models(),
-                self.config.use_cluster_models,
-                self.effective_default_model(),
-                Some(self.config.default_system_prompt.clone()),
-                self.config.default_permissions.clone(),
+                self.config.to_node_spec(&disc),
                 self.extension_cache.statuses(),
-                self.config.effective_allowed_workspace_dir_strings(),
-                self.config.max_concurrent_runners,
                 Some(Vec::new()),
             )
             .await?;
-        self.sync_grants_from_node_spec(&initial_node_spec);
+        self.apply_live_node(&initial_node);
         self.extension_sync
             .apply_initial_sync(
                 self,
@@ -304,7 +310,7 @@ impl AgentDaemon {
                                 activation,
                                 lease_epoch,
                                 cluster_system_prompt,
-                                node_spec,
+                                node,
                                 cluster_default_model,
                                 cluster_model_provider,
                                 effective_extensions,
@@ -314,7 +320,7 @@ impl AgentDaemon {
                                     *activation,
                                     lease_epoch,
                                     cluster_system_prompt,
-                                    *node_spec,
+                                    *node,
                                     cluster_default_model,
                                     cluster_model_provider,
                                     effective_extensions,
@@ -338,6 +344,10 @@ impl AgentDaemon {
                                     artifacts,
                                     effective_interceptors,
                                 );
+                                false
+                            }
+                            Some(DaemonPushEvent::SyncNodeConfig { node }) => {
+                                daemon.apply_live_node(&node);
                                 false
                             }
                             Some(DaemonPushEvent::ReconcileActivation {
@@ -411,11 +421,17 @@ impl AgentDaemon {
                                 request,
                             }) => {
                                 let cfg_for_ext = daemon.config.clone();
+                                let live_node_snap = daemon
+                                    .live_node
+                                    .lock()
+                                    .expect("live_node mutex poisoned")
+                                    .clone();
                                 let cache_for_ext = daemon.extension_cache.clone();
                                 let tunnel_for_ext = tunnel.clone();
                                 tokio::spawn(async move {
                                     let resp = execute_node_extension_call(
                                         &cfg_for_ext,
+                                        live_node_snap.as_ref(),
                                         &cache_for_ext,
                                         request,
                                     )
@@ -506,28 +522,25 @@ impl AgentDaemon {
                                     .keys()
                                     .cloned()
                                     .collect();
+                                let disc = daemon
+                                    .discovered_models
+                                    .lock()
+                                    .expect("discovered_models mutex poisoned")
+                                    .clone();
                                 match new_tunnel
-                                    .register_node_full(
+                                    .register_node_with_spec(
                                         daemon.config.node_id.clone(),
                                         hostname,
                                         os,
                                         arch,
-                                        daemon.config.labels.clone(),
-                                        daemon.config.taints.clone(),
-                                        daemon.effective_supported_models(),
-                                        daemon.config.use_cluster_models,
-                                        daemon.effective_default_model(),
-                                        Some(daemon.config.default_system_prompt.clone()),
-                                        daemon.config.default_permissions.clone(),
+                                        daemon.config.to_node_spec(&disc),
                                         daemon.extension_cache.statuses(),
-                                        daemon.config.effective_allowed_workspace_dir_strings(),
-                                        daemon.config.max_concurrent_runners,
                                         Some(running_ids.clone()),
                                     )
                                     .await
                                 {
                                     Ok(reply) => {
-                                        daemon.sync_grants_from_node_spec(&reply.node_spec);
+                                        daemon.apply_live_node(&reply.node);
                                         let _ = daemon.extension_sync.enqueue_authoritative(
                                             reply.extension_revision,
                                             reply.cluster_artifacts,

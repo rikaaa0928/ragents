@@ -170,7 +170,7 @@ pub async fn connect_daemon_tunnel_with_token(
                     activation,
                     lease_epoch,
                     cluster_system_prompt,
-                    node_spec,
+                    node,
                     cluster_default_model,
                     cluster_model_provider,
                     effective_extensions,
@@ -180,7 +180,7 @@ pub async fn connect_daemon_tunnel_with_token(
                         activation,
                         lease_epoch,
                         cluster_system_prompt,
-                        node_spec,
+                        node,
                         cluster_default_model,
                         cluster_model_provider,
                         effective_extensions,
@@ -196,6 +196,9 @@ pub async fn connect_daemon_tunnel_with_token(
                         artifacts,
                         effective_interceptors,
                     });
+                }
+                ServerToDaemonMessage::SyncNodeConfig { node } => {
+                    let _ = push_tx.send(DaemonPushEvent::SyncNodeConfig { node });
                 }
                 ServerToDaemonMessage::ReconcileActivation {
                     session_id,

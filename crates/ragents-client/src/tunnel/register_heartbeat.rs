@@ -200,50 +200,46 @@ impl DaemonTunnelHandle {
         max_concurrent_runners: u32,
         running_activation_ids: Option<Vec<ActivationId>>,
     ) -> Result<(u64, ResourceVersion, NodeSpec, Option<String>), ClientError> {
+        let node_spec = NodeSpec {
+            labels,
+            node_prompt: default_system_prompt,
+            base_permissions: default_permissions,
+            base_taints: taints,
+            local_models,
+            local_default_model: default_model,
+            use_cluster_models,
+            max_concurrent_runners,
+            allowed_workspace_dirs,
+            ..Default::default()
+        };
         let reply = self
-            .register_node_full(
+            .register_node_with_spec(
                 node_id,
                 hostname,
                 os,
                 arch,
-                labels,
-                taints,
-                local_models,
-                use_cluster_models,
-                default_model,
-                default_system_prompt,
-                default_permissions,
+                node_spec,
                 installed_extensions,
-                allowed_workspace_dirs,
-                max_concurrent_runners,
                 running_activation_ids,
             )
             .await?;
         Ok((
             reply.lease_ttl_ms,
             reply.resource_version,
-            reply.node_spec,
+            reply.node.spec,
             reply.cluster_default_model,
         ))
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn register_node_full(
+    pub async fn register_node_with_spec(
         &self,
         node_id: NodeId,
         hostname: String,
         os: String,
         arch: String,
-        labels: BTreeMap<String, String>,
-        taints: Vec<Taint>,
-        local_models: Vec<String>,
-        use_cluster_models: bool,
-        default_model: Option<String>,
-        default_system_prompt: Option<String>,
-        default_permissions: PermissionPolicyLayer,
+        node_spec: NodeSpec,
         installed_extensions: Vec<NodeExtensionStatus>,
-        allowed_workspace_dirs: Vec<String>,
-        max_concurrent_runners: u32,
         running_activation_ids: Option<Vec<ActivationId>>,
     ) -> Result<NodeRegistrationReply, ClientError> {
         let request_id = format!("req_{}", Uuid::now_v7());
@@ -254,16 +250,8 @@ impl DaemonTunnelHandle {
                 hostname,
                 os,
                 arch,
-                labels,
-                taints,
-                local_models,
-                use_cluster_models,
-                default_model,
-                default_system_prompt,
-                default_permissions,
+                node_spec: Box::new(node_spec),
                 installed_extensions,
-                allowed_workspace_dirs,
-                max_concurrent_runners,
                 running_activation_ids,
             })
             .await?;
@@ -272,7 +260,7 @@ impl DaemonTunnelHandle {
             ServerToDaemonMessage::Registered {
                 lease_ttl_ms,
                 resource_version,
-                node_spec,
+                node,
                 cluster_default_model,
                 extension_revision,
                 effective_interceptors,
@@ -281,7 +269,7 @@ impl DaemonTunnelHandle {
             } => Ok(NodeRegistrationReply {
                 lease_ttl_ms,
                 resource_version,
-                node_spec,
+                node: *node,
                 cluster_default_model,
                 extension_revision,
                 effective_interceptors,

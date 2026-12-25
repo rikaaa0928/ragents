@@ -77,7 +77,7 @@ pub trait DaemonInterceptor: Send + Sync {
 
 `ragents-api-server` 在 `DispatchActivation` 时将三层配置（Cluster → Node → Session/Agent）合并为 `Vec<EffectiveExtensionSpec>`（携带锁定 `version`、`wasm_url`/`mirrors`、`sha256`、合并后的 `config`/`allowed_dirs`/`filter_env` 以及 `local:<ext>` 热调试路径）；`ragents-daemon` 的 `ExtensionCacheManager` 负责本地落盘解析与激活期保护：
 - **本地内容寻址缓存**：从 `wasm_url`/`mirrors` 下载并校验 `sha256`，写入 `<extensions_dir>/blobs/<sha256>.wasm`；每次激活通过 `ActivationExtensionGuard` 锁定活跃版本防止并发 GC 驱逐，保留激活/期望版本及每 ID 最多 `max_cached_extension_versions`（默认 `3`）个历史版本。
-- **本地热调试（`local:<ext>`）**：仅 `Pinned` 会话允许在 `local_dev_extensions` 中声明本地构建目录，跳过 `sha256` 与全局缓存直连加载。
+- **本地热调试（`local:<ext>`）**：仅允许挂在节点层 `NodeMutSpec.local_dev_extensions` 中声明本地构建目录，跳过 `sha256` 与全局缓存直连加载；`Session` 层无法添加新扩展路径，但可通过 `SessionExtensionOverride` 开关或覆盖节点 `local:<ext>` 的 `config_patch`。
 - **环境变量隔离（`filter_env`）**：收集已启用扩展声明的 `filter_env` 精确变量名与 `*` 通配模式，在启动 `ragents-core-worker` 及子进程前从环境剥离。
 
 ---

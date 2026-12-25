@@ -65,7 +65,7 @@ pub(crate) async fn handle_patch_session(
     State(state): State<ApiServerState>,
     headers: HeaderMap,
     Path(session_id): Path<String>,
-    Json(patch): Json<PatchSessionSpecRequest>,
+    Json(patch): Json<PatchSessionRequest>,
 ) -> Result<Json<Session>, ApiError> {
     let principal = state
         .extensions
@@ -299,7 +299,7 @@ pub(crate) async fn handle_patch_activation(
     State(state): State<ApiServerState>,
     headers: HeaderMap,
     Path(activation_id): Path<String>,
-    Json(patch): Json<PatchActivationSpecRequest>,
+    Json(patch): Json<PatchActivationRequest>,
 ) -> Result<Json<Activation>, ApiError> {
     let principal = state
         .extensions
