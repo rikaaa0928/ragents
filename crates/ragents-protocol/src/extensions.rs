@@ -160,6 +160,8 @@ pub struct ModelResponseInterceptInput {
     pub activation_id: ActivationId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<TurnId>,
+    #[serde(default)]
+    pub session_labels: BTreeMap<String, String>,
     pub model_id: String,
     #[serde(default)]
     pub duration_ms: u64,
@@ -185,6 +187,8 @@ pub struct PermissionInterceptInput {
     pub node_id: NodeId,
     pub session_id: SessionId,
     pub activation_id: ActivationId,
+    #[serde(default)]
+    pub session_labels: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extension_id: Option<String>,
     pub capability: CapabilityRequest,

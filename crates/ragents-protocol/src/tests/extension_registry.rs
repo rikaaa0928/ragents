@@ -344,3 +344,126 @@ fn test_extension_repo_allow_and_deny_filter_matching_and_validation() {
     assert!(!raw_open.contains("\"allow\""));
     assert!(!raw_open.contains("\"deny\""));
 }
+
+#[test]
+fn test_cluster_status_merge_and_interceptor_session_labels_default() {
+    let spec = ClusterSpec {
+        system_prompt: "Base sys".to_string(),
+        auto_discover_models: true,
+        default_model: Some("spec-model".to_string()),
+        providers: vec![ClusterProviderSpec {
+            name: Some("rosetta".to_string()),
+            base_url: "http://127.0.0.1:4000".to_string(),
+            has_api_key: true,
+            default_temperature: Some(0.2),
+            default_max_output_tokens: Some(4096),
+        }],
+        models: BTreeMap::from([(
+            "spec-model".to_string(),
+            ClusterModelSpec {
+                base_url: "http://127.0.0.1:4000".to_string(),
+                has_api_key: true,
+                default_temperature: Some(0.1),
+                default_max_output_tokens: Some(2048),
+            },
+        )]),
+        ..Default::default()
+    };
+    let mut mut_models = BTreeMap::new();
+    mut_models.insert(
+        "disc-hidden".to_string(),
+        ClusterModelMutSpec {
+            enabled: Some(false),
+            ..Default::default()
+        },
+    );
+    mut_models.insert(
+        "custom-model".to_string(),
+        ClusterModelMutSpec {
+            provider: Some("rosetta".to_string()),
+            default_temperature: Some(0.8),
+            ..Default::default()
+        },
+    );
+    let mut_spec = ClusterMutSpec {
+        system_prompt: Some("Hot sys".to_string()),
+        default_model: Some("custom-model".to_string()),
+        models: Some(mut_models),
+        ..Default::default()
+    };
+    let mut status = ClusterStatus::default();
+    status.apply_merged_config(
+        &spec,
+        &mut_spec,
+        &[DiscoveredClusterModelHint {
+            id: "disc-hidden".to_string(),
+            provider_name: Some("rosetta".to_string()),
+            base_url: "http://127.0.0.1:4000".to_string(),
+            has_api_key: true,
+            default_temperature: Some(0.2),
+            default_max_output_tokens: Some(4096),
+            capabilities: vec![],
+            owned_by: None,
+        }],
+        false,
+    );
+    assert_eq!(status.effective_system_prompt, "Hot sys");
+    assert_eq!(
+        status.effective_default_model.as_deref(),
+        Some("custom-model")
+    );
+    assert_eq!(
+        status.active_model_ids(),
+        vec!["custom-model", "spec-model"]
+    );
+    let custom = &status.effective_models["custom-model"];
+    assert_eq!(custom.origin, ClusterModelOrigin::MutSpec);
+    assert_eq!(custom.base_url, "http://127.0.0.1:4000");
+    assert_eq!(custom.default_temperature, Some(0.8));
+    assert_eq!(custom.default_max_output_tokens, Some(4096));
+
+    // Interceptor payloads default session_labels to empty when omitted
+    let resp_input: ModelResponseInterceptInput = serde_json::from_value(serde_json::json!({
+        "node_id": "n1",
+        "session_id": "s1",
+        "activation_id": "a1",
+        "turn_id": "t1",
+        "model_id": "m1",
+        "duration_ms": 10,
+        "response": {
+            "id": "r1",
+            "object": "response",
+            "created_at": 1700000000,
+            "status": "completed",
+            "model": "m1",
+            "output": [],
+            "tools": [],
+            "tool_choice": "auto",
+            "truncation": "disabled",
+            "parallel_tool_calls": true,
+            "text": { "format": { "type": "text" } },
+            "top_p": 1.0,
+            "presence_penalty": 0.0,
+            "frequency_penalty": 0.0,
+            "top_logprobs": 0,
+            "temperature": 1.0,
+            "store": false,
+            "background": false,
+            "service_tier": "default",
+            "metadata": {}
+        }
+    }))
+    .unwrap();
+    assert!(resp_input.session_labels.is_empty());
+
+    let perm_input: PermissionInterceptInput = serde_json::from_value(serde_json::json!({
+        "node_id": "n1",
+        "session_id": "s1",
+        "activation_id": "a1",
+        "capability": { "type": "file_read", "path": "/tmp/a" },
+        "reason": "test",
+        "workspace_root": "/tmp"
+    }))
+    .unwrap();
+    assert!(perm_input.session_labels.is_empty());
+}

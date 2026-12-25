@@ -27,7 +27,15 @@
 
 ## 2. 闭合资源原语模型
 
-`ragents` 控制面收敛为 6 个闭合核心原语，不引入 CRD；长生命周期资源（`Node`、`Session`、`Activation`）严格采用四段式 `snake_case` 结构 `{ metadata, spec, mut_spec, status }`：
+`ragents` 控制面收敛为闭合核心原语，不引入 CRD；长生命周期资源（`Cluster`、`Node`、`Session`、`Activation`）严格采用四段式 `snake_case` 结构 `{ metadata, spec, mut_spec, status }`：
+
+### 2.0 `Cluster`（集群单例，固定 ID `"cluster"`）
+- **`ClusterSpec`（`apiserver.toml` / 环境变量启动基线，绝对不可 `PATCH`；重启自动全量刷新，`api_key` / `api_key_env` / `extra_headers` 等凭证绝不入库也不返回）**：
+  - `system_prompt`、`auto_discover_models`、`default_model`、`providers: Vec<ClusterProviderSpec>`（含 `name?`, `base_url`, `has_api_key`, `default_temperature?`, `default_max_output_tokens?`）、`models: BTreeMap<String, ClusterModelSpec>`、`lease_ttl_ms`、`repositories: Vec<ExtensionRepoEntry>`、`extensions: Vec<ClusterExtensionSpec>`、`interceptors: Vec<ClusterInterceptorSpec>`
+- **`ClusterMutSpec`（控制面唯一可 `PATCH` 热更新的集群覆盖，跨 `apiserver` 重启保留；各字段支持 `Option<Option<T>>` 全量清空回退 `spec`）**：
+  - `system_prompt: Option<String>`、`auto_discover_models: Option<bool>`、`default_model: Option<String>`、`models: Option<BTreeMap<String, ClusterModelMutSpec>>`（支持按 `provider` 复用不可变密钥/改参数/加别名/设 `enabled: false` 屏蔽模型）、`repositories`、`extensions`、`interceptors`（首次通过 `ragents ext` API 修改时按整段 Copy-on-First-Mutate 从当前 `spec` 复制到 `mut_spec` 脱离 `spec`，`PATCH` 传 `null` 即清空回退 `spec`）
+- **`ClusterStatus`（运行态观测 + `spec` 与 `mut_spec` 合并生效视图）**：
+  - `effective_system_prompt`、`effective_auto_discover_models`、`effective_default_model`、`effective_models: BTreeMap<String, ClusterModelEffectiveSpec>`、`discovered_models`、`last_models_refreshed_at`、`last_models_error`、`effective_repositories`、`effective_extensions`、`effective_interceptors`、`extension_revision`、`ready_nodes`、`total_nodes`
 
 ### 2.1 `Node`（计算节点）
 - **`NodeSpec`（本地非涉密基线配置，对外不可 `PATCH`）**：

@@ -46,6 +46,7 @@ async fn test_cluster_model_catalog_discovery_node_merge_and_refresh() {
     });
 
     let apiserver_cfg = ApiserverConfig {
+        system_prompt: None,
         auto_discover_models: true,
         default_model: Some("cluster-alpha".to_string()),
         providers: vec![ApiserverProviderConfig {

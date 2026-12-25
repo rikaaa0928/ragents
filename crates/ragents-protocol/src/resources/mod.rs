@@ -1,4 +1,5 @@
 pub mod activation;
+pub mod cluster;
 pub mod extension_registry;
 pub mod node;
 pub mod policy;
@@ -8,6 +9,7 @@ pub mod session;
 pub mod taints;
 
 pub use activation::*;
+pub use cluster::*;
 pub use extension_registry::*;
 pub use node::*;
 pub use policy::*;
@@ -80,6 +82,8 @@ pub enum ProtocolValidationError {
     InvalidExtensionVersion(String),
     #[error("unknown extension: {0}")]
     UnknownExtension(String),
+    #[error("invalid cluster model configuration: {0}")]
+    InvalidClusterModel(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]

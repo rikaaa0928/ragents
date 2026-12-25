@@ -43,7 +43,8 @@
 
 | 表名 | 用途 | 关键字段 / 约束 |
 | :--- | :--- | :--- |
-| `store_meta` | 全局元数据键值 | `global_resource_version`、`cluster_system_prompt` |
+| `store_meta` | 全局元数据键值 | `global_resource_version`、`extension_revision`、`extensions_seed_hash` |
+| `cluster` | 集群单例四段式配置与状态 | `cluster_id='cluster'`、`spec_json`、`mut_spec_json`、`status_json`（脱敏不存密钥） |
 | `nodes` | 计算节点状态与租约 | `node_id (PK)`、`resource_version`、`spec_json`、`status_json`、`lease_expires_at` |
 | `sessions` | 会话声明与最新投影 | `session_id (PK)`、`generation`、`scheduling_mode`、`bound_node_id`、`labels_json`、`spec_json`、`status_json` |
 | `session_sources` | 会话派生血缘 | `(child_session_id, source_order)`、`source_kind`、`from_context_pos..=through_context_pos` |

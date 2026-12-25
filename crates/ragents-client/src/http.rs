@@ -71,6 +71,18 @@ impl RagentsClient {
         Ok(resp.json::<T>().await?)
     }
 
+    pub async fn get_cluster(&self) -> Result<Cluster, ClientError> {
+        let url = format!("{}/api/v1/cluster", self.base_url);
+        let resp = self.http.get(url).send().await?;
+        Self::parse_response(resp).await
+    }
+
+    pub async fn patch_cluster(&self, patch: PatchClusterRequest) -> Result<Cluster, ClientError> {
+        let url = format!("{}/api/v1/cluster", self.base_url);
+        let resp = self.http.patch(url).json(&patch).send().await?;
+        Self::parse_response(resp).await
+    }
+
     pub async fn list_nodes(&self) -> Result<Vec<Node>, ClientError> {
         let url = format!("{}/api/v1/nodes", self.base_url);
         let resp = self.http.get(url).send().await?;

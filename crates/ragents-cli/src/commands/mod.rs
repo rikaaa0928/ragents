@@ -1,3 +1,4 @@
+mod cluster;
 mod ext_cmd;
 mod node_session;
 mod server_and_parallel;
@@ -98,6 +99,7 @@ pub async fn run_cli(cli: Cli) -> Result<()> {
             )
             .await
         }
+        Commands::Cluster { cmd } => cluster::run_cluster_command(&client, cmd).await,
         Commands::Ext { cmd } => ext_cmd::run_ext_command(&client, cmd).await,
         Commands::InternalCoreWorker {
             ipc_addr,

@@ -10,13 +10,13 @@
    - 严禁编写任何增量迁移（`ALTER TABLE`）、数据回填 SQL、`#[serde(alias = "...")]` 或前后端旧字段回退推断逻辑。
    - 数据表或协议变更时直接修改主 DDL 与结构体定义，测试库不兼容时直接清理重建。
 2. **极简控制面与 `ragents` 核心零业务耦合**
-   - `ragents-apiserver` 仅对固定闭合核心原语（`Node`、`Session`、`SessionQueue`、`Activation`、`ItemBatch`、`SessionEvent`）做 SSOT，不引入 CRD/Admission，不依赖 `ragents-core`/Wasmtime，不转发 LLM 流式原始大载荷或任何二进制文件。
+   - `ragents-apiserver` 仅对固定闭合核心原语（`Cluster`、`Node`、`Session`、`SessionQueue`、`Activation`、`ItemBatch`、`SessionEvent`）做 SSOT，不引入 CRD/Admission，不依赖 `ragents-core`/Wasmtime，不转发 LLM 流式原始大载荷或任何二进制文件。
    - 严禁在 `ragents` 核心层（`protocol` / `apiserver` / `daemon` / `core`）硬编码聊天室、文件管理、特定模型内置工具名（如 `"web_search"`）或“禁言”等业务概念；业务限制统一通过 `QueueToolPolicy` 表达，业务数据直连由 `.wasm` 插件通过 `wasi:http` 旁路请求上层服务（如 `ragents-chat`）。
 3. **四段式资源模型、`snake_case` 规范、两层 SSOT、声明式扩展仓库与双队列执行语义**
-   - 核心长生命周期资源（`Node`、`Session`、`Activation`）统一使用 `snake_case` 命名的四段式结构 `{ metadata, spec, mut_spec, status }`（高频 Append-Only 原语 `SessionQueueMessage`、`ItemBatch`、`SessionEventEnvelope` 保持轻量扁平不可变结构）：
+   - 核心长生命周期资源（`Cluster`、`Node`、`Session`、`Activation`）统一使用 `snake_case` 命名的四段式结构 `{ metadata, spec, mut_spec, status }`（高频 Append-Only 原语 `SessionQueueMessage`、`ItemBatch`、`SessionEventEnvelope` 保持轻量扁平不可变结构）：
      - `metadata`（`ObjectMeta`）：除 `labels` 与 `annotations` 对外可通过 `PATCH` 编辑外，`id` / `generation` / `resource_version` / `created_at` / `updated_at` 对外不可编辑。
-     - `spec`：对外不可编辑；创建时确定（`SessionSpec`、`ActivationSpec`）或由 Daemon 重启连接时同步更新（`NodeSpec` 同步 `daemon.toml` 本地非涉密配置）。
-     - `mut_spec`：对外唯一可 `PATCH` 编辑且支持热更新；其中 `NodeMutSpec` 按需覆盖或合并 `NodeSpec` 并通过隧道实时推送在线 Daemon；`CreateSessionRequest` 拆分为 `{ session_id?, metadata?, spec, mut_spec, initial_message? }`。
+     - `spec`：对外不可编辑；创建时确定（`SessionSpec`、`ActivationSpec`）或由启动/重连同步刷新（`ClusterSpec` 同步 `apiserver.toml`/环境变量、`NodeSpec` 同步 `daemon.toml` 本地非涉密配置）。
+     - `mut_spec`：对外唯一可 `PATCH` 编辑且支持热更新；其中 `ClusterMutSpec` 覆盖集群提示词/模型/扩展目录，`NodeMutSpec` 按需覆盖或合并 `NodeSpec` 并通过隧道实时推送在线 Daemon；`CreateSessionRequest` 拆分为 `{ session_id?, metadata?, spec, mut_spec, initial_message? }`。
      - `status`：对外不可编辑，包含运行态观测指标与内部多个不可变/可变配置（如 `spec` + `mut_spec`）合并后的最终生效版本（调度器与执行器均以最终合并结果为准）。
    - 集群/节点/会话级提示词、权限策略、4 层静态扩展仓库目录、三层合并覆盖（Cluster $\rightarrow$ Node $\rightarrow$ Session `SessionExtensionOverride { id, enabled?, config_patch? }`）及队列消息 `QueueToolPolicy` 以 `api-server` 为唯一事实源；节点凭据与本地内容寻址缓存 `extensions_dir/blobs/<sha256>.wasm` 由 `agent-daemon` 独享不上传；带 `"agent"` 角色的调用方禁止调用任何集群/节点/Session 写接口（直接返回 `403`）。
    - `Realtime` 实时队列在运行中 `Turn` 间隙批量排空并当场刷新工具集；`Pending` 等待队列按 FIFO 逐条出队开启独立 `Activation`，**绝不跨 `Activation` 继承工具配置**；`resume` 专用于中断/失败后无新消息续跑（禁止注入伪造用户文本）。

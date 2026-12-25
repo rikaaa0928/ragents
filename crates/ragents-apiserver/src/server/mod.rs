@@ -124,7 +124,7 @@ impl ApiServerState {
         lease_ttl_ms: u64,
         model_catalog: Arc<ClusterModelCatalog>,
     ) -> Self {
-        model_catalog.sync_into_store(&store);
+        model_catalog.sync_into_store_with_ttl(&store, lease_ttl_ms);
         let state = Self {
             store,
             lease_ttl_ms,
@@ -149,7 +149,7 @@ impl ApiServerState {
     }
 
     pub fn with_model_catalog(mut self, model_catalog: Arc<ClusterModelCatalog>) -> Self {
-        model_catalog.sync_into_store(&self.store);
+        model_catalog.sync_into_store_with_ttl(&self.store, self.lease_ttl_ms);
         self.model_catalog = model_catalog;
         self
     }
@@ -200,6 +200,7 @@ impl ApiServerState {
         let mut dispatch_rx = self.store.subscribe_dispatches();
         let peers_for_dispatch = self.daemon_peers.clone();
         let catalog_for_dispatch = self.model_catalog.clone();
+        let store_for_dispatch = self.store.clone();
         tokio::spawn(async move {
             while let Ok(ScheduledDispatch {
                 node_id,
@@ -217,8 +218,10 @@ impl ApiServerState {
                     .as_ref()
                     .map(|m| m.name.as_str())
                     .or_else(|| session.mut_spec.model.as_ref().map(|m| m.name.as_str()));
-                let cluster_default_model = catalog_for_dispatch.effective_default_model();
-                let cluster_model_provider = catalog_for_dispatch.resolve_provider(target_model);
+                let cluster_default_model = catalog_for_dispatch
+                    .effective_default_model_for_store(Some(&store_for_dispatch));
+                let cluster_model_provider = catalog_for_dispatch
+                    .resolve_provider_for_store(Some(&store_for_dispatch), target_model);
                 let maybe_tx = peers_for_dispatch
                     .lock()
                     .expect("peers mutex poisoned")
@@ -311,6 +314,10 @@ impl ApiServerState {
 
 pub fn build_router(state: ApiServerState) -> Router {
     Router::new()
+        .route(
+            "/api/v1/cluster",
+            get(http::handle_get_cluster).patch(http::handle_patch_cluster),
+        )
         .route("/api/v1/nodes", get(http::handle_list_nodes))
         .route("/api/v1/models", get(http::handle_list_models))
         .route("/api/v1/models/refresh", post(http::handle_refresh_models))

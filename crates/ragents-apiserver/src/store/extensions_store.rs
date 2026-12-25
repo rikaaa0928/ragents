@@ -1,5 +1,4 @@
 use super::{SqliteStore, StoreError};
-use chrono::Utc;
 use ragents_protocol::*;
 use rusqlite::{params, OptionalExtension, Transaction};
 use std::collections::BTreeSet;
@@ -27,68 +26,19 @@ impl SqliteStore {
         Ok(next)
     }
 
-    pub(crate) fn load_extension_repos_in_tx(
-        tx: &Transaction<'_>,
-    ) -> Result<Vec<ExtensionRepoEntry>, StoreError> {
-        let mut stmt = tx.prepare(
-            "SELECT name, index_url, enabled, allow_json, deny_json FROM cluster_extension_repos
-             ORDER BY sort_order ASC, name ASC",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            let enabled_i: i64 = r.get(2)?;
-            let allow_raw: String = r.get(3)?;
-            let deny_raw: String = r.get(4)?;
-            Ok((r.get(0)?, r.get(1)?, enabled_i != 0, allow_raw, deny_raw))
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            let (name, index_url, enabled, allow_raw, deny_raw) = row?;
-            let allow: Vec<String> = serde_json::from_str(&allow_raw)?;
-            let deny: Vec<String> = serde_json::from_str(&deny_raw)?;
-            out.push(ExtensionRepoEntry {
-                name,
-                index_url,
-                enabled,
-                allow,
-                deny,
-            });
-        }
-        Ok(out)
-    }
-
     pub(crate) fn load_cluster_extensions_in_tx(
         tx: &Transaction<'_>,
     ) -> Result<Vec<ClusterExtensionSpec>, StoreError> {
-        let mut stmt =
-            tx.prepare("SELECT spec_json FROM cluster_extensions ORDER BY canonical_id ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let spec: ClusterExtensionSpec = serde_json::from_str(&row?)?;
-            out.push(spec);
-        }
-        Ok(out)
-    }
-
-    pub(crate) fn load_cluster_interceptors_in_tx(
-        tx: &Transaction<'_>,
-    ) -> Result<Vec<ClusterInterceptorSpec>, StoreError> {
-        let mut stmt = tx.prepare("SELECT spec_json FROM cluster_interceptors ORDER BY id ASC")?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        let mut out = Vec::new();
-        for row in rows {
-            let spec: ClusterInterceptorSpec = serde_json::from_str(&row?)?;
-            out.push(spec);
-        }
-        Ok(out)
+        Ok(Self::load_cluster_in_tx(tx)?.status.effective_extensions)
     }
 
     pub(crate) fn collect_artifacts_for_node_in_tx(
         tx: &Transaction<'_>,
         node_mut_spec: &NodeMutSpec,
     ) -> Result<(Vec<ResolvedInterceptorSpec>, Vec<ResolvedExtensionArtifact>), StoreError> {
-        let cluster_exts = Self::load_cluster_extensions_in_tx(tx)?;
-        let cluster_interceptors = Self::load_cluster_interceptors_in_tx(tx)?;
+        let cluster = Self::load_cluster_in_tx(tx)?;
+        let cluster_exts = cluster.status.effective_extensions;
+        let cluster_interceptors = cluster.status.effective_interceptors;
         let effective_interceptors = merge_interceptors_for_node(
             &cluster_interceptors,
             &node_mut_spec.extra_interceptors,
@@ -149,29 +99,22 @@ impl SqliteStore {
     }
 
     pub fn get_cluster_extensions_snapshot(&self) -> Result<ClusterExtensionsSnapshot, StoreError> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
-        let revision = Self::load_extension_revision_in_tx(&tx)?;
-        let repositories = Self::load_extension_repos_in_tx(&tx)?;
-        let extensions = Self::load_cluster_extensions_in_tx(&tx)?;
-        let interceptors = Self::load_cluster_interceptors_in_tx(&tx)?;
-        tx.commit()?;
+        let cluster = self.get_cluster()?;
         Ok(ClusterExtensionsSnapshot {
-            revision,
-            repositories,
-            extensions,
-            interceptors,
+            revision: cluster.status.extension_revision,
+            repositories: cluster.status.effective_repositories,
+            extensions: cluster.status.effective_extensions,
+            interceptors: cluster.status.effective_interceptors,
         })
     }
 
     pub fn list_public_cluster_extensions(
         &self,
     ) -> Result<Vec<ClusterExtensionPublicInfo>, StoreError> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
-        let extensions = Self::load_cluster_extensions_in_tx(&tx)?;
-        tx.commit()?;
-        Ok(extensions
+        let cluster = self.get_cluster()?;
+        Ok(cluster
+            .status
+            .effective_extensions
             .into_iter()
             .map(|e| ClusterExtensionPublicInfo {
                 id: e.id,
@@ -185,11 +128,7 @@ impl SqliteStore {
     }
 
     pub fn list_extension_repos(&self) -> Result<Vec<ExtensionRepoEntry>, StoreError> {
-        let mut conn = self.conn.lock().expect("store mutex poisoned");
-        let tx = conn.transaction()?;
-        let repos = Self::load_extension_repos_in_tx(&tx)?;
-        tx.commit()?;
-        Ok(repos)
+        Ok(self.get_cluster()?.status.effective_repositories)
     }
 
     pub fn upsert_extension_repo(
@@ -197,40 +136,30 @@ impl SqliteStore {
         repo: ExtensionRepoEntry,
     ) -> Result<Vec<ExtensionRepoEntry>, StoreError> {
         repo.validate()?;
+        let runtime = self
+            .cluster_runtime
+            .read()
+            .expect("cluster_runtime rwlock poisoned")
+            .clone();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let now = Utc::now().to_rfc3339();
-        let next_order: i64 = tx
-            .query_row(
-                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM cluster_extension_repos",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        let allow_json = serde_json::to_string(&repo.allow)?;
-        let deny_json = serde_json::to_string(&repo.deny)?;
-        tx.execute(
-            "INSERT INTO cluster_extension_repos (name, index_url, enabled, allow_json, deny_json, sort_order, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(name) DO UPDATE SET
-                index_url = excluded.index_url,
-                enabled = excluded.enabled,
-                allow_json = excluded.allow_json,
-                deny_json = excluded.deny_json,
-                updated_at = excluded.updated_at",
-            params![
-                repo.name,
-                repo.index_url,
-                if repo.enabled { 1i64 } else { 0i64 },
-                allow_json,
-                deny_json,
-                next_order,
-                now
-            ],
-        )?;
-        let repos = Self::load_extension_repos_in_tx(&tx)?;
+        let mut cluster = Self::load_cluster_in_tx(&tx)?;
+        let mut repos = cluster
+            .mut_spec
+            .repositories
+            .take()
+            .unwrap_or_else(|| cluster.spec.repositories.clone());
+        if let Some(existing) = repos.iter_mut().find(|r| r.name == repo.name) {
+            *existing = repo;
+        } else {
+            repos.push(repo);
+        }
+        cluster.mut_spec.repositories = Some(repos);
+        cluster.metadata.generation = cluster.metadata.generation.next();
+        let _ = Self::recompute_cluster_status_in_tx(&tx, &mut cluster, &runtime)?;
+        Self::save_cluster_in_tx(&tx, &mut cluster)?;
         tx.commit()?;
-        Ok(repos)
+        Ok(cluster.status.effective_repositories)
     }
 
     pub fn rename_extension_repo(
@@ -249,51 +178,64 @@ impl SqliteStore {
         if old_name == new_name {
             return self.list_extension_repos();
         }
+        let runtime = self
+            .cluster_runtime
+            .read()
+            .expect("cluster_runtime rwlock poisoned")
+            .clone();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT index_url FROM cluster_extension_repos WHERE name = ?1",
-                params![old_name],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if existing.is_none() {
-            return Err(StoreError::NotFound(format!(
-                "extension repository '{old_name}'"
-            )));
-        }
-        let conflict: Option<String> = tx
-            .query_row(
-                "SELECT name FROM cluster_extension_repos WHERE name = ?1",
-                params![new_name],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if conflict.is_some() {
+        let mut cluster = Self::load_cluster_in_tx(&tx)?;
+        let mut repos = cluster
+            .mut_spec
+            .repositories
+            .take()
+            .unwrap_or_else(|| cluster.spec.repositories.clone());
+
+        if repos.iter().any(|r| r.name == new_name) {
             return Err(StoreError::Conflict(format!(
                 "extension repository '{new_name}' already exists"
             )));
         }
-        let now = Utc::now().to_rfc3339();
-        tx.execute(
-            "UPDATE cluster_extension_repos SET name = ?1, updated_at = ?2 WHERE name = ?3",
-            params![new_name, now, old_name],
-        )?;
-        let repos = Self::load_extension_repos_in_tx(&tx)?;
+        let Some(target) = repos.iter_mut().find(|r| r.name == old_name) else {
+            return Err(StoreError::NotFound(format!(
+                "extension repository '{old_name}'"
+            )));
+        };
+        target.name = new_name.to_string();
+        cluster.mut_spec.repositories = Some(repos);
+        cluster.metadata.generation = cluster.metadata.generation.next();
+        let _ = Self::recompute_cluster_status_in_tx(&tx, &mut cluster, &runtime)?;
+        Self::save_cluster_in_tx(&tx, &mut cluster)?;
         tx.commit()?;
-        Ok(repos)
+        Ok(cluster.status.effective_repositories)
     }
 
     pub fn delete_extension_repo(&self, name: &str) -> Result<bool, StoreError> {
+        let runtime = self
+            .cluster_runtime
+            .read()
+            .expect("cluster_runtime rwlock poisoned")
+            .clone();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let changed = tx.execute(
-            "DELETE FROM cluster_extension_repos WHERE name = ?1",
-            params![name],
-        )?;
+        let mut cluster = Self::load_cluster_in_tx(&tx)?;
+        let mut repos = cluster
+            .mut_spec
+            .repositories
+            .take()
+            .unwrap_or_else(|| cluster.spec.repositories.clone());
+        let before = repos.len();
+        repos.retain(|r| r.name != name);
+        let removed = repos.len() < before;
+        if removed {
+            cluster.mut_spec.repositories = Some(repos);
+            cluster.metadata.generation = cluster.metadata.generation.next();
+            let _ = Self::recompute_cluster_status_in_tx(&tx, &mut cluster, &runtime)?;
+            Self::save_cluster_in_tx(&tx, &mut cluster)?;
+        }
         tx.commit()?;
-        Ok(changed > 0)
+        Ok(removed)
     }
 
     pub fn import_repo_collection(
@@ -302,39 +244,36 @@ impl SqliteStore {
         replace: bool,
     ) -> Result<Vec<ExtensionRepoEntry>, StoreError> {
         collection.validate()?;
+        let runtime = self
+            .cluster_runtime
+            .read()
+            .expect("cluster_runtime rwlock poisoned")
+            .clone();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let now = Utc::now().to_rfc3339();
-        if replace {
-            tx.execute("DELETE FROM cluster_extension_repos", [])?;
+        let mut cluster = Self::load_cluster_in_tx(&tx)?;
+        let mut repos = if replace {
+            Vec::new()
+        } else {
+            cluster
+                .mut_spec
+                .repositories
+                .take()
+                .unwrap_or_else(|| cluster.spec.repositories.clone())
+        };
+        for repo in collection.repositories {
+            if let Some(existing) = repos.iter_mut().find(|r| r.name == repo.name) {
+                *existing = repo;
+            } else {
+                repos.push(repo);
+            }
         }
-        for (idx, repo) in collection.repositories.into_iter().enumerate() {
-            let allow_json = serde_json::to_string(&repo.allow)?;
-            let deny_json = serde_json::to_string(&repo.deny)?;
-            tx.execute(
-                "INSERT INTO cluster_extension_repos (name, index_url, enabled, allow_json, deny_json, sort_order, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-                 ON CONFLICT(name) DO UPDATE SET
-                    index_url = excluded.index_url,
-                    enabled = excluded.enabled,
-                    allow_json = excluded.allow_json,
-                    deny_json = excluded.deny_json,
-                    sort_order = excluded.sort_order,
-                    updated_at = excluded.updated_at",
-                params![
-                    repo.name,
-                    repo.index_url,
-                    if repo.enabled { 1i64 } else { 0i64 },
-                    allow_json,
-                    deny_json,
-                    idx as i64,
-                    now
-                ],
-            )?;
-        }
-        let repos = Self::load_extension_repos_in_tx(&tx)?;
+        cluster.mut_spec.repositories = Some(repos);
+        cluster.metadata.generation = cluster.metadata.generation.next();
+        let _ = Self::recompute_cluster_status_in_tx(&tx, &mut cluster, &runtime)?;
+        Self::save_cluster_in_tx(&tx, &mut cluster)?;
         tx.commit()?;
-        Ok(repos)
+        Ok(cluster.status.effective_repositories)
     }
 
     pub fn upsert_cluster_extension(
@@ -348,20 +287,32 @@ impl SqliteStore {
                 ),
             ));
         }
+        let runtime = self
+            .cluster_runtime
+            .read()
+            .expect("cluster_runtime rwlock poisoned")
+            .clone();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let now = Utc::now().to_rfc3339();
+        let mut cluster = Self::load_cluster_in_tx(&tx)?;
+        let mut exts = cluster
+            .mut_spec
+            .extensions
+            .take()
+            .unwrap_or_else(|| cluster.spec.extensions.clone());
         let canonical = spec.id.canonical_full();
-        let spec_json = serde_json::to_string(&spec)?;
-        tx.execute(
-            "INSERT INTO cluster_extensions (canonical_id, spec_json, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(canonical_id) DO UPDATE SET
-                spec_json = excluded.spec_json,
-                updated_at = excluded.updated_at",
-            params![canonical, spec_json, now],
-        )?;
+        if let Some(existing) = exts.iter_mut().find(|e| e.id.canonical_full() == canonical) {
+            *existing = spec.clone();
+        } else {
+            exts.push(spec.clone());
+            exts.sort_by_key(|a| a.id.canonical_full());
+        }
+        cluster.mut_spec.extensions = Some(exts);
+        cluster.metadata.generation = cluster.metadata.generation.next();
         let rev = Self::bump_extension_revision_in_tx(&tx)?;
+        let _ = Self::recompute_cluster_status_in_tx(&tx, &mut cluster, &runtime)?;
+        cluster.status.extension_revision = rev;
+        Self::save_cluster_in_tx(&tx, &mut cluster)?;
         tx.commit()?;
         Ok((spec, rev))
     }
@@ -371,63 +322,83 @@ impl SqliteStore {
         id: &CanonicalExtensionId,
         patch: PatchClusterExtensionRequest,
     ) -> Result<(ClusterExtensionSpec, u64), StoreError> {
+        let runtime = self
+            .cluster_runtime
+            .read()
+            .expect("cluster_runtime rwlock poisoned")
+            .clone();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
+        let mut cluster = Self::load_cluster_in_tx(&tx)?;
+        let mut exts = cluster
+            .mut_spec
+            .extensions
+            .take()
+            .unwrap_or_else(|| cluster.spec.extensions.clone());
         let canonical = id.canonical_full();
-        let raw: Option<String> = tx
-            .query_row(
-                "SELECT spec_json FROM cluster_extensions WHERE canonical_id = ?1",
-                params![canonical],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(raw_json) = raw else {
+        let Some(target) = exts.iter_mut().find(|e| e.id.canonical_full() == canonical) else {
             return Err(StoreError::NotFound(format!("cluster extension '{id}'")));
         };
-        let mut spec: ClusterExtensionSpec = serde_json::from_str(&raw_json)?;
         if let Some(en) = patch.enabled {
-            spec.enabled = en;
+            target.enabled = en;
         }
         if let Some(cfg) = patch.config {
-            spec.config = cfg;
+            target.config = cfg;
         }
         if let Some(cfg_patch) = patch.config_patch {
-            json_merge_patch(&mut spec.config, &cfg_patch);
+            json_merge_patch(&mut target.config, &cfg_patch);
         }
         if let Some(dirs) = patch.allowed_dirs {
-            spec.allowed_dirs = dirs;
+            target.allowed_dirs = dirs;
         }
         if let Some(env_pats) = patch.filter_env {
-            spec.filter_env = env_pats;
+            target.filter_env = env_pats;
         }
-        let now = Utc::now().to_rfc3339();
-        tx.execute(
-            "UPDATE cluster_extensions SET spec_json = ?1, updated_at = ?2 WHERE canonical_id = ?3",
-            params![serde_json::to_string(&spec)?, now, canonical],
-        )?;
+        let updated_spec = target.clone();
+        cluster.mut_spec.extensions = Some(exts);
+        cluster.metadata.generation = cluster.metadata.generation.next();
         let rev = Self::bump_extension_revision_in_tx(&tx)?;
+        let _ = Self::recompute_cluster_status_in_tx(&tx, &mut cluster, &runtime)?;
+        cluster.status.extension_revision = rev;
+        Self::save_cluster_in_tx(&tx, &mut cluster)?;
         tx.commit()?;
-        Ok((spec, rev))
+        Ok((updated_spec, rev))
     }
 
     pub fn delete_cluster_extension(
         &self,
         id: &CanonicalExtensionId,
     ) -> Result<(bool, u64), StoreError> {
+        let runtime = self
+            .cluster_runtime
+            .read()
+            .expect("cluster_runtime rwlock poisoned")
+            .clone();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
+        let mut cluster = Self::load_cluster_in_tx(&tx)?;
+        let mut exts = cluster
+            .mut_spec
+            .extensions
+            .take()
+            .unwrap_or_else(|| cluster.spec.extensions.clone());
         let canonical = id.canonical_full();
-        let changed = tx.execute(
-            "DELETE FROM cluster_extensions WHERE canonical_id = ?1",
-            params![canonical],
-        )?;
-        let rev = if changed > 0 {
-            Self::bump_extension_revision_in_tx(&tx)?
+        let before = exts.len();
+        exts.retain(|e| e.id.canonical_full() != canonical);
+        let removed = exts.len() < before;
+        let rev = if removed {
+            let rev = Self::bump_extension_revision_in_tx(&tx)?;
+            cluster.mut_spec.extensions = Some(exts);
+            cluster.metadata.generation = cluster.metadata.generation.next();
+            let _ = Self::recompute_cluster_status_in_tx(&tx, &mut cluster, &runtime)?;
+            cluster.status.extension_revision = rev;
+            Self::save_cluster_in_tx(&tx, &mut cluster)?;
+            rev
         } else {
             Self::load_extension_revision_in_tx(&tx)?
         };
         tx.commit()?;
-        Ok((changed > 0, rev))
+        Ok((removed, rev))
     }
 
     pub fn upsert_cluster_interceptor(
@@ -441,36 +412,65 @@ impl SqliteStore {
                 ),
             ));
         }
+        let runtime = self
+            .cluster_runtime
+            .read()
+            .expect("cluster_runtime rwlock poisoned")
+            .clone();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let now = Utc::now().to_rfc3339();
-        tx.execute(
-            "INSERT INTO cluster_interceptors (id, spec_json, updated_at)
-             VALUES (?1, ?2, ?3)
-             ON CONFLICT(id) DO UPDATE SET
-                spec_json = excluded.spec_json,
-                updated_at = excluded.updated_at",
-            params![spec.id, serde_json::to_string(&spec)?, now],
-        )?;
+        let mut cluster = Self::load_cluster_in_tx(&tx)?;
+        let mut ics = cluster
+            .mut_spec
+            .interceptors
+            .take()
+            .unwrap_or_else(|| cluster.spec.interceptors.clone());
+        if let Some(existing) = ics.iter_mut().find(|ic| ic.id == spec.id) {
+            *existing = spec.clone();
+        } else {
+            ics.push(spec.clone());
+            ics.sort_by(|a, b| a.id.cmp(&b.id));
+        }
+        cluster.mut_spec.interceptors = Some(ics);
+        cluster.metadata.generation = cluster.metadata.generation.next();
         let rev = Self::bump_extension_revision_in_tx(&tx)?;
+        let _ = Self::recompute_cluster_status_in_tx(&tx, &mut cluster, &runtime)?;
+        cluster.status.extension_revision = rev;
+        Self::save_cluster_in_tx(&tx, &mut cluster)?;
         tx.commit()?;
         Ok((spec, rev))
     }
 
     pub fn delete_cluster_interceptor(&self, id: &str) -> Result<(bool, u64), StoreError> {
+        let runtime = self
+            .cluster_runtime
+            .read()
+            .expect("cluster_runtime rwlock poisoned")
+            .clone();
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let changed = tx.execute(
-            "DELETE FROM cluster_interceptors WHERE id = ?1",
-            params![id],
-        )?;
-        let rev = if changed > 0 {
-            Self::bump_extension_revision_in_tx(&tx)?
+        let mut cluster = Self::load_cluster_in_tx(&tx)?;
+        let mut ics = cluster
+            .mut_spec
+            .interceptors
+            .take()
+            .unwrap_or_else(|| cluster.spec.interceptors.clone());
+        let before = ics.len();
+        ics.retain(|ic| ic.id != id);
+        let removed = ics.len() < before;
+        let rev = if removed {
+            let rev = Self::bump_extension_revision_in_tx(&tx)?;
+            cluster.mut_spec.interceptors = Some(ics);
+            cluster.metadata.generation = cluster.metadata.generation.next();
+            let _ = Self::recompute_cluster_status_in_tx(&tx, &mut cluster, &runtime)?;
+            cluster.status.extension_revision = rev;
+            Self::save_cluster_in_tx(&tx, &mut cluster)?;
+            rev
         } else {
             Self::load_extension_revision_in_tx(&tx)?
         };
         tx.commit()?;
-        Ok((changed > 0, rev))
+        Ok((removed, rev))
     }
 
     pub fn resolve_node_startup_extensions(

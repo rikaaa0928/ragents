@@ -69,17 +69,21 @@ where
     panic!("event stream ended before {target_act} completed");
 }
 
-async fn create_pinned_session(
+async fn create_pinned_session_with_labels(
     client: &RagentsClient,
     node_id: &str,
     ws: &std::path::Path,
     sid: &str,
     prompt: &str,
+    labels: BTreeMap<String, String>,
 ) -> ActivationId {
     client
         .create_session(CreateSessionRequest {
             session_id: Some(SessionId::new(sid)),
-            metadata: CreateMetadata::default(),
+            metadata: CreateMetadata {
+                labels,
+                ..Default::default()
+            },
             spec: SessionSpec {
                 scheduling: SchedulingMode::Pinned {
                     node_id: NodeId::new(node_id),
@@ -98,6 +102,16 @@ async fn create_pinned_session(
         .unwrap()
         .spawned_activation_id
         .unwrap()
+}
+
+async fn create_pinned_session(
+    client: &RagentsClient,
+    node_id: &str,
+    ws: &std::path::Path,
+    sid: &str,
+    prompt: &str,
+) -> ActivationId {
+    create_pinned_session_with_labels(client, node_id, ws, sid, prompt, BTreeMap::new()).await
 }
 
 #[tokio::test]
@@ -491,27 +505,32 @@ async fn test_node_interceptor_patch_and_evaluate_permission_hot_reload_without_
         return;
     }
 
+    let seen_perm_labels = Arc::new(Mutex::new(Vec::<BTreeMap<String, String>>::new()));
+    let seen_perm_labels_hook = seen_perm_labels.clone();
     let app = Router::new().route(
         "/perm",
-        post(|Json(inv): Json<ControlHookInvocation>| async move {
-            let mode = inv
-                .plugin_config
-                .get("mode")
-                .and_then(|v| v.as_str())
-                .unwrap_or("abstain");
-            let decision = match mode {
-                "allow" => PermissionInterceptOutcome::Allow {
-                    override_path: None,
-                },
-                "deny" => PermissionInterceptOutcome::Deny {
-                    reason: "blocked by hot-reloaded permission interceptor".to_string(),
-                },
-                _ => PermissionInterceptOutcome::Abstain,
-            };
-            Json(serde_json::json!({
-                "ok": true,
-                "output": decision,
-            }))
+        post(move |Json(inv): Json<ControlHookInvocation>| {
+            let hook_labels = seen_perm_labels_hook.clone();
+            async move {
+                let p_input: PermissionInterceptInput =
+                    serde_json::from_value(inv.payload).unwrap();
+                hook_labels.lock().unwrap().push(p_input.session_labels);
+                let mode = inv
+                    .plugin_config
+                    .get("mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("abstain");
+                let decision = match mode {
+                    "allow" => PermissionInterceptOutcome::Allow {
+                        override_path: None,
+                    },
+                    "deny" => PermissionInterceptOutcome::Deny {
+                        reason: "blocked by hot-reloaded permission interceptor".to_string(),
+                    },
+                    _ => PermissionInterceptOutcome::Abstain,
+                };
+                Json(serde_json::json!({ "ok": true, "output": decision }))
+            }
         }),
     );
     let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -655,12 +674,13 @@ async fn test_node_interceptor_patch_and_evaluate_permission_hot_reload_without_
         .await
         .unwrap();
 
-    let act1 = create_pinned_session(
+    let act1 = create_pinned_session_with_labels(
         &client,
         "node_perm_hr",
         &ws,
         "sess_perm_allow",
         "read outside",
+        BTreeMap::from([("env".to_string(), "sandbox".to_string())]),
     )
     .await;
     wait_for_activation_done(&mut watch, &act1).await;
@@ -760,6 +780,13 @@ async fn test_node_interceptor_patch_and_evaluate_permission_hot_reload_without_
     assert!(
         deny_out.contains("blocked by hot-reloaded permission interceptor"),
         "expected denied read reason, got: {deny_out}"
+    );
+    assert_eq!(
+        seen_perm_labels.lock().unwrap().first(),
+        Some(&BTreeMap::from([(
+            "env".to_string(),
+            "sandbox".to_string()
+        )]))
     );
 
     d_cancel.cancel();

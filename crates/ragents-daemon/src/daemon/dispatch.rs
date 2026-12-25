@@ -355,6 +355,7 @@ impl AgentDaemon {
                 node_id: daemon.config.node_id.clone(),
                 session_id: sess_id.clone(),
                 activation_id: act_id.clone(),
+                session_labels: session.metadata.labels.clone(),
                 lease_epoch,
                 workspace_root: workspace_root.clone(),
                 norm_workspace_key: norm_ws_key,

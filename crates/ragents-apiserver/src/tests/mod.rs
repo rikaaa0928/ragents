@@ -600,6 +600,7 @@ fn test_context_and_events_full_vs_view_mode_placeholders() {
     assert!(view_events_json.contains(&placeholder));
 }
 
+mod cluster_and_models;
 mod extensions_registry;
 mod models_and_nodes;
 mod permissions_and_taints;

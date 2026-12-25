@@ -10,9 +10,11 @@
 
 ## 1. HTTP 端点与 `RagentsHttpClient` 方法全集
 
-### 1.1 节点与集群模型目录
+### 1.1 集群单例、节点与模型目录
 | HTTP 方法与路径 | `RagentsHttpClient` 方法 | 请求体 / 查询参数 | 响应体 | 说明 |
 | :--- | :--- | :--- | :--- | :--- |
+| `GET /api/v1/cluster` | `get_cluster()` | 无 | `Cluster` | 读取集群四段式 `{ metadata, spec, mut_spec, status }`（凭证脱敏，绝不下发 `api_key`） |
+| `PATCH /api/v1/cluster` | `patch_cluster(&PatchClusterRequest)` | `{ metadata?, mut_spec? }`（`system_prompt?`, `auto_discover_models?`, `default_model?`, `models?`, `repositories?`, `extensions?`, `interceptors?`；传 `null` 重置回 `spec`） | `Cluster` | 热更新集群覆盖配置并实时刷新空闲会话提示词、节点模型与扩展同步（禁止 `"agent"` 调用） |
 | `GET /api/v1/nodes` | `list_nodes()` | 无 | `Vec<Node>` | 列出全部已注册节点及其能力、负载与实时租约状态 |
 | `GET /api/v1/nodes/{node_id}` | `get_node(node_id)` | 无 | `Node`（SDK 自动将 `404` 映射为 `Ok(None)`） | 查询单个节点详情 |
 | `PATCH /api/v1/nodes/{node_id}` | `patch_node(node_id, &PatchNodeRequest)` | `{ metadata?, mut_spec? }`（`unschedulable?`, `taints?`, `node_prompt_override?`, `granted_permissions?`, `workspace_permissions?`, `use_cluster_models?`, `default_model?`, `max_concurrent_runners?`, `max_turns?`, `max_tool_calls_per_turn?`, `allowed_workspace_dirs?`, `max_cached_extension_versions?`, `extra_extensions?`, `extension_overrides?`, `extra_interceptors?`, `interceptor_overrides?`, `local_dev_extensions?`） | `Node` | 控制面动态修改节点标签/注解或热更新可变配置并实时推送在线 Daemon |
@@ -65,7 +67,7 @@
 | `POST /api/v1/cluster/interceptors` | `upsert_cluster_interceptor(&UpsertClusterInterceptorRequest)` | `{ id, extension_id?, version_req?, wasm_url?, sha256?, webhook_endpoint?, hooks, priority?, ... }` | `ClusterInterceptorSpec` | 声明集群级 `DaemonInterceptor`（WASM / Webhook）并同步节点 |
 | `DELETE /api/v1/cluster/interceptors/{ic_id}` | `delete_cluster_interceptor(ic_id)` | 无 | `{ ok, deleted, revision }` | 删除集群级 `DaemonInterceptor` |
 
-> **鉴权角色隔离（`Agent` 只读约束）**：所有节点/集群/Session/Activation **写端点**（含 `POST /api/v1/models/refresh`、`PATCH`/`DELETE /api/v1/nodes/*`、`POST /api/v1/nodes/*/extensions/call`、`POST`/`PATCH`/`DELETE /api/v1/cluster/*`、`POST`/`PATCH /api/v1/sessions*`、队列入队/撤回、`resume`、`PATCH /api/v1/activations/*`、`stop_session_process` 等）以及敏感快照读取端点（`GET /api/v1/cluster/extensions`、`GET /api/v1/cluster/extensions/repositories`）在检测到调用方 `Principal.roles` 包含 `"agent"` 时一律直接返回 `403 Forbidden`。扩展调优统一由上层管理员/编排器通过 `CreateSession` / `PATCH /api/v1/sessions/{id}` 下发。
+> **鉴权角色隔离（`Agent` 只读约束）**：所有节点/集群/Session/Activation **写端点**（含 `PATCH /api/v1/cluster`、`POST /api/v1/models/refresh`、`PATCH`/`DELETE /api/v1/nodes/*`、`POST /api/v1/nodes/*/extensions/call`、`POST`/`PATCH`/`DELETE /api/v1/cluster/*`、`POST`/`PATCH /api/v1/sessions*`、队列入队/撤回、`resume`、`PATCH /api/v1/activations/*`、`stop_session_process` 等）以及敏感快照读取端点（`GET /api/v1/cluster/extensions`、`GET /api/v1/cluster/extensions/repositories`）在检测到调用方 `Principal.roles` 包含 `"agent"` 时一律直接返回 `403 Forbidden`。扩展调优统一由上层管理员/编排器通过 `CreateSession` / `PATCH /api/v1/sessions/{id}` 下发。
 
 ---
 

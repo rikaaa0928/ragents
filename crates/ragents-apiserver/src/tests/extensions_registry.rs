@@ -620,6 +620,7 @@ async fn test_seed_extensions_from_apiserver_config_and_interceptors() {
     let (_index_url, coll_url) = write_mock_registry_files(tmp.path());
 
     let cfg = ApiserverConfig {
+        system_prompt: None,
         auto_discover_models: false,
         default_model: Some("gpt-4.1".to_string()),
         providers: vec![],

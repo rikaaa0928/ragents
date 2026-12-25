@@ -11,7 +11,7 @@
 | `RAGENTS_SERVER_URL` | `cli` / `daemon` | `http://127.0.0.1:8080` | 连接 `ragents-apiserver` 的地址（可被 `--server` 或 `daemon.toml` 覆盖） |
 | `RAGENTS_AUTH_TOKEN` | `apiserver` / `daemon` / `cli` | 无 | 集群控制面静态 Bearer 鉴权 Token（可被 `--auth-token` 覆盖） |
 | `RAGENTS_APISERVER_CONFIG` | `apiserver` | 无 | `apiserver.toml` 配置文件路径（也可通过 `--config` 指定） |
-| `RAGENTS_SYSTEM_PROMPT` | `apiserver` / `up` | 无 | 初始化写入 `store_meta.cluster_system_prompt` 的集群全局提示词（`PromptParts` 第 1 段） |
+| `RAGENTS_SYSTEM_PROMPT` | `apiserver` / `up` | 无 | 写入 `ClusterSpec.system_prompt` 的集群全局提示词基线（`PromptParts` 第 1 段，可被 `ClusterMutSpec.system_prompt` 热覆盖） |
 | `RAGENTS_BASE_URL` | `apiserver` / `daemon` / `up` | 无（兜底本地 `127.0.0.1:8000/v1`） | OpenResponses 模型端点地址；在 `apiserver` 中支持逗号分隔多个提供商 URL |
 | `RAGENTS_API_KEY` | `apiserver` / `daemon` / `up` | `sk-placeholder` | 默认模型 API Key；**`SubprocessExecutor` 启动子进程时自动从环境剥离** |
 | `RAGENTS_MODEL` | `apiserver` / `daemon` / `up` | `gpt-4.1` | 集群或节点默认模型名 |

@@ -1,13 +1,12 @@
-use crate::models::{
-    ApiserverExtensionsConfig, ApiserverInstallExtensionConfig, ApiserverInstallInterceptorConfig,
-};
+use crate::config::{canonicalize_json, install_req_from_config, interceptor_req_from_config};
+pub use crate::config::{resolve_relative_source, validate_sha256_hex};
+use crate::models::ApiserverExtensionsConfig;
 use crate::store::{SqliteStore, StoreError};
 use ragents_protocol::*;
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::Duration;
 use thiserror::Error;
-use url::Url;
 
 #[derive(Debug, Error)]
 pub enum ExtensionCatalogError {
@@ -118,7 +117,7 @@ impl ClusterExtensionCatalog {
 
     async fn resolve_package_version_from_repos(
         &self,
-        store: &SqliteStore,
+        repos: &[ExtensionRepoEntry],
         id: &CanonicalExtensionId,
         version_req_str: Option<&str>,
     ) -> Result<(SemVer, RegistryPackageJson, RegistryPackageVersion, String), ExtensionCatalogError>
@@ -128,9 +127,8 @@ impl ClusterExtensionCatalog {
                 "cannot resolve 'local:' hot-debug extension from registry".to_string(),
             ));
         }
-        let repos = store.list_extension_repos()?;
         let repo = repos
-            .into_iter()
+            .iter()
             .find(|r| r.name == id.repo && r.enabled)
             .ok_or_else(|| {
                 ExtensionCatalogError::BadRequest(format!(
@@ -163,21 +161,21 @@ impl ClusterExtensionCatalog {
         };
         let (ver, ver_meta) = pkg.resolve(&req)?;
         let ver_meta_cloned = ver_meta.clone();
-        Ok((ver, pkg, ver_meta_cloned, repo.index_url))
+        Ok((ver, pkg, ver_meta_cloned, repo.index_url.clone()))
     }
 
-    pub async fn install_extension(
+    async fn resolve_extension_spec(
         &self,
-        store: &SqliteStore,
+        repos: &[ExtensionRepoEntry],
         req: InstallClusterExtensionRequest,
-    ) -> Result<InstallClusterExtensionResponse, ExtensionCatalogError> {
+    ) -> Result<(ClusterExtensionSpec, PermissionsHint), ExtensionCatalogError> {
         if req.id.is_local_dev() {
             return Err(ExtensionCatalogError::BadRequest(
                 "cannot install 'local:' extension into cluster catalog".to_string(),
             ));
         }
 
-        let (spec, hint) = if let Some(wasm_url) = req.wasm_url.clone() {
+        if let Some(wasm_url) = req.wasm_url.clone() {
             let sha = req.sha256.clone().ok_or_else(|| {
                 ExtensionCatalogError::BadRequest(
                     "direct wasm_url installation requires sha256".to_string(),
@@ -189,13 +187,12 @@ impl ClusterExtensionCatalog {
                 minor: 0,
                 patch: 0,
             });
-            let resolved_url = wasm_url;
             let spec = ClusterExtensionSpec {
                 id: req.id.clone(),
                 kind: ExtensionKind::SessionWasm,
                 version,
                 version_track: Some(version.to_string()),
-                wasm_url: resolved_url,
+                wasm_url,
                 mirrors: req.mirrors,
                 sha256: sha.to_ascii_lowercase(),
                 wit_version: req.wit_version.unwrap_or_else(|| "^1.0.0".to_string()),
@@ -204,7 +201,7 @@ impl ClusterExtensionCatalog {
                 allowed_dirs: req.allowed_dirs.unwrap_or_default(),
                 filter_env: req.filter_env.unwrap_or_default(),
             };
-            (spec, PermissionsHint::default())
+            Ok((spec, PermissionsHint::default()))
         } else {
             let track = req
                 .version_req
@@ -213,7 +210,7 @@ impl ClusterExtensionCatalog {
                 .transpose()?
                 .or_else(|| Some("latest".to_string()));
             let (ver, pkg, ver_meta, base_idx_url) = self
-                .resolve_package_version_from_repos(store, &req.id, req.version_req.as_deref())
+                .resolve_package_version_from_repos(repos, &req.id, req.version_req.as_deref())
                 .await?;
             if pkg.kind != ExtensionKind::SessionWasm {
                 return Err(ExtensionCatalogError::BadRequest(format!(
@@ -245,9 +242,17 @@ impl ClusterExtensionCatalog {
                 allowed_dirs: req.allowed_dirs.unwrap_or_default(),
                 filter_env: req.filter_env.unwrap_or_default(),
             };
-            (spec, ver_meta.security.permissions_hint.clone())
-        };
+            Ok((spec, ver_meta.security.permissions_hint.clone()))
+        }
+    }
 
+    pub async fn install_extension(
+        &self,
+        store: &SqliteStore,
+        req: InstallClusterExtensionRequest,
+    ) -> Result<InstallClusterExtensionResponse, ExtensionCatalogError> {
+        let repos = store.list_extension_repos()?;
+        let (spec, hint) = self.resolve_extension_spec(&repos, req).await?;
         let (saved, revision) = store.upsert_cluster_extension(spec)?;
         Ok(InstallClusterExtensionResponse {
             extension: saved,
@@ -343,11 +348,11 @@ impl ClusterExtensionCatalog {
         })
     }
 
-    pub async fn upsert_interceptor(
+    async fn resolve_interceptor_spec(
         &self,
-        store: &SqliteStore,
+        repos: &[ExtensionRepoEntry],
         req: UpsertClusterInterceptorRequest,
-    ) -> Result<(ClusterInterceptorSpec, u64), ExtensionCatalogError> {
+    ) -> Result<ClusterInterceptorSpec, ExtensionCatalogError> {
         if req.id.trim().is_empty() {
             return Err(ExtensionCatalogError::BadRequest(
                 "interceptor id cannot be empty".to_string(),
@@ -385,7 +390,7 @@ impl ClusterExtensionCatalog {
             }
         } else if let Some(ext_id) = req.extension_id {
             let (ver, pkg, ver_meta, base_idx_url) = self
-                .resolve_package_version_from_repos(store, &ext_id, req.version_req.as_deref())
+                .resolve_package_version_from_repos(repos, &ext_id, req.version_req.as_deref())
                 .await?;
             if pkg.kind != ExtensionKind::DaemonInterceptor {
                 return Err(ExtensionCatalogError::BadRequest(format!(
@@ -414,7 +419,7 @@ impl ClusterExtensionCatalog {
             ));
         };
 
-        let spec = ClusterInterceptorSpec {
+        Ok(ClusterInterceptorSpec {
             id: req.id,
             driver,
             hooks: req.hooks,
@@ -423,7 +428,16 @@ impl ClusterExtensionCatalog {
             fail_policy: req.fail_policy.unwrap_or_default(),
             enabled: req.enabled.unwrap_or(true),
             config: req.config.unwrap_or_else(|| serde_json::json!({})),
-        };
+        })
+    }
+
+    pub async fn upsert_interceptor(
+        &self,
+        store: &SqliteStore,
+        req: UpsertClusterInterceptorRequest,
+    ) -> Result<(ClusterInterceptorSpec, u64), ExtensionCatalogError> {
+        let repos = store.list_extension_repos()?;
+        let spec = self.resolve_interceptor_spec(&repos, req).await?;
         let (saved, rev) = store.upsert_cluster_interceptor(spec)?;
         Ok((saved, rev))
     }
@@ -433,97 +447,66 @@ impl ClusterExtensionCatalog {
         cfg: &ApiserverExtensionsConfig,
         store: &SqliteStore,
     ) -> Result<(), ExtensionCatalogError> {
-        if cfg.is_empty() {
-            return Ok(());
-        }
         let hash = config_seed_hash(cfg)?;
         if store.get_config_seed_hash()?.as_deref() == Some(hash.as_str()) {
             return Ok(());
         }
+        if cfg.is_empty() {
+            let _ = store.set_cluster_spec_extensions(Vec::new(), Vec::new(), Vec::new())?;
+            store.set_config_seed_hash(&hash)?;
+            return Ok(());
+        }
 
+        let mut spec_repos: Vec<ExtensionRepoEntry> = Vec::new();
         for coll_src in &cfg.repo_collections {
             let coll = self.fetch_collection(coll_src).await?;
-            store.import_repo_collection(coll, false)?;
+            for repo in coll.repositories {
+                if let Some(existing) = spec_repos.iter_mut().find(|r| r.name == repo.name) {
+                    *existing = repo;
+                } else {
+                    spec_repos.push(repo);
+                }
+            }
         }
         for repo in &cfg.repositories {
-            store.upsert_extension_repo(repo.clone())?;
+            repo.validate()?;
+            if let Some(existing) = spec_repos.iter_mut().find(|r| r.name == repo.name) {
+                *existing = repo.clone();
+            } else {
+                spec_repos.push(repo.clone());
+            }
         }
+
+        let mut spec_exts: Vec<ClusterExtensionSpec> = Vec::new();
         for ext_cfg in &cfg.install {
             let req = install_req_from_config(ext_cfg.clone());
-            self.install_extension(store, req).await?;
+            let (spec, _) = self.resolve_extension_spec(&spec_repos, req).await?;
+            if let Some(existing) = spec_exts
+                .iter_mut()
+                .find(|e| e.id.canonical_full() == spec.id.canonical_full())
+            {
+                *existing = spec;
+            } else {
+                spec_exts.push(spec);
+            }
         }
+        spec_exts.sort_by_key(|a| a.id.canonical_full());
+
+        let mut spec_ics: Vec<ClusterInterceptorSpec> = Vec::new();
         for ic_cfg in &cfg.interceptors {
             let req = interceptor_req_from_config(ic_cfg.clone());
-            self.upsert_interceptor(store, req).await?;
+            let spec = self.resolve_interceptor_spec(&spec_repos, req).await?;
+            if let Some(existing) = spec_ics.iter_mut().find(|i| i.id == spec.id) {
+                *existing = spec;
+            } else {
+                spec_ics.push(spec);
+            }
         }
+        spec_ics.sort_by(|a, b| a.id.cmp(&b.id));
 
+        let _ = store.set_cluster_spec_extensions(spec_repos, spec_exts, spec_ics)?;
         store.set_config_seed_hash(&hash)?;
         Ok(())
-    }
-}
-
-fn install_req_from_config(cfg: ApiserverInstallExtensionConfig) -> InstallClusterExtensionRequest {
-    let exact_ver = cfg.version.as_deref().and_then(|s| SemVer::parse(s).ok());
-    InstallClusterExtensionRequest {
-        id: cfg.id,
-        version_req: cfg.version,
-        wasm_url: cfg.wasm_url,
-        mirrors: cfg.mirrors,
-        sha256: cfg.sha256,
-        version: exact_ver,
-        wit_version: cfg.wit_version,
-        enabled: cfg.enabled,
-        config: cfg.config,
-        allowed_dirs: cfg.allowed_dirs,
-        filter_env: cfg.filter_env,
-    }
-}
-
-fn interceptor_req_from_config(
-    cfg: ApiserverInstallInterceptorConfig,
-) -> UpsertClusterInterceptorRequest {
-    let exact_ver = cfg.version.as_deref().and_then(|s| SemVer::parse(s).ok());
-    UpsertClusterInterceptorRequest {
-        id: cfg.id,
-        extension_id: cfg.extension_id,
-        version_req: cfg.version,
-        wasm_url: cfg.wasm_url,
-        mirrors: cfg.mirrors,
-        sha256: cfg.sha256,
-        version: exact_ver,
-        allowed_dirs: cfg.allowed_dirs,
-        webhook_endpoint: cfg.webhook_endpoint,
-        hooks: cfg.hooks,
-        priority: cfg.priority,
-        timeout_ms: cfg.timeout_ms,
-        fail_policy: cfg.fail_policy,
-        enabled: cfg.enabled,
-        config: cfg.config,
-    }
-}
-
-fn canonicalize_json(val: &serde_json::Value) -> String {
-    match val {
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
-            let parts: Vec<String> = entries
-                .into_iter()
-                .map(|(k, v)| {
-                    format!(
-                        "{}:{}",
-                        serde_json::to_string(k).unwrap_or_default(),
-                        canonicalize_json(v)
-                    )
-                })
-                .collect();
-            format!("{{{}}}", parts.join(","))
-        }
-        serde_json::Value::Array(arr) => {
-            let parts: Vec<String> = arr.iter().map(canonicalize_json).collect();
-            format!("[{}]", parts.join(","))
-        }
-        other => serde_json::to_string(other).unwrap_or_default(),
     }
 }
 
@@ -534,45 +517,4 @@ fn config_seed_hash(cfg: &ApiserverExtensionsConfig) -> Result<String, Extension
     let mut hasher = Sha256::new();
     hasher.update(canon.as_bytes());
     Ok(format!("{:x}", hasher.finalize()))
-}
-
-pub fn validate_sha256_hex(raw: &str) -> Result<(), ExtensionCatalogError> {
-    let trimmed = raw.trim();
-    if trimmed.len() != 64 || !trimmed.chars().all(|c| c.is_ascii_hexdigit()) {
-        return Err(ExtensionCatalogError::BadRequest(format!(
-            "invalid sha256 digest '{raw}' (expected 64 hex chars)"
-        )));
-    }
-    Ok(())
-}
-
-pub fn resolve_relative_source(
-    base_source: &str,
-    rel_or_abs: &str,
-) -> Result<String, ExtensionCatalogError> {
-    let trimmed = rel_or_abs.trim();
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("file://")
-    {
-        return Ok(trimmed.to_string());
-    }
-    if base_source.starts_with("http://") || base_source.starts_with("https://") {
-        let base_url = Url::parse(base_source).map_err(|e| {
-            ExtensionCatalogError::BadRequest(format!("invalid base URL '{base_source}': {e}"))
-        })?;
-        let joined = base_url.join(trimmed).map_err(|e| {
-            ExtensionCatalogError::BadRequest(format!(
-                "failed to resolve '{trimmed}' against '{base_source}': {e}"
-            ))
-        })?;
-        return Ok(joined.to_string());
-    }
-    let base_path = if let Some(rest) = base_source.strip_prefix("file://") {
-        Path::new(rest)
-    } else {
-        Path::new(base_source)
-    };
-    let parent = base_path.parent().unwrap_or_else(|| Path::new("."));
-    Ok(parent.join(trimmed).to_string_lossy().into_owned())
 }

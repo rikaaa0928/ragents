@@ -212,7 +212,9 @@ pub(crate) fn handle_daemon_message(
                         lease_ttl_ms: state.lease_ttl_ms,
                         resource_version: node.metadata.resource_version,
                         node: Box::new(node),
-                        cluster_default_model: state.model_catalog.effective_default_model(),
+                        cluster_default_model: state
+                            .model_catalog
+                            .effective_default_model_for_store(Some(&state.store)),
                         extension_revision,
                         effective_interceptors,
                         cluster_artifacts,
@@ -224,7 +226,10 @@ pub(crate) fn handle_daemon_message(
             }
         }
         DaemonToServerMessage::ResolveModelProvider { request_id, model } => {
-            match state.model_catalog.resolve_provider(model.as_deref()) {
+            match state
+                .model_catalog
+                .resolve_provider_for_store(Some(&state.store), model.as_deref())
+            {
                 Some(provider) => {
                     let _ = out_tx.send(ServerToDaemonMessage::ModelProviderReply {
                         request_id,

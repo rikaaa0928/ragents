@@ -33,6 +33,60 @@ pub struct CreateSessionResponse {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ClusterMutSpecPatch {
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub system_prompt: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub auto_discover_models: Option<Option<bool>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub default_model: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub models: Option<Option<BTreeMap<String, ClusterModelMutSpec>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub repositories: Option<Option<Vec<ExtensionRepoEntry>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub extensions: Option<Option<Vec<ClusterExtensionSpec>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::resources::double_option"
+    )]
+    pub interceptors: Option<Option<Vec<ClusterInterceptorSpec>>>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PatchClusterRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metadata: Option<MetadataPatch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mut_spec: Option<ClusterMutSpecPatch>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeMutSpecPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unschedulable: Option<bool>,

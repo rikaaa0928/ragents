@@ -523,6 +523,7 @@ impl ModelBackend for InterceptedModelBackend {
                 session_id: self.session_id.clone(),
                 activation_id: self.activation_id.clone(),
                 turn_id: turn_id.clone(),
+                session_labels: self.session_labels.clone(),
                 model_id: model_id.clone(),
                 duration_ms,
                 response: response.clone(),

@@ -1,10 +1,14 @@
 mod activations;
+mod cluster;
+mod cluster_validation;
 mod extensions_store;
 mod nodes;
 mod realtime;
 mod scheduler;
 mod schema;
 mod sessions;
+
+pub use cluster::{ClusterPatchEffects, ClusterRuntimeState};
 
 use chrono::{DateTime, Utc};
 use ragents_protocol::*;
@@ -150,6 +154,7 @@ pub struct ClusterModelSnapshot {
 pub struct SqliteStore {
     pub(crate) conn: Arc<Mutex<Connection>>,
     pub(crate) cluster_models: Arc<RwLock<ClusterModelSnapshot>>,
+    pub(crate) cluster_runtime: Arc<RwLock<ClusterRuntimeState>>,
     pub(crate) event_tx: broadcast::Sender<SessionEventEnvelope>,
     pub(crate) dispatch_tx: broadcast::Sender<ScheduledDispatch>,
     pub(crate) reconcile_tx: broadcast::Sender<ReconcileNotice>,
@@ -181,24 +186,15 @@ impl SqliteStore {
 
         Self::init_schema(&conn)?;
 
-        if let Ok(env_prompt) = std::env::var("RAGENTS_SYSTEM_PROMPT") {
-            let trimmed = env_prompt.trim();
-            if !trimmed.is_empty() {
-                let current: String = conn
-                    .query_row(
-                        "SELECT value FROM store_meta WHERE key = 'cluster_system_prompt'",
-                        [],
-                        |r| r.get(0),
-                    )
-                    .unwrap_or_default();
-                if current.trim().is_empty() {
-                    let _ = conn.execute(
-                        "UPDATE store_meta SET value = ?1 WHERE key = 'cluster_system_prompt'",
-                        params![trimmed],
-                    );
-                }
-            }
-        }
+        let initial_prompt = std::env::var("RAGENTS_SYSTEM_PROMPT")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let cluster = Self::ensure_cluster_row_exists(&conn, initial_prompt)?;
+        let initial_snap = ClusterModelSnapshot {
+            default_model: cluster.status.effective_default_model.clone(),
+            model_ids: cluster.status.active_model_ids(),
+        };
 
         let (event_tx, _) = broadcast::channel(4096);
         let (dispatch_tx, _) = broadcast::channel(1024);
@@ -206,7 +202,8 @@ impl SqliteStore {
 
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            cluster_models: Arc::new(RwLock::new(ClusterModelSnapshot::default())),
+            cluster_models: Arc::new(RwLock::new(initial_snap)),
+            cluster_runtime: Arc::new(RwLock::new(ClusterRuntimeState::default())),
             event_tx,
             dispatch_tx,
             reconcile_tx,
@@ -282,35 +279,21 @@ impl SqliteStore {
     pub(crate) fn load_cluster_system_prompt_in_tx(
         tx: &rusqlite::Transaction<'_>,
     ) -> Result<String, StoreError> {
-        let val: Option<String> = tx
-            .query_row(
-                "SELECT value FROM store_meta WHERE key = 'cluster_system_prompt'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(val.unwrap_or_default())
+        Ok(Self::load_cluster_in_tx(tx)?.status.effective_system_prompt)
     }
 
     pub fn get_cluster_system_prompt(&self) -> Result<String, StoreError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        let val: Option<String> = conn
-            .query_row(
-                "SELECT value FROM store_meta WHERE key = 'cluster_system_prompt'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(val.unwrap_or_default())
+        Ok(self.get_cluster()?.status.effective_system_prompt)
     }
 
     pub fn set_cluster_system_prompt(&self, prompt: &str) -> Result<(), StoreError> {
-        let conn = self.conn.lock().expect("store mutex poisoned");
-        conn.execute(
-            "INSERT INTO store_meta (key, value) VALUES ('cluster_system_prompt', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![prompt],
-        )?;
+        let _ = self.patch_cluster(PatchClusterRequest {
+            mut_spec: Some(ClusterMutSpecPatch {
+                system_prompt: Some(Some(prompt.to_string())),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })?;
         Ok(())
     }
 

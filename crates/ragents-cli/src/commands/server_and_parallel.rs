@@ -47,11 +47,12 @@ pub(super) async fn run_server_or_parallel_command(
                 None => ApiserverConfig::load_from_env(),
             };
             let catalog = Arc::new(ClusterModelCatalog::from_config(apiserver_cfg));
-            if let Err(err) = catalog.refresh(Some(&store)).await {
+            let state =
+                ApiServerState::new_with_catalog(store, DEFAULT_LEASE_TTL_MS, catalog.clone())
+                    .with_extensions(exts);
+            if let Err(err) = catalog.refresh(Some(&state.store)).await {
                 eprintln!("[ragents up] initial cluster model discovery warning: {err}");
             }
-            let state = ApiServerState::new_with_catalog(store, DEFAULT_LEASE_TTL_MS, catalog)
-                .with_extensions(exts);
             if let Err(err) = state.seed_extensions_from_config().await {
                 eprintln!("[ragents up] initial extension seeding warning: {err}");
             }
@@ -175,11 +176,11 @@ pub(super) async fn run_server_or_parallel_command(
                 None => ApiserverConfig::load_from_env(),
             };
             let catalog = Arc::new(ClusterModelCatalog::from_config(apiserver_cfg));
-            if let Err(err) = catalog.refresh(Some(&store)).await {
+            let state = ApiServerState::new_with_catalog(store, lease_ttl_ms, catalog.clone())
+                .with_extensions(exts);
+            if let Err(err) = catalog.refresh(Some(&state.store)).await {
                 eprintln!("[ragents apiserver] initial cluster model discovery warning: {err}");
             }
-            let state = ApiServerState::new_with_catalog(store, lease_ttl_ms, catalog)
-                .with_extensions(exts);
             if let Err(err) = state.seed_extensions_from_config().await {
                 eprintln!("[ragents apiserver] initial extension seeding warning: {err}");
             }

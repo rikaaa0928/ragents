@@ -317,6 +317,26 @@ pub(super) async fn run_ext_command(client: &RagentsClient, cmd: ExtSubcommand) 
             println!("{}", serde_json::to_string_pretty(&updated)?);
             Ok(())
         }
+        ExtSubcommand::Reset {
+            extensions,
+            repositories,
+            interceptors,
+        } => {
+            let reset_all = !extensions && !repositories && !interceptors;
+            let updated = client
+                .patch_cluster(PatchClusterRequest {
+                    metadata: None,
+                    mut_spec: Some(ClusterMutSpecPatch {
+                        extensions: (reset_all || extensions).then_some(None),
+                        repositories: (reset_all || repositories).then_some(None),
+                        interceptors: (reset_all || interceptors).then_some(None),
+                        ..Default::default()
+                    }),
+                })
+                .await?;
+            println!("{}", serde_json::to_string_pretty(&updated)?);
+            Ok(())
+        }
     }
 }
 

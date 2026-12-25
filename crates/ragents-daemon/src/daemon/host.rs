@@ -12,7 +12,7 @@ use ragents_core::{
     ProcessManager, ProcessNotificationSink, SandboxState,
 };
 use ragents_protocol::*;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
@@ -94,6 +94,7 @@ pub(crate) struct DaemonCoreHost {
     pub(crate) node_id: NodeId,
     pub(crate) session_id: SessionId,
     pub(crate) activation_id: ActivationId,
+    pub(crate) session_labels: BTreeMap<String, String>,
     pub(crate) lease_epoch: LeaseEpoch,
     pub(crate) workspace_root: PathBuf,
     pub(crate) norm_workspace_key: PathBuf,
@@ -487,6 +488,7 @@ impl CoreHost for DaemonCoreHost {
                 node_id: self.node_id.clone(),
                 session_id: self.session_id.clone(),
                 activation_id: self.activation_id.clone(),
+                session_labels: self.session_labels.clone(),
                 extension_id: extension_id.map(String::from),
                 capability: capability.clone(),
                 original_path: original_path.clone(),

@@ -197,39 +197,46 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub(crate) fn refresh_nodes_with_cluster_models_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        snap: &ClusterModelSnapshot,
+    ) -> Result<Vec<Node>, StoreError> {
+        let mut updated_nodes = Vec::new();
+        let nodes = Self::load_all_nodes_from_conn(tx)?;
+        for mut node in nodes {
+            if !node.status.use_cluster_models {
+                continue;
+            }
+            let prev_supported = node.status.supported_models.clone();
+            let prev_default = node.status.default_model.clone();
+            node.status.apply_merged_config(
+                &node.metadata,
+                &node.spec,
+                &node.mut_spec,
+                &snap.model_ids,
+                snap.default_model.as_deref(),
+            );
+            if node.status.supported_models != prev_supported
+                || node.status.default_model != prev_default
+            {
+                Self::save_node_in_tx(tx, &mut node)?;
+                updated_nodes.push(node);
+            }
+        }
+        Ok(updated_nodes)
+    }
+
     pub fn refresh_nodes_with_cluster_models(
         &self,
         snap: &ClusterModelSnapshot,
     ) -> Result<(Vec<ScheduledDispatch>, Vec<Node>), StoreError> {
         let mut events_to_publish = Vec::new();
-        let mut updated_nodes = Vec::new();
+        let updated_nodes;
         let dispatches;
         {
             let mut conn = self.conn.lock().expect("store mutex poisoned");
             let tx = conn.transaction()?;
-
-            let nodes = Self::load_all_nodes_from_conn(&tx)?;
-            for mut node in nodes {
-                if !node.status.use_cluster_models {
-                    continue;
-                }
-                let prev_supported = node.status.supported_models.clone();
-                let prev_default = node.status.default_model.clone();
-                node.status.apply_merged_config(
-                    &node.metadata,
-                    &node.spec,
-                    &node.mut_spec,
-                    &snap.model_ids,
-                    snap.default_model.as_deref(),
-                );
-                if node.status.supported_models != prev_supported
-                    || node.status.default_model != prev_default
-                {
-                    Self::save_node_in_tx(&tx, &mut node)?;
-                    updated_nodes.push(node);
-                }
-            }
-
+            updated_nodes = Self::refresh_nodes_with_cluster_models_in_tx(&tx, snap)?;
             dispatches = Self::schedule_pending_in_tx(&tx, &mut events_to_publish)?;
             tx.commit()?;
         }

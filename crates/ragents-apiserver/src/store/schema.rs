@@ -10,29 +10,19 @@ impl SqliteStore {
             );
 
             INSERT OR IGNORE INTO store_meta (key, value) VALUES ('global_resource_version', '0');
-            INSERT OR IGNORE INTO store_meta (key, value) VALUES ('cluster_system_prompt', '');
             INSERT OR IGNORE INTO store_meta (key, value) VALUES ('extension_revision', '0');
 
-            CREATE TABLE IF NOT EXISTS cluster_extension_repos (
-                name       TEXT PRIMARY KEY,
-                index_url  TEXT NOT NULL,
-                enabled    INTEGER NOT NULL DEFAULT 1,
-                allow_json TEXT NOT NULL DEFAULT '[]',
-                deny_json  TEXT NOT NULL DEFAULT '[]',
-                sort_order INTEGER NOT NULL DEFAULT 0,
-                updated_at TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS cluster_extensions (
-                canonical_id TEXT PRIMARY KEY,
-                spec_json    TEXT NOT NULL,
-                updated_at   TEXT NOT NULL
-            );
-
-            CREATE TABLE IF NOT EXISTS cluster_interceptors (
-                id         TEXT PRIMARY KEY,
-                spec_json  TEXT NOT NULL,
-                updated_at TEXT NOT NULL
+            CREATE TABLE IF NOT EXISTS cluster (
+                cluster_id       TEXT PRIMARY KEY,
+                generation       INTEGER NOT NULL DEFAULT 1,
+                resource_version INTEGER NOT NULL,
+                created_at       TEXT NOT NULL,
+                updated_at       TEXT NOT NULL,
+                labels_json      TEXT NOT NULL DEFAULT '{}',
+                annotations_json TEXT NOT NULL DEFAULT '{}',
+                spec_json        TEXT NOT NULL,
+                mut_spec_json    TEXT NOT NULL,
+                status_json      TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS nodes (

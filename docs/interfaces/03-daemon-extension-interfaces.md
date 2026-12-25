@@ -58,13 +58,13 @@ pub trait DaemonInterceptor: Send + Sync {
   - `reject { reason }`
 
 #### B. `after_model_response`
-- **输入 `ModelResponseInterceptInput`**：`node_id`、`session_id`、`activation_id`、`turn_id?`、`model_id`、`duration_ms`、`response: ResponseResource`。
+- **输入 `ModelResponseInterceptInput`**：`node_id`、`session_id`、`activation_id`、`turn_id?`、`session_labels`、`model_id`、`duration_ms`、`response: ResponseResource`。
 - **输出 `ModelResponseInterceptOutcome`**（tagged `"action"`）：
   - `continue { response?: ResponseResource }`
   - `reject { reason }`
 
 #### C. `evaluate_permission`
-- **输入 `PermissionInterceptInput`**：`node_id`、`session_id`、`activation_id`、`extension_id?`、`capability: CapabilityRequest`、`original_path?`、`reason?`、`workspace_root`。
+- **输入 `PermissionInterceptInput`**：`node_id`、`session_id`、`activation_id`、`session_labels`、`extension_id?`、`capability: CapabilityRequest`、`original_path?`、`reason?`、`workspace_root`。
 - **输出 `PermissionInterceptOutcome`**（tagged `"decision"`）：
   - `abstain`（交还标准策略层评估）
   - `allow { override_path? }`

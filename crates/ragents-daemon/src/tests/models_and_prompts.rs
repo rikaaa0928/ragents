@@ -607,6 +607,7 @@ async fn test_centralized_cluster_models_direct_invocation_and_local_override() 
         "rosetta-central".to_string(),
     );
     let apiserver_cfg = ApiserverConfig {
+        system_prompt: None,
         auto_discover_models: true,
         default_model: Some("cluster-pro".to_string()),
         providers: vec![ApiserverProviderConfig {

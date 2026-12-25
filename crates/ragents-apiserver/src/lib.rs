@@ -1,3 +1,4 @@
+pub mod config;
 pub mod extension_catalog;
 pub mod extensions;
 pub mod models;

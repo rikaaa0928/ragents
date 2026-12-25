@@ -13,6 +13,60 @@ use axum::{
 };
 use ragents_protocol::*;
 
+pub(crate) async fn handle_get_cluster(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+) -> Result<Json<Cluster>, ApiError> {
+    state
+        .extensions
+        .authenticate(AuthScope::ClientHttp, "GET", "/api/v1/cluster", &headers)
+        .await?;
+    Ok(Json(state.store.get_cluster()?))
+}
+
+pub(crate) async fn handle_patch_cluster(
+    State(state): State<ApiServerState>,
+    headers: HeaderMap,
+    Json(patch): Json<PatchClusterRequest>,
+) -> Result<Json<Cluster>, ApiError> {
+    let principal = state
+        .extensions
+        .authenticate(AuthScope::ClientHttp, "PATCH", "/api/v1/cluster", &headers)
+        .await?;
+    require_non_agent_principal(&principal)?;
+
+    let (mut cluster, effects) = state.store.patch_cluster(patch)?;
+    let mut updated_nodes = effects.updated_nodes;
+
+    if effects.auto_discover_changed {
+        if cluster.status.effective_auto_discover_models {
+            if let Ok((_, refreshed_nodes)) = state
+                .model_catalog
+                .refresh_with_updated_nodes(Some(&state.store))
+                .await
+            {
+                for n in refreshed_nodes {
+                    if !updated_nodes.iter().any(|u| u.metadata.id == n.metadata.id) {
+                        updated_nodes.push(n);
+                    }
+                }
+                cluster = state.store.get_cluster()?;
+            }
+        } else {
+            state.model_catalog.clear_discovered_cache();
+            state.store.clear_cluster_discovered();
+        }
+    }
+
+    for node in updated_nodes {
+        state.push_node_config(node);
+    }
+    if effects.ext_changed {
+        state.broadcast_extension_sync();
+    }
+    Ok(Json(cluster))
+}
+
 pub(crate) async fn handle_list_nodes(
     State(state): State<ApiServerState>,
     headers: HeaderMap,

@@ -329,6 +329,9 @@ async fn test_daemon_model_interceptor_mutates_params_headers_and_vendor_fields(
         std::path::PathBuf::from(format!("/tmp/ragents-ipc/ext_{}.sock", std::process::id()));
     let _ = std::fs::remove_file(&sock_path);
     let uds_listener = tokio::net::UnixListener::bind(&sock_path).unwrap();
+    let observed_response_labels: Arc<Mutex<Vec<BTreeMap<String, String>>>> =
+        Arc::new(Mutex::new(Vec::new()));
+    let captured_response_labels = observed_response_labels.clone();
     let sock_path_clone = sock_path.clone();
 
     tokio::spawn(async move {
@@ -365,6 +368,10 @@ async fn test_daemon_model_interceptor_mutates_params_headers_and_vendor_fields(
                     "after_model_response" => {
                         let mut input: ModelResponseInterceptInput =
                             serde_json::from_value(inv.payload).unwrap();
+                        captured_response_labels
+                            .lock()
+                            .unwrap()
+                            .push(input.session_labels.clone());
                         input.response.output = vec![Item::assistant_message(
                             "post-processed by after_model_response interceptor",
                         )];
@@ -434,7 +441,13 @@ async fn test_daemon_model_interceptor_mutates_params_headers_and_vendor_fields(
     let created = client
         .create_session(CreateSessionRequest {
             session_id: None,
-            metadata: CreateMetadata::default(),
+            metadata: CreateMetadata {
+                labels: BTreeMap::from([
+                    ("tenant".to_string(), "acme".to_string()),
+                    ("eval_suite".to_string(), "smoke".to_string()),
+                ]),
+                ..Default::default()
+            },
             spec: SessionSpec {
                 scheduling: SchedulingMode::Floating {
                     node_selector: BTreeMap::new(),
@@ -499,6 +512,13 @@ async fn test_daemon_model_interceptor_mutates_params_headers_and_vendor_fields(
         .and_then(|v| v.as_str())
         .unwrap_or_default()
         .starts_with("turn_"));
+    assert_eq!(
+        observed_response_labels.lock().unwrap().as_slice(),
+        &[BTreeMap::from([
+            ("eval_suite".to_string(), "smoke".to_string()),
+            ("tenant".to_string(), "acme".to_string()),
+        ])]
+    );
 
     let ctx = client.get_session_context(&sess_id).await.unwrap();
     let last_text = ragents_core::extract_item_text(ctx.effective_items.last().unwrap());

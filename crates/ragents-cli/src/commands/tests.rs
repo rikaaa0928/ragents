@@ -180,3 +180,56 @@ fn test_cli_ext_build_release_hosting_flags() {
     assert!(!copy_blobs);
     assert!(prune_unreferenced_blobs);
 }
+
+#[test]
+fn test_cli_cluster_and_ext_reset_flags() {
+    use crate::args::{ClusterSubcommand, Commands};
+
+    let cli = Cli::try_parse_from([
+        "ragents",
+        "cluster",
+        "patch",
+        "--system-prompt",
+        "Global v2",
+        "--default-model",
+        "gpt-5",
+        "--auto-discover-models",
+        "false",
+        "--reset-extensions",
+        "--label",
+        "tier=prod",
+    ])
+    .expect("parse cluster patch");
+    let Commands::Cluster {
+        cmd:
+            ClusterSubcommand::Patch {
+                system_prompt,
+                default_model,
+                auto_discover_models,
+                reset_extensions,
+                labels,
+                ..
+            },
+    } = cli.command
+    else {
+        panic!("expected Cluster Patch");
+    };
+    assert_eq!(system_prompt.as_deref(), Some("Global v2"));
+    assert_eq!(default_model.as_deref(), Some("gpt-5"));
+    assert_eq!(auto_discover_models, Some(false));
+    assert!(reset_extensions);
+    assert_eq!(labels, vec!["tier=prod"]);
+
+    let reset_cli = Cli::try_parse_from(["ragents", "ext", "reset", "--interceptors"])
+        .expect("parse ext reset");
+    assert!(matches!(
+        reset_cli.command,
+        Commands::Ext {
+            cmd: ExtSubcommand::Reset {
+                extensions: false,
+                repositories: false,
+                interceptors: true,
+            }
+        }
+    ));
+}
