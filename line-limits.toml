@@ -1,0 +1,37 @@
+# Hard and soft file line-count limits enforced by build.rs on compile/check/test.
+# Files default to "ordinary" unless matched by `test_paths` or `generated_paths`.
+
+extensions = [".rs", ".ts", ".tsx", ".js", ".jsx", ".css", ".py"]
+ignore_dirs = [".git", "target", "target-linux", "target-wasm", "node_modules", "dist", ".backups"]
+
+test_paths = [
+  "crates/ragents-protocol/src/tests",
+  "crates/ragents-core/src/tests",
+  "crates/ragents-apiserver/src/tests",
+  "crates/ragents-daemon/src/tests",
+  "crates/ragents-client/tests",
+  "crates/ragents-cli/src/commands/tests.rs",
+  "crates/ragents-cli/src/ext_scaffold_tests.rs",
+  "crates/ragents-cli/tests",
+  "extensions/compaction/src/tests.rs",
+  "extensions/image_viewer/src/tests.rs",
+  "extensions/shell/src/tests.rs",
+]
+
+generated_paths = []
+
+[rust]
+warn = 600
+error = 900
+
+[rust_test]
+warn = 800
+error = 1200
+
+[frontend]
+warn = 400
+error = 600
+
+[frontend_test]
+warn = 600
+error = 1000

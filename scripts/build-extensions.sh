@@ -30,6 +30,9 @@ is_selected() {
     esac
 }
 
+# 校验代码行数限制（通过 ragents-protocol/build.rs）
+cargo check --manifest-path "$project_dir/Cargo.toml" -p ragents-protocol --quiet
+
 # 校验传入的扩展名是否存在
 if [ -n "$filter" ]; then
     old_ifs="$IFS"
