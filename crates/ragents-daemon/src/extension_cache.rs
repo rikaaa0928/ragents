@@ -35,8 +35,8 @@ struct CacheState {
     entries: Vec<CachedExtensionVersion>,
     statuses: BTreeMap<String, NodeExtensionStatus>,
     desired_shas: HashSet<String>,
+    desired_artifacts: HashMap<String, ResolvedExtensionArtifact>,
     active_pin_counts: HashMap<String, usize>,
-    activation_pins: HashMap<ActivationId, Vec<String>>,
 }
 
 struct ExtensionCacheInner {
@@ -53,23 +53,24 @@ struct ExtensionCacheInner {
 /// concurrent `SyncClusterExtensions` + `gc_old_versions` runs.
 pub struct ActivationExtensionGuard {
     inner: Arc<ExtensionCacheInner>,
-    activation_id: ActivationId,
+    shas: Vec<String>,
 }
 
 impl Drop for ActivationExtensionGuard {
     fn drop(&mut self) {
+        if self.shas.is_empty() {
+            return;
+        }
         let mut guard = self
             .inner
             .state
             .lock()
             .expect("extension_cache state poisoned");
-        if let Some(shas) = guard.activation_pins.remove(&self.activation_id) {
-            for sha in shas {
-                if let Some(cnt) = guard.active_pin_counts.get_mut(&sha) {
-                    *cnt = cnt.saturating_sub(1);
-                    if *cnt == 0 {
-                        guard.active_pin_counts.remove(&sha);
-                    }
+        for sha in &self.shas {
+            if let Some(cnt) = guard.active_pin_counts.get_mut(sha) {
+                *cnt = cnt.saturating_sub(1);
+                if *cnt == 0 {
+                    guard.active_pin_counts.remove(sha);
                 }
             }
         }
@@ -395,6 +396,13 @@ impl ExtensionCacheManager {
     /// Synchronizes all cluster/node desired artifacts into cache, updates live statuses,
     /// and evicts excess inactive versions beyond `max_cached_versions`.
     pub async fn sync_artifacts(&self, artifacts: &[ResolvedExtensionArtifact]) {
+        self.sync_artifacts_without_gc(artifacts).await;
+        self.gc_old_versions();
+    }
+
+    /// Downloads/verifies all desired artifacts and updates `desired_shas` & `statuses`
+    /// without running `gc_old_versions` yet (allowing callers to swap snapshots before GC).
+    pub async fn sync_artifacts_without_gc(&self, artifacts: &[ResolvedExtensionArtifact]) {
         {
             let mut guard = self
                 .inner
@@ -404,6 +412,10 @@ impl ExtensionCacheManager {
             guard.desired_shas = artifacts
                 .iter()
                 .map(|a| a.sha256.trim().to_ascii_lowercase())
+                .collect();
+            guard.desired_artifacts = artifacts
+                .iter()
+                .map(|a| (a.sha256.trim().to_ascii_lowercase(), a.clone()))
                 .collect();
             let desired_ids: HashSet<String> =
                 artifacts.iter().map(|a| a.id.canonical_full()).collect();
@@ -428,8 +440,6 @@ impl ExtensionCacheManager {
         for art in artifacts {
             let _ = self.ensure_artifact(art).await;
         }
-
-        self.gc_old_versions();
     }
 
     /// Retains all pinned versions (active activations or desired cluster/node specs) plus at most
@@ -499,26 +509,53 @@ impl ExtensionCacheManager {
 
     pub fn acquire_activation_pins(
         &self,
-        activation_id: &ActivationId,
+        _activation_id: &ActivationId,
         shas: Vec<String>,
     ) -> ActivationExtensionGuard {
-        let mut guard = self
-            .inner
-            .state
-            .lock()
-            .expect("extension_cache state poisoned");
         let unique: Vec<String> = shas
             .into_iter()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
-        for sha in &unique {
-            *guard.active_pin_counts.entry(sha.clone()).or_insert(0) += 1;
+        if !unique.is_empty() {
+            let mut guard = self
+                .inner
+                .state
+                .lock()
+                .expect("extension_cache state poisoned");
+            for sha in &unique {
+                *guard.active_pin_counts.entry(sha.clone()).or_insert(0) += 1;
+            }
         }
-        guard.activation_pins.insert(activation_id.clone(), unique);
         ActivationExtensionGuard {
             inner: self.inner.clone(),
-            activation_id: activation_id.clone(),
+            shas: unique,
+        }
+    }
+
+    /// Best-effort on-demand recovery for any missing desired blob referenced by an activation snapshot.
+    pub async fn ensure_cached_shas(&self, shas: &[String]) {
+        let mut missing_arts = Vec::new();
+        {
+            let guard = self
+                .inner
+                .state
+                .lock()
+                .expect("extension_cache state poisoned");
+            for sha in shas {
+                let norm = sha.trim().to_ascii_lowercase();
+                if norm.is_empty() || self.blob_path_for_sha(&norm).is_file() {
+                    continue;
+                }
+                if let Some(art) = guard.desired_artifacts.get(&norm) {
+                    missing_arts.push(art.clone());
+                }
+            }
+        }
+        for art in missing_arts {
+            let _ = self.ensure_artifact(&art).await;
         }
     }
 

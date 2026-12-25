@@ -1,4 +1,4 @@
-use crate::interceptors::DaemonInterceptorChain;
+use crate::interceptors::DaemonInterceptorSnapshot;
 use crate::permission::{
     capability_covered_by, evaluate_capability_policy_with_extra_tmp,
     is_capability_explicitly_denied, is_path_explicitly_denied, PolicyEvalResult,
@@ -102,7 +102,7 @@ pub(crate) struct DaemonCoreHost {
     pub(crate) effective_config: ConfigRevision,
     pub(crate) effective_permission: PermissionSnapshot,
     pub(crate) effective_policy: PermissionPolicyLayer,
-    pub(crate) interceptor_chain: DaemonInterceptorChain,
+    pub(crate) interceptor_chain: DaemonInterceptorSnapshot,
     pub(crate) activation_grants: Arc<Mutex<Vec<CapabilityRequest>>>,
     pub(crate) session_grants: Arc<Mutex<HashMap<SessionId, Vec<CapabilityRequest>>>>,
     pub(crate) workspace_grants: Arc<Mutex<HashMap<PathBuf, Vec<CapabilityRequest>>>>,

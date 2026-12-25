@@ -522,6 +522,7 @@ async fn test_daemon_model_interceptor_mutates_params_headers_and_vendor_fields(
 mod compaction_and_context;
 mod extensions_and_cache;
 mod history_and_queues;
+mod interceptor_hot_reload;
 mod models_and_prompts;
 mod permissions_core;
 mod permissions_deny_and_parallel;

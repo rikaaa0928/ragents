@@ -274,6 +274,7 @@ impl DaemonTunnelHandle {
                 resource_version,
                 node_spec,
                 cluster_default_model,
+                extension_revision,
                 effective_interceptors,
                 cluster_artifacts,
                 ..
@@ -282,6 +283,7 @@ impl DaemonTunnelHandle {
                 resource_version,
                 node_spec,
                 cluster_default_model,
+                extension_revision,
                 effective_interceptors,
                 cluster_artifacts,
             }),

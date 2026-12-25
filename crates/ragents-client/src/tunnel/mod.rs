@@ -18,6 +18,7 @@ pub struct NodeRegistrationReply {
     pub resource_version: ResourceVersion,
     pub node_spec: NodeSpec,
     pub cluster_default_model: Option<String>,
+    pub extension_revision: u64,
     pub effective_interceptors: Vec<ResolvedInterceptorSpec>,
     pub cluster_artifacts: Vec<ResolvedExtensionArtifact>,
 }
@@ -37,6 +38,7 @@ pub enum DaemonPushEvent {
     SyncClusterExtensions {
         revision: u64,
         artifacts: Vec<ResolvedExtensionArtifact>,
+        effective_interceptors: Vec<ResolvedInterceptorSpec>,
     },
     ReconcileActivation {
         session_id: SessionId,

@@ -366,7 +366,7 @@ async fn test_agent_role_forbidden_on_write_endpoints_and_node_artifact_override
         )
         .unwrap();
     let patched_node = store.get_node(&NodeId::new("node_iso")).unwrap().unwrap();
-    let (_ics, node_artifacts) = store
+    let (_, _ics, node_artifacts) = store
         .resolve_node_startup_extensions(&patched_node.spec)
         .unwrap();
     assert_eq!(node_artifacts.len(), 1);
@@ -654,7 +654,7 @@ async fn test_seed_extensions_from_apiserver_config_and_interceptors() {
 
     // Node startup resolution collects remaining interceptor artifact cleanly
     let (node, _) = register_test_node(&store, "node_seed", vec!["gpt-4.1"], 30_000);
-    let (ics, artifacts) = store.resolve_node_startup_extensions(&node.spec).unwrap();
+    let (_, ics, artifacts) = store.resolve_node_startup_extensions(&node.spec).unwrap();
     assert_eq!(ics.len(), 1);
     assert_eq!(artifacts.len(), 1);
     assert_eq!(artifacts[0].id.name, "guard");

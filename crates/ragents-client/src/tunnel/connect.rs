@@ -189,10 +189,12 @@ pub async fn connect_daemon_tunnel_with_token(
                 ServerToDaemonMessage::SyncClusterExtensions {
                     revision,
                     artifacts,
+                    effective_interceptors,
                 } => {
                     let _ = push_tx.send(DaemonPushEvent::SyncClusterExtensions {
                         revision,
                         artifacts,
+                        effective_interceptors,
                     });
                 }
                 ServerToDaemonMessage::ReconcileActivation {

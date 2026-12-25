@@ -5,7 +5,7 @@ use ragents_core::{
     ModelEndpointConfig, ModelStreamCallback,
 };
 use ragents_protocol::*;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 /// Native Rust trait for `agent-daemon` extensions (Model request/response interception & permission policy hooks).
@@ -19,6 +19,10 @@ pub trait DaemonInterceptor: Send + Sync {
 
     fn fail_policy(&self) -> ExtensionFailPolicy {
         ExtensionFailPolicy::FailClosed
+    }
+
+    fn wasm_sha256(&self) -> Option<&str> {
+        None
     }
 
     async fn before_model_request(
@@ -47,14 +51,27 @@ pub trait DaemonInterceptor: Send + Sync {
 /// or an HTTP / UDS Webhook (`http://`, `https://`, `unix://`).
 pub struct ConfiguredDaemonInterceptor {
     spec: DaemonInterceptorSpec,
+    sha256: Option<String>,
     runner: ControlPluginRunner,
 }
 
 impl ConfiguredDaemonInterceptor {
     pub fn new(spec: DaemonInterceptorSpec) -> Self {
+        Self::with_runner(spec, None, ControlPluginRunner::new())
+    }
+
+    pub fn with_runner(
+        spec: DaemonInterceptorSpec,
+        sha256: Option<String>,
+        runner: ControlPluginRunner,
+    ) -> Self {
+        let norm_sha = sha256
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
         Self {
             spec,
-            runner: ControlPluginRunner::new(),
+            sha256: norm_sha,
+            runner,
         }
     }
 
@@ -77,6 +94,10 @@ impl DaemonInterceptor for ConfiguredDaemonInterceptor {
         self.spec.fail_policy
     }
 
+    fn wasm_sha256(&self) -> Option<&str> {
+        self.sha256.as_deref()
+    }
+
     async fn before_model_request(
         &self,
         input: &ModelRequestInterceptInput,
@@ -91,7 +112,13 @@ impl DaemonInterceptor for ConfiguredDaemonInterceptor {
         };
         let res = self
             .runner
-            .invoke(&self.spec.id, &self.spec.driver, self.spec.timeout_ms, &inv)
+            .invoke_with_sha256(
+                &self.spec.id,
+                &self.spec.driver,
+                self.sha256.as_deref(),
+                self.spec.timeout_ms,
+                &inv,
+            )
             .await
             .map_err(|e| e.to_string())?;
         if !res.ok {
@@ -116,7 +143,13 @@ impl DaemonInterceptor for ConfiguredDaemonInterceptor {
         };
         let res = self
             .runner
-            .invoke(&self.spec.id, &self.spec.driver, self.spec.timeout_ms, &inv)
+            .invoke_with_sha256(
+                &self.spec.id,
+                &self.spec.driver,
+                self.sha256.as_deref(),
+                self.spec.timeout_ms,
+                &inv,
+            )
             .await
             .map_err(|e| e.to_string())?;
         if !res.ok {
@@ -141,7 +174,13 @@ impl DaemonInterceptor for ConfiguredDaemonInterceptor {
         };
         let res = self
             .runner
-            .invoke(&self.spec.id, &self.spec.driver, self.spec.timeout_ms, &inv)
+            .invoke_with_sha256(
+                &self.spec.id,
+                &self.spec.driver,
+                self.sha256.as_deref(),
+                self.spec.timeout_ms,
+                &inv,
+            )
             .await
             .map_err(|e| e.to_string())?;
         if !res.ok {
@@ -153,76 +192,49 @@ impl DaemonInterceptor for ConfiguredDaemonInterceptor {
     }
 }
 
-/// Ordered chain of `DaemonInterceptor` plugins on an `agent-daemon` node.
+/// Immutable, cheap-to-clone interceptor chain snapshot bound to a single `Activation`.
 #[derive(Clone, Default)]
-pub struct DaemonInterceptorChain {
-    inner: Arc<std::sync::RwLock<ChainInner>>,
+pub struct DaemonInterceptorSnapshot {
+    interceptors: Arc<Vec<Arc<dyn DaemonInterceptor>>>,
+    wasm_shas: Arc<Vec<String>>,
 }
 
-#[derive(Default)]
-struct ChainInner {
-    static_interceptors: Vec<Arc<dyn DaemonInterceptor>>,
-    configured_interceptors: Vec<Arc<dyn DaemonInterceptor>>,
-    combined: Vec<Arc<dyn DaemonInterceptor>>,
-}
-
-impl ChainInner {
-    fn rebuild(&mut self) {
-        let mut all =
-            Vec::with_capacity(self.static_interceptors.len() + self.configured_interceptors.len());
-        all.extend(self.static_interceptors.iter().cloned());
-        all.extend(self.configured_interceptors.iter().cloned());
-        all.sort_by_key(|i| i.priority());
-        self.combined = all;
-    }
-}
-
-impl DaemonInterceptorChain {
-    pub fn from_specs(specs: &[DaemonInterceptorSpec]) -> Self {
-        let chain = Self::default();
-        chain.replace_configured(specs);
-        chain
-    }
-
-    pub fn replace_configured(&self, specs: &[DaemonInterceptorSpec]) {
-        let list: Vec<Arc<dyn DaemonInterceptor>> = specs
-            .iter()
-            .cloned()
-            .map(|s| Arc::new(ConfiguredDaemonInterceptor::new(s)) as Arc<dyn DaemonInterceptor>)
-            .collect();
-        let mut guard = self.inner.write().expect("interceptor chain poisoned");
-        guard.configured_interceptors = list;
-        guard.rebuild();
-    }
-
-    pub fn push(&mut self, interceptor: Arc<dyn DaemonInterceptor>) {
-        let mut guard = self.inner.write().expect("interceptor chain poisoned");
-        guard.static_interceptors.push(interceptor);
-        guard.rebuild();
+impl DaemonInterceptorSnapshot {
+    pub fn from_interceptors(mut interceptors: Vec<Arc<dyn DaemonInterceptor>>) -> Self {
+        interceptors.sort_by_key(|i| i.priority());
+        let mut seen = HashSet::new();
+        let mut wasm_shas = Vec::new();
+        for ic in &interceptors {
+            if let Some(sha) = ic.wasm_sha256() {
+                let norm = sha.trim().to_ascii_lowercase();
+                if !norm.is_empty() && seen.insert(norm.clone()) {
+                    wasm_shas.push(norm);
+                }
+            }
+        }
+        Self {
+            interceptors: Arc::new(interceptors),
+            wasm_shas: Arc::new(wasm_shas),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.inner
-            .read()
-            .expect("interceptor chain poisoned")
-            .combined
-            .is_empty()
+        self.interceptors.is_empty()
     }
 
-    fn snapshot(&self) -> Vec<Arc<dyn DaemonInterceptor>> {
-        self.inner
-            .read()
-            .expect("interceptor chain poisoned")
-            .combined
-            .clone()
+    pub fn iter(&self) -> &[Arc<dyn DaemonInterceptor>] {
+        &self.interceptors
+    }
+
+    pub fn wasm_sha256s(&self) -> &[String] {
+        &self.wasm_shas
     }
 
     pub async fn evaluate_permission(
         &self,
         input: &PermissionInterceptInput,
     ) -> Result<PermissionInterceptOutcome, CoreError> {
-        let interceptors = self.snapshot();
-        for interceptor in &interceptors {
+        for interceptor in self.interceptors.iter() {
             match interceptor.evaluate_permission(input).await {
                 Ok(PermissionInterceptOutcome::Abstain) => continue,
                 Ok(decision) => return Ok(decision),
@@ -241,6 +253,112 @@ impl DaemonInterceptorChain {
     }
 }
 
+/// Mutable node-level source of `DaemonInterceptor` plugins on an `agent-daemon`.
+/// Each newly dispatched `Activation` binds an immutable `DaemonInterceptorSnapshot`
+/// via `current_snapshot()` so live updates never mutate in-flight activations.
+#[derive(Clone, Default)]
+pub struct DaemonInterceptorChain {
+    inner: Arc<std::sync::RwLock<ChainInner>>,
+}
+
+#[derive(Default)]
+struct ChainInner {
+    static_interceptors: Vec<Arc<dyn DaemonInterceptor>>,
+    configured_interceptors: Vec<Arc<dyn DaemonInterceptor>>,
+    snapshot: DaemonInterceptorSnapshot,
+}
+
+impl ChainInner {
+    fn rebuild(&mut self) {
+        let mut all =
+            Vec::with_capacity(self.static_interceptors.len() + self.configured_interceptors.len());
+        all.extend(self.static_interceptors.iter().cloned());
+        all.extend(self.configured_interceptors.iter().cloned());
+        self.snapshot = DaemonInterceptorSnapshot::from_interceptors(all);
+    }
+}
+
+impl DaemonInterceptorChain {
+    pub fn from_specs(specs: &[DaemonInterceptorSpec]) -> Self {
+        let chain = Self::default();
+        chain.replace_configured(specs);
+        chain
+    }
+
+    pub fn replace_configured(&self, specs: &[DaemonInterceptorSpec]) {
+        let runner = ControlPluginRunner::new();
+        let list: Vec<(DaemonInterceptorSpec, Option<String>)> =
+            specs.iter().cloned().map(|s| (s, None)).collect();
+        self.replace_configured_with_runner(&list, &runner);
+    }
+
+    pub fn replace_configured_with_runner(
+        &self,
+        specs: &[(DaemonInterceptorSpec, Option<String>)],
+        runner: &ControlPluginRunner,
+    ) {
+        let list: Vec<Arc<dyn DaemonInterceptor>> = specs
+            .iter()
+            .map(|(s, sha)| {
+                Arc::new(ConfiguredDaemonInterceptor::with_runner(
+                    s.clone(),
+                    sha.clone(),
+                    runner.clone(),
+                )) as Arc<dyn DaemonInterceptor>
+            })
+            .collect();
+        let mut guard = self.inner.write().expect("interceptor chain poisoned");
+        guard.configured_interceptors = list;
+        guard.rebuild();
+    }
+
+    pub fn push(&mut self, interceptor: Arc<dyn DaemonInterceptor>) {
+        let mut guard = self.inner.write().expect("interceptor chain poisoned");
+        guard.static_interceptors.push(interceptor);
+        guard.rebuild();
+    }
+
+    pub fn current_snapshot(&self) -> DaemonInterceptorSnapshot {
+        self.inner
+            .read()
+            .expect("interceptor chain poisoned")
+            .snapshot
+            .clone()
+    }
+
+    /// Atomically reads the current snapshot and acquires RAII blob pins before any
+    /// concurrent `apply_resolved_interceptors` + `gc_old_versions` cycle can evict old blobs.
+    pub fn current_snapshot_and_pin(
+        &self,
+        cache: &crate::extension_cache::ExtensionCacheManager,
+        activation_id: &ActivationId,
+    ) -> (
+        DaemonInterceptorSnapshot,
+        crate::extension_cache::ActivationExtensionGuard,
+    ) {
+        let guard = self.inner.read().expect("interceptor chain poisoned");
+        let snapshot = guard.snapshot.clone();
+        let pin_guard =
+            cache.acquire_activation_pins(activation_id, snapshot.wasm_sha256s().to_vec());
+        (snapshot, pin_guard)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.inner
+            .read()
+            .expect("interceptor chain poisoned")
+            .snapshot
+            .is_empty()
+    }
+
+    pub async fn evaluate_permission(
+        &self,
+        input: &PermissionInterceptInput,
+    ) -> Result<PermissionInterceptOutcome, CoreError> {
+        self.current_snapshot().evaluate_permission(input).await
+    }
+}
+
 /// Wraps an inner `ModelBackend` for a specific activation, executing `before_model_request`
 /// and `after_model_response` interceptors around every OpenResponses model call.
 pub struct InterceptedModelBackend {
@@ -248,7 +366,7 @@ pub struct InterceptedModelBackend {
     pub session_id: SessionId,
     pub activation_id: ActivationId,
     pub session_labels: BTreeMap<String, String>,
-    pub chain: DaemonInterceptorChain,
+    pub chain: DaemonInterceptorSnapshot,
     pub inner: Arc<dyn ModelBackend>,
 }
 
@@ -311,11 +429,11 @@ impl ModelBackend for InterceptedModelBackend {
             .and_then(|v| v.as_str())
             .map(TurnId::new);
 
-        // 1. Run `before_model_request` interceptors
+        // 1. Run `before_model_request` interceptors against the immutable activation snapshot
         let mut short_circuit_response: Option<ResponseResource> = None;
-        let chain_snapshot = self.chain.snapshot();
+        let chain_snapshot = self.chain.iter();
 
-        for interceptor in &chain_snapshot {
+        for interceptor in chain_snapshot {
             let input = ModelRequestInterceptInput {
                 node_id: self.node_id.clone(),
                 session_id: self.session_id.clone(),
@@ -399,7 +517,7 @@ impl ModelBackend for InterceptedModelBackend {
         let duration_ms = started_at.elapsed().as_millis() as u64;
 
         // 3. Run `after_model_response` interceptors
-        for interceptor in &chain_snapshot {
+        for interceptor in chain_snapshot {
             let input = ModelResponseInterceptInput {
                 node_id: self.node_id.clone(),
                 session_id: self.session_id.clone(),

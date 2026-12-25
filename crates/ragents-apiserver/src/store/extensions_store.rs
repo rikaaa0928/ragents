@@ -476,18 +476,36 @@ impl SqliteStore {
     pub fn resolve_node_startup_extensions(
         &self,
         node_spec: &NodeSpec,
-    ) -> Result<(Vec<ResolvedInterceptorSpec>, Vec<ResolvedExtensionArtifact>), StoreError> {
+    ) -> Result<
+        (
+            u64,
+            Vec<ResolvedInterceptorSpec>,
+            Vec<ResolvedExtensionArtifact>,
+        ),
+        StoreError,
+    > {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
-        let res = Self::collect_artifacts_for_node_in_tx(&tx, node_spec)?;
+        let rev = Self::load_extension_revision_in_tx(&tx)?;
+        let (interceptors, artifacts) = Self::collect_artifacts_for_node_in_tx(&tx, node_spec)?;
         tx.commit()?;
-        Ok(res)
+        Ok((rev, interceptors, artifacts))
     }
 
     #[allow(clippy::type_complexity)]
     pub fn collect_all_node_sync_artifacts(
         &self,
-    ) -> Result<(u64, Vec<(NodeId, Vec<ResolvedExtensionArtifact>)>), StoreError> {
+    ) -> Result<
+        (
+            u64,
+            Vec<(
+                NodeId,
+                Vec<ResolvedInterceptorSpec>,
+                Vec<ResolvedExtensionArtifact>,
+            )>,
+        ),
+        StoreError,
+    > {
         let mut conn = self.conn.lock().expect("store mutex poisoned");
         let tx = conn.transaction()?;
         let rev = Self::load_extension_revision_in_tx(&tx)?;
@@ -497,8 +515,9 @@ impl SqliteStore {
         for row in rows {
             let (nid_str, spec_json) = row?;
             let node_spec: NodeSpec = serde_json::from_str(&spec_json)?;
-            let (_, artifacts) = Self::collect_artifacts_for_node_in_tx(&tx, &node_spec)?;
-            list.push((NodeId::new(nid_str), artifacts));
+            let (effective_interceptors, artifacts) =
+                Self::collect_artifacts_for_node_in_tx(&tx, &node_spec)?;
+            list.push((NodeId::new(nid_str), effective_interceptors, artifacts));
         }
         drop(stmt);
         tx.commit()?;

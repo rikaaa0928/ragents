@@ -1,5 +1,6 @@
 mod dispatch;
 mod host;
+mod sync;
 
 use crate::config::{DaemonConfig, ExecutorMode, LocalModelConfig};
 use crate::extension_cache::ExtensionCacheManager;
@@ -11,8 +12,8 @@ use ragents_client::{
     RagentsClient,
 };
 use ragents_core::{
-    CoreExecutor, InProcessExecutor, ModelBackend, OpenResponsesModelBackend, ProcessManager,
-    SubprocessExecutor,
+    ControlPluginRunner, CoreExecutor, InProcessExecutor, ModelBackend, OpenResponsesModelBackend,
+    ProcessManager, SubprocessExecutor,
 };
 use ragents_protocol::*;
 use std::collections::{BTreeMap, HashMap};
@@ -22,6 +23,7 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
+use sync::ExtensionSyncCoordinator;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -39,7 +41,9 @@ pub struct AgentDaemon {
     pub(super) executor: Arc<dyn CoreExecutor>,
     pub(super) model_backend: Arc<dyn ModelBackend>,
     pub(super) interceptor_chain: DaemonInterceptorChain,
+    pub(super) control_runner: ControlPluginRunner,
     pub(super) extension_cache: ExtensionCacheManager,
+    extension_sync: ExtensionSyncCoordinator,
     /// Session-scoped permission grants (`AllowSession`)
     pub(super) session_grants: Arc<Mutex<HashMap<SessionId, Vec<CapabilityRequest>>>>,
     /// Workspace-scoped permission grants (`AllowWorkspace`, keyed by canonicalized `workspace_root`)
@@ -64,7 +68,9 @@ impl AgentDaemon {
             executor,
             model_backend: Arc::new(OpenResponsesModelBackend),
             interceptor_chain: DaemonInterceptorChain::default(),
+            control_runner: ControlPluginRunner::new(),
             extension_cache,
+            extension_sync: ExtensionSyncCoordinator::default(),
             session_grants: Arc::new(Mutex::new(HashMap::new())),
             workspace_grants: Arc::new(Mutex::new(HashMap::new())),
             node_grants: Arc::new(Mutex::new(Vec::new())),
@@ -73,6 +79,10 @@ impl AgentDaemon {
 
     pub fn extension_cache(&self) -> &ExtensionCacheManager {
         &self.extension_cache
+    }
+
+    pub fn control_runner(&self) -> &ControlPluginRunner {
+        &self.control_runner
     }
 
     pub fn with_executor(mut self, executor: Arc<dyn CoreExecutor>) -> Self {
@@ -179,6 +189,7 @@ impl AgentDaemon {
         let NodeRegistrationReply {
             lease_ttl_ms,
             node_spec: initial_node_spec,
+            extension_revision,
             effective_interceptors,
             cluster_artifacts,
             ..
@@ -202,10 +213,16 @@ impl AgentDaemon {
             )
             .await?;
         self.sync_grants_from_node_spec(&initial_node_spec);
-        self.extension_cache
-            .sync_artifacts(&cluster_artifacts)
+        self.extension_sync
+            .apply_initial_sync(
+                self,
+                extension_revision,
+                cluster_artifacts,
+                effective_interceptors,
+            )
             .await;
-        self.apply_resolved_interceptors(&effective_interceptors);
+        self.extension_sync
+            .spawn_worker(self.clone(), shutdown.clone());
 
         if self.config.parallel.enabled {
             let sup_cfg = (*self.config).clone();
@@ -312,13 +329,15 @@ impl AgentDaemon {
                                 false
                             }
                             Some(DaemonPushEvent::SyncClusterExtensions {
-                                revision: _,
+                                revision,
                                 artifacts,
+                                effective_interceptors,
                             }) => {
-                                let cache = daemon.extension_cache.clone();
-                                tokio::spawn(async move {
-                                    cache.sync_artifacts(&artifacts).await;
-                                });
+                                let _ = daemon.extension_sync.enqueue_cluster_sync(
+                                    revision,
+                                    artifacts,
+                                    effective_interceptors,
+                                );
                                 false
                             }
                             Some(DaemonPushEvent::ReconcileActivation {
@@ -509,13 +528,11 @@ impl AgentDaemon {
                                 {
                                     Ok(reply) => {
                                         daemon.sync_grants_from_node_spec(&reply.node_spec);
-                                        let daemon_sync = daemon.clone();
-                                        let arts = reply.cluster_artifacts;
-                                        let effective_ics = reply.effective_interceptors;
-                                        tokio::spawn(async move {
-                                            daemon_sync.extension_cache.sync_artifacts(&arts).await;
-                                            daemon_sync.apply_resolved_interceptors(&effective_ics);
-                                        });
+                                        let _ = daemon.extension_sync.enqueue_authoritative(
+                                            reply.extension_revision,
+                                            reply.cluster_artifacts,
+                                            reply.effective_interceptors,
+                                        );
                                         tunnel.replace_connection(&new_tunnel);
                                         push_rx = new_rx;
                                         eprintln!(
@@ -556,32 +573,42 @@ impl AgentDaemon {
     fn apply_resolved_interceptors(&self, resolved: &[ResolvedInterceptorSpec]) {
         let mut specs = Vec::with_capacity(resolved.len());
         for ic in resolved {
-            let driver = match &ic.driver {
+            let (driver, sha256) = match &ic.driver {
                 ClusterInterceptorDriver::Wasm {
                     sha256,
                     allowed_dirs,
                     ..
                 } => {
                     let blob = self.extension_cache.blob_path_for_sha(sha256);
-                    ExtensionDriverConfig::Wasm {
-                        path: blob,
-                        allowed_dirs: allowed_dirs.clone(),
-                    }
+                    (
+                        ExtensionDriverConfig::Wasm {
+                            path: blob,
+                            allowed_dirs: allowed_dirs.clone(),
+                        },
+                        Some(sha256.clone()),
+                    )
                 }
-                ClusterInterceptorDriver::Webhook { endpoint } => ExtensionDriverConfig::Webhook {
-                    endpoint: endpoint.clone(),
-                },
+                ClusterInterceptorDriver::Webhook { endpoint } => (
+                    ExtensionDriverConfig::Webhook {
+                        endpoint: endpoint.clone(),
+                    },
+                    None,
+                ),
             };
-            specs.push(DaemonInterceptorSpec {
-                id: ic.id.clone(),
-                driver,
-                hooks: ic.hooks.clone(),
-                priority: ic.priority,
-                timeout_ms: ic.timeout_ms,
-                fail_policy: ic.fail_policy,
-                config: ic.config.clone(),
-            });
+            specs.push((
+                DaemonInterceptorSpec {
+                    id: ic.id.clone(),
+                    driver,
+                    hooks: ic.hooks.clone(),
+                    priority: ic.priority,
+                    timeout_ms: ic.timeout_ms,
+                    fail_policy: ic.fail_policy,
+                    config: ic.config.clone(),
+                },
+                sha256,
+            ));
         }
-        self.interceptor_chain.replace_configured(&specs);
+        self.interceptor_chain
+            .replace_configured_with_runner(&specs, &self.control_runner);
     }
 }

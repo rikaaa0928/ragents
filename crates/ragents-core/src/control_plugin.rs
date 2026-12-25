@@ -1,9 +1,11 @@
 use crate::error::CoreError;
 use crate::hooks::protocol::HookRequest;
-use crate::hooks::runtime::WasmPlugin;
+use crate::hooks::runtime::component_cache::{global_engine, ComponentLruCache};
+use crate::hooks::runtime::{shared_plugin_linker, WasmPlugin};
 use ragents_protocol::{ControlHookInvocation, ControlHookResult, ExtensionDriverConfig};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
@@ -14,13 +16,37 @@ static INVOCATION_SEQ: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Default)]
 pub struct ControlPluginRunner {
     http_client: reqwest::Client,
+    component_cache: Arc<ComponentLruCache>,
 }
 
 impl ControlPluginRunner {
     pub fn new() -> Self {
         Self {
             http_client: reqwest::Client::new(),
+            component_cache: Arc::new(ComponentLruCache::default()),
         }
+    }
+
+    pub fn with_cache_capacity(capacity: usize) -> Self {
+        Self {
+            http_client: reqwest::Client::new(),
+            component_cache: Arc::new(ComponentLruCache::new(capacity)),
+        }
+    }
+
+    pub fn cache_stats(&self) -> (usize, u64, u64) {
+        self.component_cache.stats()
+    }
+
+    pub fn contains_cached_sha256(&self, sha256: &str) -> bool {
+        self.component_cache.contains_key(sha256)
+    }
+
+    pub async fn prewarm_wasm(&self, path: &Path, sha256: Option<&str>) -> Result<(), CoreError> {
+        let engine = global_engine()?;
+        let _ = shared_plugin_linker(engine)?;
+        let _ = self.component_cache.get_or_load(path, sha256).await?;
+        Ok(())
     }
 
     pub async fn invoke(
@@ -30,13 +56,25 @@ impl ControlPluginRunner {
         timeout_ms: u64,
         invocation: &ControlHookInvocation,
     ) -> Result<ControlHookResult, CoreError> {
+        self.invoke_with_sha256(plugin_id, driver, None, timeout_ms, invocation)
+            .await
+    }
+
+    pub async fn invoke_with_sha256(
+        &self,
+        plugin_id: &str,
+        driver: &ExtensionDriverConfig,
+        sha256: Option<&str>,
+        timeout_ms: u64,
+        invocation: &ControlHookInvocation,
+    ) -> Result<ControlHookResult, CoreError> {
         let fut = async {
             match driver {
                 ExtensionDriverConfig::Webhook { endpoint } => {
                     self.invoke_webhook(endpoint, invocation).await
                 }
                 ExtensionDriverConfig::Wasm { path, allowed_dirs } => {
-                    self.invoke_wasm(plugin_id, path, allowed_dirs, invocation)
+                    self.invoke_wasm(plugin_id, path, sha256, allowed_dirs, invocation)
                         .await
                 }
             }
@@ -97,6 +135,7 @@ impl ControlPluginRunner {
         &self,
         plugin_id: &str,
         path: &Path,
+        sha256: Option<&str>,
         allowed_dirs: &[PathBuf],
         invocation: &ControlHookInvocation,
     ) -> Result<ControlHookResult, CoreError> {
@@ -120,9 +159,16 @@ impl ControlPluginRunner {
                 });
         let _ = std::fs::create_dir_all(&work_dir);
 
-        let plugin =
-            WasmPlugin::load_from_file_with_workspace(plugin_id, path, &work_dir, allowed_dirs)
-                .await?;
+        let engine = global_engine()?;
+        let linker = shared_plugin_linker(engine)?;
+        let component = self.component_cache.get_or_load(path, sha256).await?;
+        let plugin = WasmPlugin::from_cached_control_component(
+            plugin_id,
+            component,
+            linker,
+            &work_dir,
+            allowed_dirs,
+        );
         plugin.initialize(&invocation.plugin_config).await?;
 
         let hook_req = HookRequest {

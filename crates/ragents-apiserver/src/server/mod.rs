@@ -168,13 +168,14 @@ impl ApiServerState {
             return;
         };
         let peers = self.daemon_peers.lock().expect("peers mutex poisoned");
-        for (node_id, artifacts) in per_node {
+        for (node_id, effective_interceptors, artifacts) in per_node {
             if let Some(peer) = peers.get(&node_id) {
                 let _ = peer
                     .out_tx
                     .send(ServerToDaemonMessage::SyncClusterExtensions {
                         revision,
                         artifacts,
+                        effective_interceptors,
                     });
             }
         }

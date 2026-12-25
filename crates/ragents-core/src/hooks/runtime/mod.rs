@@ -1,3 +1,4 @@
+pub(crate) mod component_cache;
 mod wasi_permissions;
 
 use crate::error::CoreError;
@@ -5,78 +6,44 @@ use crate::hooks::protocol::{ExtensionMetadata, HookRequest};
 use crate::host::{CoreHost, PermissionOutcome};
 use crate::process::ProcessManager;
 use crate::sandbox::{SandboxMode, SandboxState};
+use component_cache::{global_engine, load_or_precompile_component};
 use ragents_protocol::{
     ActivationId, CapabilityRequest, PermissionPolicyLayer, ProcessActionRequest,
     ProcessActionResponse, SessionHistoryQueryRequest, SessionHistoryQueryResponse, SessionId,
 };
-use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex;
 use wasi_permissions::host_matches_pattern;
 use wasmtime::component::{Component, HasSelf, Linker};
-use wasmtime::{Config, Engine, Store};
+use wasmtime::{Engine, Store};
 use wasmtime_wasi::p2::bindings::filesystem::{preopens as wasi_preopens, types as wasi_fs_types};
 use wasmtime_wasi::{FsPerms, ResourceTable, WasiCtx, WasiCtxBuilder, WasiCtxView, WasiView};
 use wasmtime_wasi_http::{WasiHttpCtx, WasiHttpView};
 
-static SHARED_ENGINE: OnceLock<Engine> = OnceLock::new();
+static SHARED_PLUGIN_LINKER: OnceLock<Arc<Linker<HostState>>> = OnceLock::new();
 
-fn global_engine() -> Result<&'static Engine, CoreError> {
-    crate::ensure_rustls_crypto_provider();
-    if let Some(engine) = SHARED_ENGINE.get() {
-        return Ok(engine);
+pub(crate) fn shared_plugin_linker(engine: &Engine) -> Result<Arc<Linker<HostState>>, CoreError> {
+    if let Some(linker) = SHARED_PLUGIN_LINKER.get() {
+        return Ok(Arc::clone(linker));
     }
-    let config = Config::new();
-    let engine = Engine::new(&config).map_err(tool_error)?;
-    let _ = SHARED_ENGINE.set(engine);
-    SHARED_ENGINE
-        .get()
-        .ok_or_else(|| CoreError::ToolError("failed to initialize wasmtime engine".into()))
-}
+    let mut linker = Linker::new(engine);
+    wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(tool_error)?;
+    wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker).map_err(tool_error)?;
 
-fn load_or_precompile_component(engine: &Engine, path: &Path) -> Result<Component, CoreError> {
-    let wasm_bytes = std::fs::read(path).map_err(|e| {
-        CoreError::ToolError(format!(
-            "failed to read WebAssembly component from {path:?}: {e}"
-        ))
-    })?;
+    linker.allow_shadowing(true);
+    wasi_preopens::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| state)
+        .map_err(tool_error)?;
+    wasi_fs_types::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| state)
+        .map_err(tool_error)?;
+    linker.allow_shadowing(false);
 
-    let mut hasher = Sha256::new();
-    hasher.update(b"wasmtime-50-component-v2:");
-    hasher.update(std::env::consts::OS.as_bytes());
-    hasher.update(std::env::consts::ARCH.as_bytes());
-    hasher.update(&wasm_bytes);
-    let digest = format!("{:x}", hasher.finalize());
+    Plugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(tool_error)?;
 
-    let cache_dir = std::env::temp_dir().join("ragents-cwasm-cache");
-    let _ = std::fs::create_dir_all(&cache_dir);
-    let cwasm_path = cache_dir.join(format!("{digest}.cwasm"));
-
-    if cwasm_path.exists() {
-        // SAFETY: The `.cwasm` file is keyed by SHA-256 of the source `.wasm` + OS/Arch + Wasmtime version
-        // and produced exclusively by `Engine::precompile_component` on this host.
-        if let Ok(component) = unsafe { Component::deserialize_file(engine, &cwasm_path) } {
-            return Ok(component);
-        }
-    }
-
-    if let Ok(precompiled) = engine.precompile_component(&wasm_bytes) {
-        let tmp_path = cache_dir.join(format!("{digest}.{}.tmp", std::process::id()));
-        if std::fs::write(&tmp_path, &precompiled).is_ok() {
-            let _ = std::fs::rename(&tmp_path, &cwasm_path);
-        }
-        if let Ok(component) = unsafe { Component::deserialize(engine, &precompiled) } {
-            return Ok(component);
-        }
-    }
-
-    Component::from_binary(engine, &wasm_bytes).map_err(|error| {
-        CoreError::ToolError(format!(
-            "failed to compile WebAssembly component from {path:?}: {error}"
-        ))
-    })
+    let arc = Arc::new(linker);
+    let _ = SHARED_PLUGIN_LINKER.set(Arc::clone(&arc));
+    Ok(SHARED_PLUGIN_LINKER.get().map(Arc::clone).unwrap_or(arc))
 }
 
 wasmtime::component::bindgen!({
@@ -439,6 +406,39 @@ impl WasmPlugin {
         .await
     }
 
+    pub(crate) fn from_cached_control_component(
+        name: impl Into<String>,
+        component: Component,
+        linker: Arc<Linker<HostState>>,
+        workspace_root: &Path,
+        preopen_dirs: &[PathBuf],
+    ) -> Self {
+        let default_sandbox = Arc::new(SandboxState::from_policy(
+            SandboxMode::Auto,
+            workspace_root,
+            workspace_root,
+            &PermissionPolicyLayer::default(),
+        ));
+        Self {
+            name: name.into(),
+            metadata: ExtensionMetadata {
+                id: String::new(),
+                version: String::new(),
+                subscriptions: Vec::new(),
+                filter_env: Vec::new(),
+            },
+            component,
+            linker,
+            workspace_root: workspace_root.to_path_buf(),
+            preopen_dirs: preopen_dirs.to_vec(),
+            core_host: None,
+            sandbox_state: default_sandbox,
+            local_process_manager: ProcessManager::new(None),
+            init_config: Mutex::new(None),
+            pool: Mutex::new(Vec::new()),
+        }
+    }
+
     pub async fn load_from_file_with_host(
         name: impl Into<String>,
         path: &Path,
@@ -450,19 +450,7 @@ impl WasmPlugin {
         let plugin_name = name.into();
         let engine = global_engine()?;
         let component = load_or_precompile_component(engine, path)?;
-
-        let mut linker = Linker::new(engine);
-        wasmtime_wasi::p2::add_to_linker_async(&mut linker).map_err(tool_error)?;
-        wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker).map_err(tool_error)?;
-
-        linker.allow_shadowing(true);
-        wasi_preopens::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| state)
-            .map_err(tool_error)?;
-        wasi_fs_types::add_to_linker::<HostState, HasSelf<HostState>>(&mut linker, |state| state)
-            .map_err(tool_error)?;
-        linker.allow_shadowing(false);
-
-        Plugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |state| state).map_err(tool_error)?;
+        let linker = shared_plugin_linker(engine)?;
 
         let mut plugin = Self {
             name: plugin_name,
@@ -473,7 +461,7 @@ impl WasmPlugin {
                 filter_env: Vec::new(),
             },
             component,
-            linker: Arc::new(linker),
+            linker,
             workspace_root: workspace_root.to_path_buf(),
             preopen_dirs: preopen_dirs.to_vec(),
             core_host,

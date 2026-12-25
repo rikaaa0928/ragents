@@ -231,7 +231,7 @@ pub(crate) fn handle_daemon_message(
                     running_activation_ids,
                 ) {
                 Ok((node, _dispatches)) => {
-                    let (effective_interceptors, cluster_artifacts) = state
+                    let (extension_revision, effective_interceptors, cluster_artifacts) = state
                         .store
                         .resolve_node_startup_extensions(&node.spec)
                         .unwrap_or_default();
@@ -242,6 +242,7 @@ pub(crate) fn handle_daemon_message(
                         resource_version: node.metadata.resource_version,
                         node_spec: node.spec,
                         cluster_default_model: state.model_catalog.effective_default_model(),
+                        extension_revision,
                         effective_interceptors,
                         cluster_artifacts,
                     });

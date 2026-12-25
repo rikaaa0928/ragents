@@ -36,13 +36,13 @@ pub trait DaemonInterceptor: Send + Sync {
     ) -> Result<PermissionInterceptOutcome, String>;
 }
 ```
-所有注册拦截器按 `priority` 升序编排为 `DaemonInterceptorChain`：
+所有注册拦截器按 `priority` 升序编排为 `DaemonInterceptorChain`，并在每次 `Activation` 启动时通过 `current_snapshot_and_pin` 冻结为不可变 `DaemonInterceptorSnapshot`（运行期间不受后续集群/节点热更新影响，同时为其引用到的拦截器 `.wasm` 持有一份 `ActivationExtensionGuard` GC 锁）：
 - **模型请求链（`before_model_request`）**：拦截 `ragents-core` 发往 `ModelBackend` 的每次请求（包装在 `InterceptedModelBackend` 内），先到 `RespondImmediate` 或 `Reject` 则短路终止后续链与真实模型请求。
 - **模型响应链（`after_model_response`）**：模型返回 `ResponseResource` 后依次流经链中拦截器，允许审计或改写响应，若触发 `Reject` 则直接中止本轮模型调用。
 - **权限裁决链（`evaluate_permission`）**：位于本地策略校验与人工审批之前。首个返回非 `Abstain`（`Allow` / `Deny` / `Ask`）的拦截器直接截断后续评估。
 
 ### 1.2 声明式驱动：`ConfiguredDaemonInterceptor`
-运维人员可在 `apiserver.toml` `[extensions.interceptors]`（或集群/节点 API）中集中声明拦截器（`ClusterInterceptorSpec` / `ResolvedInterceptorSpec`，不再配置在 `daemon.toml`），`ragents-daemon` 在启动 `RegisterNode` 时同步拉取并校验 `.wasm` 制品后构建 `DaemonInterceptorChain`，通过 `ControlPluginRunner`（`crates/ragents-core/src/control_plugin.rs`）支持两种运行时驱动：
+运维人员可在 `apiserver.toml` `[extensions.interceptors]`（或集群/节点 API）中集中声明拦截器（`ClusterInterceptorSpec` / `ResolvedInterceptorSpec`，不再配置在 `daemon.toml`），`ragents-daemon` 在启动/重连 `RegisterNode` 与运行期 `SyncClusterExtensions` 时自动拉取并校验 `.wasm` 制品、预热内存 `ComponentLruCache`，并动态重建 `DaemonInterceptorChain` 供后续新 `Activation` 绑定不可变快照，通过共享的 `ControlPluginRunner`（`crates/ragents-core/src/control_plugin.rs`）支持两种运行时驱动：
 - **`driver = "wasm"`**：加载 Wasmtime Component（`.wasm` / `.cwasm`），传入 `ControlHookInvocation { hook_name, plugin_config, payload }`，支持直接返回 `ControlHookResult` 或标准 `ragent-extension` `{ "action": "continue", "payload": ... }`。
 - **`driver = "webhook"`**：支持 `http://`、`https://`（HTTP POST JSON）以及 `unix://` / `unix:`（UDS 单行 NDJSON 请求/响应）。
 

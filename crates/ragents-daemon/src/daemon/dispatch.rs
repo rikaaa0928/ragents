@@ -38,6 +38,7 @@ impl AgentDaemon {
         daemon_shutdown: CancellationToken,
     ) {
         let daemon = self.clone();
+        let wait_sync_seq = daemon.extension_sync.current_enqueued_seq();
         tokio::spawn(async move {
             let sess_id = SessionId::new(session.metadata.id.clone());
             let act_id = ActivationId::new(activation.metadata.id.clone());
@@ -52,6 +53,22 @@ impl AgentDaemon {
                 );
                 return;
             }
+            daemon
+                .extension_sync
+                .wait_for_seq(wait_sync_seq, &daemon_shutdown)
+                .await;
+            if daemon_shutdown.is_cancelled() {
+                return;
+            }
+
+            let (interceptor_snapshot, _interceptor_pin_guard) = daemon
+                .interceptor_chain
+                .current_snapshot_and_pin(&daemon.extension_cache, &act_id);
+            daemon
+                .extension_cache
+                .ensure_cached_shas(interceptor_snapshot.wasm_sha256s())
+                .await;
+
             daemon.sync_grants_from_node_spec(&node_spec);
             daemon.sync_session_grants(&sess_id, &session.spec.permissions);
 
@@ -346,7 +363,7 @@ impl AgentDaemon {
                 effective_config: effective_config.clone(),
                 effective_permission: effective_permission.clone(),
                 effective_policy: runtime_permissions.clone(),
-                interceptor_chain: daemon.interceptor_chain.clone(),
+                interceptor_chain: interceptor_snapshot.clone(),
                 activation_grants: Arc::new(Mutex::new(Vec::new())),
                 session_grants: daemon.session_grants.clone(),
                 workspace_grants: daemon.workspace_grants.clone(),
@@ -375,19 +392,19 @@ impl AgentDaemon {
                 max_tool_calls_per_turn: daemon.config.effective_max_tool_calls_per_turn(),
             };
 
-            let effective_model_backend: Arc<dyn ModelBackend> =
-                if daemon.interceptor_chain.is_empty() {
-                    daemon.model_backend.clone()
-                } else {
-                    Arc::new(InterceptedModelBackend {
-                        node_id: daemon.config.node_id.clone(),
-                        session_id: sess_id.clone(),
-                        activation_id: act_id.clone(),
-                        session_labels: session.metadata.labels.clone(),
-                        chain: daemon.interceptor_chain.clone(),
-                        inner: daemon.model_backend.clone(),
-                    })
-                };
+            let effective_model_backend: Arc<dyn ModelBackend> = if interceptor_snapshot.is_empty()
+            {
+                daemon.model_backend.clone()
+            } else {
+                Arc::new(InterceptedModelBackend {
+                    node_id: daemon.config.node_id.clone(),
+                    session_id: sess_id.clone(),
+                    activation_id: act_id.clone(),
+                    session_labels: session.metadata.labels.clone(),
+                    chain: interceptor_snapshot,
+                    inner: daemon.model_backend.clone(),
+                })
+            };
 
             let exec_res = daemon
                 .executor

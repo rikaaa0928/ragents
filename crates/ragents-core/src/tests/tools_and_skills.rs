@@ -717,3 +717,92 @@ async fn test_control_plane_wasm_plugin_allows_network_and_configured_dirs_while
 
     let _ = std::fs::remove_dir_all(&base_tmp);
 }
+
+#[tokio::test]
+async fn test_control_plugin_runner_component_lru_cache_hit_and_eviction() {
+    use sha2::{Digest, Sha256};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let editor_wasm = manifest_dir.join(
+        "../../extensions/file_editor/target/wasm32-wasip2/release/ragent_file_editor_extension.wasm",
+    );
+    let shell_wasm = manifest_dir
+        .join("../../extensions/shell/target/wasm32-wasip2/release/ragent_shell_extension.wasm");
+    if !editor_wasm.exists() || !shell_wasm.exists() {
+        return;
+    }
+
+    let sha_hex = |p: &std::path::Path| -> String {
+        let mut h = Sha256::new();
+        h.update(std::fs::read(p).unwrap());
+        format!("{:x}", h.finalize())
+    };
+    let sha_editor = sha_hex(&editor_wasm);
+    let sha_shell = sha_hex(&shell_wasm);
+
+    let tmp = tempfile::tempdir().unwrap();
+    let runner = crate::ControlPluginRunner::with_cache_capacity(1);
+
+    let inv_editor = ControlHookInvocation {
+        hook_name: "tools.call".to_string(),
+        plugin_config: serde_json::json!({}),
+        payload: serde_json::json!({
+            "name": "read",
+            "arguments": { "path": tmp.path().join("missing.txt").to_string_lossy() }
+        }),
+    };
+    let drv_editor = ExtensionDriverConfig::Wasm {
+        path: editor_wasm.clone(),
+        allowed_dirs: vec![tmp.path().to_path_buf()],
+    };
+
+    // 1st invoke populates LRU cache (miss -> insert)
+    let _ = runner
+        .invoke("editor", &drv_editor, 5000, &inv_editor)
+        .await
+        .unwrap();
+    assert!(runner.contains_cached_sha256(&sha_editor));
+    assert_eq!(runner.cache_stats(), (1, 0, 1));
+
+    // 2nd invoke without known sha still hits by content hash; with known sha hits directly
+    let _ = runner
+        .invoke("editor", &drv_editor, 5000, &inv_editor)
+        .await
+        .unwrap();
+    let _ = runner
+        .invoke_with_sha256("editor", &drv_editor, Some(&sha_editor), 5000, &inv_editor)
+        .await
+        .unwrap();
+    assert_eq!(runner.cache_stats(), (1, 2, 1));
+
+    // Invoking a distinct component evicts editor under capacity=1
+    let drv_shell = ExtensionDriverConfig::Wasm {
+        path: shell_wasm.clone(),
+        allowed_dirs: vec![tmp.path().to_path_buf()],
+    };
+    let inv_shell = ControlHookInvocation {
+        hook_name: "tools.call".to_string(),
+        plugin_config: serde_json::json!({}),
+        payload: serde_json::json!({ "name": "shell", "arguments": { "command": "echo hi" } }),
+    };
+    let _ = runner
+        .invoke_with_sha256("shell", &drv_shell, Some(&sha_shell), 5000, &inv_shell)
+        .await
+        .unwrap();
+    assert!(!runner.contains_cached_sha256(&sha_editor));
+    assert!(runner.contains_cached_sha256(&sha_shell));
+    assert_eq!(runner.cache_stats(), (1, 2, 2));
+
+    // Mismatched sha256 on uncached load is rejected
+    let err = runner
+        .invoke_with_sha256(
+            "editor",
+            &drv_editor,
+            Some(&"f".repeat(64)),
+            5000,
+            &inv_editor,
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("sha256 mismatch"), "got: {err}");
+}

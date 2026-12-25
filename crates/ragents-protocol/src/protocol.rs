@@ -558,17 +558,21 @@ pub enum ServerToDaemonMessage {
         node_spec: NodeSpec,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cluster_default_model: Option<String>,
+        #[serde(default)]
+        extension_revision: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         effective_interceptors: Vec<ResolvedInterceptorSpec>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         cluster_artifacts: Vec<ResolvedExtensionArtifact>,
     },
     /// Broadcast whenever cluster/node extension declarations change so daemons can
-    /// asynchronously pre-download artifacts and enforce retention GC.
+    /// asynchronously pre-download artifacts, enforce retention GC, and rebuild interceptor snapshots.
     SyncClusterExtensions {
         revision: u64,
         #[serde(default)]
         artifacts: Vec<ResolvedExtensionArtifact>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        effective_interceptors: Vec<ResolvedInterceptorSpec>,
     },
     ModelProviderReply {
         request_id: String,
