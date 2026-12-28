@@ -5,8 +5,12 @@ use ragents_protocol::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::{mpsc, oneshot, Notify};
-use tokio_tungstenite::{client_async_tls_with_config, tungstenite::Message as WsMessage};
+use tokio_tungstenite::{
+    client_async_tls_with_config, client_async_with_config, tungstenite::Message as WsMessage,
+    WebSocketStream,
+};
 use tokio_util::sync::CancellationToken;
 
 pub async fn connect_daemon_tunnel(
@@ -28,6 +32,45 @@ pub async fn connect_daemon_tunnel_with_token(
     auth_token: Option<&str>,
 ) -> Result<(DaemonTunnelHandle, mpsc::UnboundedReceiver<DaemonPushEvent>), ClientError> {
     use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+    if let Some(unix_spec) = ws_url.strip_prefix("ws+unix://") {
+        #[cfg(unix)]
+        {
+            let (sock_path, ws_path) = match unix_spec.split_once('|') {
+                Some((sock, p)) if !p.is_empty() => (sock, p),
+                Some((sock, _)) => (sock, "/api/v1/daemon/tunnel"),
+                None => (unix_spec, "/api/v1/daemon/tunnel"),
+            };
+            let normalized_path = if ws_path.starts_with('/') {
+                ws_path.to_string()
+            } else {
+                format!("/{ws_path}")
+            };
+            let mut req = format!("ws://localhost{normalized_path}")
+                .into_client_request()
+                .map_err(|e| ClientError::WebSocket(Box::new(e)))?;
+            if let Some(tok) = auth_token {
+                if let Ok(val) = format!("Bearer {tok}").parse() {
+                    req.headers_mut().insert("Authorization", val);
+                }
+            }
+            let unix_stream = tokio::net::UnixStream::connect(sock_path)
+                .await
+                .map_err(|e| ClientError::Tunnel(format!("websocket uds connect failed: {e}")))?;
+            let (ws_stream, _) =
+                client_async_with_config(req, unix_stream, Some(daemon_tunnel_ws_config()))
+                    .await
+                    .map_err(|e| ClientError::WebSocket(Box::new(e)))?;
+            return Ok(spawn_tunnel_stream(ws_stream));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = unix_spec;
+            return Err(ClientError::Tunnel(
+                "ws+unix:// daemon tunnel is only supported on Unix platforms".into(),
+            ));
+        }
+    }
 
     let mut req = ws_url
         .into_client_request()
@@ -64,6 +107,15 @@ pub async fn connect_daemon_tunnel_with_token(
         client_async_tls_with_config(req, tcp_stream, Some(daemon_tunnel_ws_config()), None)
             .await
             .map_err(|e| ClientError::WebSocket(Box::new(e)))?;
+    Ok(spawn_tunnel_stream(ws_stream))
+}
+
+fn spawn_tunnel_stream<S>(
+    ws_stream: WebSocketStream<S>,
+) -> (DaemonTunnelHandle, mpsc::UnboundedReceiver<DaemonPushEvent>)
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut ws_sink, mut ws_source) = ws_stream.split();
 
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<DaemonToServerMessage>();
@@ -258,7 +310,7 @@ pub async fn connect_daemon_tunnel_with_token(
         let _ = push_tx.send(DaemonPushEvent::Disconnected);
     });
 
-    Ok((
+    (
         DaemonTunnelHandle {
             inner: Arc::new(Mutex::new(ActiveConnection {
                 epoch: 0,
@@ -272,5 +324,5 @@ pub async fn connect_daemon_tunnel_with_token(
             state_notify: Arc::new(Notify::new()),
         },
         push_rx,
-    ))
+    )
 }

@@ -430,12 +430,7 @@ pub fn build_router(state: ApiServerState) -> Router {
         ))
 }
 
-pub async fn serve_tcp(
-    listener: TcpListener,
-    state: ApiServerState,
-    cancel: CancellationToken,
-) -> anyhow::Result<SocketAddr> {
-    let addr = listener.local_addr()?;
+fn spawn_server_housekeeping(state: &ApiServerState, cancel: &CancellationToken) {
     let patrol_interval = Duration::from_millis((state.lease_ttl_ms / 3).max(500));
     state.spawn_lease_patrol(patrol_interval, cancel.clone());
     let state_shutdown = state.shutdown.clone();
@@ -444,6 +439,15 @@ pub async fn serve_tcp(
         cancel_for_ws.cancelled().await;
         state_shutdown.cancel();
     });
+}
+
+pub async fn serve_tcp(
+    listener: TcpListener,
+    state: ApiServerState,
+    cancel: CancellationToken,
+) -> anyhow::Result<SocketAddr> {
+    let addr = listener.local_addr()?;
+    spawn_server_housekeeping(&state, &cancel);
     let app = build_router(state);
     tokio::spawn(async move {
         let _ = axum::serve(listener, app)
@@ -453,6 +457,24 @@ pub async fn serve_tcp(
             .await;
     });
     Ok(addr)
+}
+
+#[cfg(unix)]
+pub async fn serve_uds(
+    listener: tokio::net::UnixListener,
+    state: ApiServerState,
+    cancel: CancellationToken,
+) -> anyhow::Result<()> {
+    spawn_server_housekeeping(&state, &cancel);
+    let app = build_router(state);
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                cancel.cancelled().await;
+            })
+            .await;
+    });
+    Ok(())
 }
 
 pub(crate) enum ApiError {

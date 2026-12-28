@@ -5,35 +5,67 @@ use futures::{Stream, StreamExt};
 use ragents_protocol::*;
 use reqwest::{Client, StatusCode};
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 
 #[derive(Clone)]
 pub struct RagentsClient {
     base_url: String,
+    unix_socket: Option<PathBuf>,
+    auth_token: Option<String>,
     http: Client,
+}
+
+fn build_http_client(unix_socket: Option<&Path>, auth_token: Option<&str>) -> Client {
+    let mut builder = Client::builder();
+    #[cfg(unix)]
+    if let Some(sock_path) = unix_socket {
+        builder = builder.unix_socket(sock_path);
+    }
+    #[cfg(not(unix))]
+    let _ = unix_socket;
+
+    if let Some(tok) = auth_token {
+        let mut headers = reqwest::header::HeaderMap::new();
+        if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {tok}")) {
+            headers.insert(reqwest::header::AUTHORIZATION, val);
+            builder = builder.default_headers(headers);
+        }
+    }
+    builder.build().unwrap_or_else(|_| Client::new())
 }
 
 impl RagentsClient {
     pub fn new(base_url: impl Into<String>) -> Self {
         crate::ensure_rustls_crypto_provider();
         let raw = base_url.into();
-        let trimmed = raw.trim_end_matches('/').to_string();
+        let trimmed = raw.trim().trim_end_matches('/');
+        if let Some(sock) = trimmed.strip_prefix("unix://") {
+            return Self::new_unix(PathBuf::from(sock));
+        }
         Self {
-            base_url: trimmed,
-            http: Client::new(),
+            base_url: trimmed.to_string(),
+            unix_socket: None,
+            auth_token: None,
+            http: build_http_client(None, None),
+        }
+    }
+
+    pub fn new_unix(socket_path: impl Into<PathBuf>) -> Self {
+        crate::ensure_rustls_crypto_provider();
+        let sock = socket_path.into();
+        let http = build_http_client(Some(&sock), None);
+        Self {
+            base_url: "http://localhost".to_string(),
+            unix_socket: Some(sock),
+            auth_token: None,
+            http,
         }
     }
 
     pub fn with_auth_token(mut self, auth_token: Option<String>) -> Self {
-        if let Some(tok) = auth_token {
-            let mut headers = reqwest::header::HeaderMap::new();
-            if let Ok(val) = reqwest::header::HeaderValue::from_str(&format!("Bearer {tok}")) {
-                headers.insert(reqwest::header::AUTHORIZATION, val);
-                if let Ok(client) = Client::builder().default_headers(headers).build() {
-                    self.http = client;
-                }
-            }
-        }
+        self.auth_token = auth_token;
+        self.http = build_http_client(self.unix_socket.as_deref(), self.auth_token.as_deref());
         self
     }
 
@@ -41,7 +73,14 @@ impl RagentsClient {
         &self.base_url
     }
 
+    pub fn unix_socket_path(&self) -> Option<&Path> {
+        self.unix_socket.as_deref()
+    }
+
     pub fn ws_tunnel_url(&self) -> String {
+        if let Some(ref sock) = self.unix_socket {
+            return format!("ws+unix://{}|/api/v1/daemon/tunnel", sock.to_string_lossy());
+        }
         let ws_base = if let Some(rest) = self.base_url.strip_prefix("https://") {
             format!("wss://{rest}")
         } else if let Some(rest) = self.base_url.strip_prefix("http://") {

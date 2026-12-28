@@ -1,185 +1,28 @@
+mod ipc_hub;
 mod protocol;
 mod worker;
 
 pub use protocol::*;
 pub use worker::*;
 
+use self::ipc_hub::SharedIpcHub;
 use crate::error::CoreError;
 use crate::host::{CoreExecutor, CoreHost, CoreRunSpec, CoreRunSummary};
 use crate::model::ModelBackend;
 use async_trait::async_trait;
 use ragents_protocol::TurnId;
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::net::TcpListener;
-use tokio::sync::{oneshot, OnceCell};
-use tokio::task::JoinHandle;
+use tokio::sync::OnceCell;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
-
-enum IpcListener {
-    #[cfg(unix)]
-    Unix {
-        listener: tokio::net::UnixListener,
-        socket_path: PathBuf,
-    },
-    Tcp {
-        listener: TcpListener,
-    },
-}
-
-impl IpcListener {
-    async fn bind(prefer_uds: bool) -> Result<(Self, String), CoreError> {
-        #[cfg(unix)]
-        if prefer_uds {
-            use std::sync::atomic::{AtomicU64, Ordering};
-            static HUB_SEQ: AtomicU64 = AtomicU64::new(1);
-
-            let ipc_dir = PathBuf::from("/tmp/ragents-ipc");
-            if std::fs::create_dir_all(&ipc_dir).is_ok() {
-                let seq = HUB_SEQ.fetch_add(1, Ordering::Relaxed);
-                let sock_path = ipc_dir.join(format!("d_{}_{}.sock", std::process::id(), seq));
-                let _ = std::fs::remove_file(&sock_path);
-                if let Ok(listener) = tokio::net::UnixListener::bind(&sock_path) {
-                    let addr_str = format!("unix:{}", sock_path.to_string_lossy());
-                    return Ok((
-                        Self::Unix {
-                            listener,
-                            socket_path: sock_path,
-                        },
-                        addr_str,
-                    ));
-                }
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = prefer_uds;
-
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .map_err(|e| CoreError::HostError(format!("failed to bind tcp ipc listener: {e}")))?;
-        let addr = listener
-            .local_addr()
-            .map_err(|e| CoreError::HostError(format!("failed to read tcp ipc local_addr: {e}")))?;
-        Ok((Self::Tcp { listener }, format!("tcp:{addr}")))
-    }
-
-    async fn accept(&self) -> Result<(BoxedReader, BoxedWriter), CoreError> {
-        match self {
-            #[cfg(unix)]
-            Self::Unix { listener, .. } => {
-                let (stream, _) = listener
-                    .accept()
-                    .await
-                    .map_err(|e| CoreError::HostError(format!("uds ipc accept error: {e}")))?;
-                let (r, w) = tokio::io::split(stream);
-                Ok((Box::new(r), Box::new(w)))
-            }
-            Self::Tcp { listener } => {
-                let (stream, _) = listener
-                    .accept()
-                    .await
-                    .map_err(|e| CoreError::HostError(format!("tcp ipc accept error: {e}")))?;
-                let (r, w) = tokio::io::split(stream);
-                Ok((Box::new(r), Box::new(w)))
-            }
-        }
-    }
-}
-
-/// Shared IPC Hub bound once per `SubprocessExecutor` (i.e. once per `agent-daemon`).
-/// All worker subprocesses connect to the same UDS (or TCP loopback) endpoint and are
-/// demultiplexed to their owning activation task via `Hello { ipc_token }`.
-struct SharedIpcHub {
-    ipc_addr: String,
-    #[cfg(unix)]
-    socket_path: Option<PathBuf>,
-    pending_workers: Arc<std::sync::Mutex<HashMap<String, oneshot::Sender<WorkerStreamPair>>>>,
-    accept_task: JoinHandle<()>,
-}
-
-impl SharedIpcHub {
-    async fn start(prefer_uds: bool) -> Result<Arc<Self>, CoreError> {
-        let (listener, ipc_addr) = IpcListener::bind(prefer_uds).await?;
-        #[cfg(unix)]
-        let socket_path = match &listener {
-            IpcListener::Unix { socket_path, .. } => Some(socket_path.clone()),
-            IpcListener::Tcp { .. } => None,
-        };
-
-        let pending_workers: Arc<
-            std::sync::Mutex<HashMap<String, oneshot::Sender<WorkerStreamPair>>>,
-        > = Arc::new(std::sync::Mutex::new(HashMap::new()));
-        let pending_for_loop = pending_workers.clone();
-
-        let accept_task = tokio::spawn(async move {
-            loop {
-                let (reader, writer) = match listener.accept().await {
-                    Ok(pair) => pair,
-                    Err(_) => break,
-                };
-                let pending_map = pending_for_loop.clone();
-                tokio::spawn(async move {
-                    let mut lines = BufReader::new(reader).lines();
-                    if let Ok(Some(first_line)) = lines.next_line().await {
-                        if let Ok(WorkerToParentMessage::Hello { ipc_token }) =
-                            serde_json::from_str::<WorkerToParentMessage>(&first_line)
-                        {
-                            let maybe_tx = pending_map
-                                .lock()
-                                .expect("pending_workers mutex poisoned")
-                                .remove(&ipc_token);
-                            if let Some(tx) = maybe_tx {
-                                let _ = tx.send((lines, writer));
-                            }
-                        }
-                    }
-                });
-            }
-        });
-
-        Ok(Arc::new(Self {
-            ipc_addr,
-            #[cfg(unix)]
-            socket_path,
-            pending_workers,
-            accept_task,
-        }))
-    }
-
-    fn register_token(&self, token: String) -> oneshot::Receiver<WorkerStreamPair> {
-        let (tx, rx) = oneshot::channel();
-        self.pending_workers
-            .lock()
-            .expect("pending_workers mutex poisoned")
-            .insert(token, tx);
-        rx
-    }
-
-    fn remove_token(&self, token: &str) {
-        self.pending_workers
-            .lock()
-            .expect("pending_workers mutex poisoned")
-            .remove(token);
-    }
-}
-
-impl Drop for SharedIpcHub {
-    fn drop(&mut self) {
-        self.accept_task.abort();
-        #[cfg(unix)]
-        if let Some(ref path) = self.socket_path {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
 
 #[derive(Clone)]
 pub struct SubprocessExecutor {
     worker_bin: Option<PathBuf>,
+    ipc_dir: Option<PathBuf>,
     prefer_uds: bool,
+    require_uds: bool,
     hub: Arc<OnceCell<Arc<SharedIpcHub>>>,
 }
 
@@ -187,7 +30,9 @@ impl std::fmt::Debug for SubprocessExecutor {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SubprocessExecutor")
             .field("worker_bin", &self.worker_bin)
+            .field("ipc_dir", &self.ipc_dir)
             .field("prefer_uds", &self.prefer_uds)
+            .field("require_uds", &self.require_uds)
             .finish()
     }
 }
@@ -202,7 +47,9 @@ impl SubprocessExecutor {
     pub fn new() -> Self {
         Self {
             worker_bin: None,
+            ipc_dir: None,
             prefer_uds: true,
+            require_uds: false,
             hub: Arc::new(OnceCell::new()),
         }
     }
@@ -212,17 +59,36 @@ impl SubprocessExecutor {
         self
     }
 
+    pub fn with_ipc_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.ipc_dir = Some(dir.into());
+        self.hub = Arc::new(OnceCell::new());
+        self
+    }
+
     pub fn with_prefer_uds(mut self, prefer_uds: bool) -> Self {
         self.prefer_uds = prefer_uds;
         self.hub = Arc::new(OnceCell::new());
         self
     }
 
+    pub fn with_require_uds(mut self, require_uds: bool) -> Self {
+        self.require_uds = require_uds;
+        if require_uds {
+            self.prefer_uds = true;
+        }
+        self.hub = Arc::new(OnceCell::new());
+        self
+    }
+
     async fn get_or_init_hub(&self) -> Result<Arc<SharedIpcHub>, CoreError> {
         let prefer_uds = self.prefer_uds;
+        let require_uds = self.require_uds;
+        let ipc_dir = self.ipc_dir.clone();
         let hub = self
             .hub
-            .get_or_try_init(|| async move { SharedIpcHub::start(prefer_uds).await })
+            .get_or_try_init(|| async move {
+                SharedIpcHub::start(prefer_uds, require_uds, ipc_dir).await
+            })
             .await?;
         Ok(hub.clone())
     }
@@ -255,13 +121,11 @@ impl SubprocessExecutor {
             return Ok((current_exe, true));
         }
 
-        if let Some(deps_dir) = current_exe.parent() {
-            if let Some(target_profile_dir) = deps_dir.parent() {
-                for candidate_name in ["ragents-core-worker", "ragents"] {
-                    let candidate = target_profile_dir.join(candidate_name);
-                    if candidate.exists() {
-                        return Ok((candidate, true));
-                    }
+        for ancestor in current_exe.ancestors().skip(1).take(6) {
+            for candidate_name in ["ragents-core-worker", "ragents"] {
+                let candidate = ancestor.join(candidate_name);
+                if candidate.is_file() {
+                    return Ok((candidate, true));
                 }
             }
         }

@@ -209,3 +209,41 @@ async fn test_control_plugin_runner_component_lru_cache_hit_and_eviction() {
     r2.unwrap();
     assert!(conc_runner.contains_cached_sha256(&sha_editor));
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn test_subprocess_executor_require_uds_never_falls_back_to_tcp() {
+    use crate::subprocess::SubprocessExecutor;
+
+    struct ShortDirGuard(std::path::PathBuf);
+    impl Drop for ShortDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let short = uuid::Uuid::now_v7().simple().to_string();
+    let base = ShortDirGuard(std::path::PathBuf::from(format!(
+        "/tmp/rga-ipc-{}",
+        &short[..8]
+    )));
+    std::fs::create_dir_all(&base.0).unwrap();
+
+    let ok_exec = SubprocessExecutor::new()
+        .with_ipc_dir(base.0.join("ipc"))
+        .with_require_uds(true);
+    let addr = ok_exec.shared_ipc_addr().await.expect("bind uds ipc");
+    assert!(addr.starts_with("unix:"), "expected unix addr, got {addr}");
+
+    // Pointing ipc_dir at an existing regular file must fail instead of falling back to TCP.
+    let bad_file = base.0.join("not-a-dir");
+    std::fs::write(&bad_file, "x").unwrap();
+    let bad_exec = SubprocessExecutor::new()
+        .with_ipc_dir(&bad_file)
+        .with_require_uds(true);
+    let err = bad_exec.shared_ipc_addr().await.unwrap_err();
+    assert!(
+        err.to_string().contains("uds ipc"),
+        "expected strict uds failure without tcp fallback, got: {err}"
+    );
+}
