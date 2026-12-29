@@ -604,4 +604,5 @@ mod cluster_and_models;
 mod extensions_registry;
 mod models_and_nodes;
 mod permissions_and_taints;
+mod third_party_defaults;
 mod tunnel;

@@ -32,6 +32,8 @@ pub enum ExtSubcommand {
         allowed_dirs: Vec<String>,
         #[arg(long = "filter-env")]
         filter_env: Vec<String>,
+        #[arg(long, conflicts_with = "disabled", default_value_t = false)]
+        enabled: bool,
         #[arg(long, default_value_t = false)]
         disabled: bool,
     },

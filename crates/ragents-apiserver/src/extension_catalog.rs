@@ -187,6 +187,7 @@ impl ClusterExtensionCatalog {
                 minor: 0,
                 patch: 0,
             });
+            let default_enabled = req.id.repo == DEFAULT_EXTENSION_REPO;
             let spec = ClusterExtensionSpec {
                 id: req.id.clone(),
                 kind: ExtensionKind::SessionWasm,
@@ -196,7 +197,7 @@ impl ClusterExtensionCatalog {
                 mirrors: req.mirrors,
                 sha256: sha.to_ascii_lowercase(),
                 wit_version: req.wit_version.unwrap_or_else(|| "^1.0.0".to_string()),
-                enabled: req.enabled.unwrap_or(true),
+                enabled: req.enabled.unwrap_or(default_enabled),
                 config: req.config.unwrap_or_else(|| serde_json::json!({})),
                 allowed_dirs: req.allowed_dirs.unwrap_or_default(),
                 filter_env: req.filter_env.unwrap_or_default(),
@@ -228,6 +229,11 @@ impl ClusterExtensionCatalog {
             for m in ver_meta.mirrors.iter().chain(req.mirrors.iter()) {
                 mirrors.push(resolve_relative_source(&base_idx_url, m)?);
             }
+            let default_enabled = if req.id.repo == DEFAULT_EXTENSION_REPO {
+                ver_meta.defaults.enabled
+            } else {
+                false
+            };
             let spec = ClusterExtensionSpec {
                 id: req.id.clone(),
                 kind: ExtensionKind::SessionWasm,
@@ -237,7 +243,7 @@ impl ClusterExtensionCatalog {
                 mirrors,
                 sha256: ver_meta.sha256.to_ascii_lowercase(),
                 wit_version: ver_meta.wit_version.clone(),
-                enabled: req.enabled.unwrap_or(ver_meta.defaults.enabled),
+                enabled: req.enabled.unwrap_or(default_enabled),
                 config: merged_config,
                 allowed_dirs: req.allowed_dirs.unwrap_or_default(),
                 filter_env: req.filter_env.unwrap_or_default(),

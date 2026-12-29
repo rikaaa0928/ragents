@@ -167,6 +167,7 @@ pub(super) async fn run_ext_command(client: &RagentsClient, cmd: ExtSubcommand) 
             config,
             allowed_dirs,
             filter_env,
+            enabled,
             disabled,
         } => {
             let parsed_id = CanonicalExtensionId::parse(&id).map_err(|e| anyhow!(e))?;
@@ -178,6 +179,13 @@ pub(super) async fn run_ext_command(client: &RagentsClient, cmd: ExtSubcommand) 
                 None => None,
             };
             let exact_ver = version.as_deref().and_then(|s| SemVer::parse(s).ok());
+            let enabled_opt = if enabled {
+                Some(true)
+            } else if disabled {
+                Some(false)
+            } else {
+                None
+            };
             let resp = client
                 .install_cluster_extension(&InstallClusterExtensionRequest {
                     id: parsed_id,
@@ -187,7 +195,7 @@ pub(super) async fn run_ext_command(client: &RagentsClient, cmd: ExtSubcommand) 
                     sha256,
                     version: exact_ver,
                     wit_version: None,
-                    enabled: Some(!disabled),
+                    enabled: enabled_opt,
                     config: parsed_cfg,
                     allowed_dirs: if allowed_dirs.is_empty() {
                         None

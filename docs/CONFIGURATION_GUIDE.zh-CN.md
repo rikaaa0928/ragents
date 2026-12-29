@@ -61,7 +61,7 @@ default_temperature = 0.1
 # [[extensions.install]]
 # id = "shell"
 # version = "0.1.0"   # 支持 "latest" / "0.x" / "0.1.0"
-# enabled = true
+# enabled = true      # 省略时：官方 `default` 仓库依包清单默认值；第三方仓库（repo != "default"）默认 false（仅预装缓存，按需在会话级启用）
 #
 # [[extensions.interceptors]]
 # id = "browser_interceptor"

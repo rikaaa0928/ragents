@@ -232,4 +232,31 @@ fn test_cli_cluster_and_ext_reset_flags() {
             }
         }
     ));
+
+    let install_default = Cli::try_parse_from(["ragents", "ext", "install", "thirdparty:foo"])
+        .expect("parse ext install default");
+    assert!(matches!(
+        install_default.command,
+        Commands::Ext {
+            cmd: ExtSubcommand::Install {
+                enabled: false,
+                disabled: false,
+                ..
+            }
+        }
+    ));
+
+    let install_enabled =
+        Cli::try_parse_from(["ragents", "ext", "install", "thirdparty:foo", "--enabled"])
+            .expect("parse ext install --enabled");
+    assert!(matches!(
+        install_enabled.command,
+        Commands::Ext {
+            cmd: ExtSubcommand::Install {
+                enabled: true,
+                disabled: false,
+                ..
+            }
+        }
+    ));
 }
